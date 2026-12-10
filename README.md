@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Superseded by [Serval (`catid/serval`)](https://github.com/catid/serval).**
+>
+> Wirehair has been replaced by [**Serval**](https://github.com/catid/serval) (Mode 1: `FountainEncoder` / `FountainDecoder`), a newer rateless erasure code with:
+> - **Exact MDS recovery (`0%` reception overhead):** any `K` distinct packets always reconstruct the block — no `K + 1` or `K + 2` probabilistic failure tail.
+> - **Higher throughput:** runtime-dispatched SIMD across AVX-512+GFNI, AVX-512, AVX2+GFNI, AVX2, AVX-128, SSSE3, ARM64 NEON, and portable C++ (plus multi-core scaling).
+> - **Massive scale:** up to `K = 16,777,215` source packets and `2^32` (~4.29 billion) distinct packet IDs per block, with sustained throughput across the full ID horizon.
+> - **Modern, zero-dependency APIs:** C++20 and C99 libraries (`-fno-exceptions -fno-rtti`, zero hot-path allocations), plus optional Python, Rust, and Go bindings.
+>
+> New projects should use [**Serval**](https://github.com/catid/serval). The original Wirehair documentation is preserved below for existing users.
+
 # Wirehair
 ## Fast and Portable Fountain Codes in C
 
