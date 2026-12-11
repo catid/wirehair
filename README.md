@@ -1,13 +1,9 @@
-> [!IMPORTANT]
-> **Superseded by [Serval (`catid/serval`)](https://github.com/catid/serval).**
+> [!NOTE]
+> **Related project: [Serval (`catid/serval`)](https://github.com/catid/serval)** — a newer C++20 exact-MDS rateless erasure code (Mode 1: `FountainEncoder` / `FountainDecoder`). Serval is competitive with Wirehair and faster in many workloads, though **not a blanket replacement in every case**:
+> - **Consider Serval** for zero-overhead exact-MDS recovery (no `+1` packet tail), faster decode across typical loss rates (`1%–50%`, bursts, and high-ID optical data-diode streams up to `2^32` packet IDs), blocks up to `K = 16,777,215` source packets, or built-in multi-core scaling.
+> - **Stick with Wirehair** if you generate isolated random repair IDs one at a time (`O(1)` vs. Serval's sequential/batched sweet spot), operate under extreme `~99%` single-core random loss, want lower default RAM (`~1.1x` vs. `1x–3x` block size), or need exact unpadded repair sizes for packet lengths not divisible by 4.
 >
-> Wirehair has been replaced by [**Serval**](https://github.com/catid/serval) (Mode 1: `FountainEncoder` / `FountainDecoder`), a newer rateless erasure code with:
-> - **Exact MDS recovery (`0%` reception overhead):** any `K` distinct packets always reconstruct the block — no `K + 1` or `K + 2` probabilistic failure tail.
-> - **Higher throughput:** runtime-dispatched SIMD across AVX-512+GFNI, AVX-512, AVX2+GFNI, AVX2, AVX-128, SSSE3, ARM64 NEON, and portable C++ (plus multi-core scaling).
-> - **Massive scale:** up to `K = 16,777,215` source packets and `2^32` (~4.29 billion) distinct packet IDs per block, with sustained throughput across the full ID horizon.
-> - **Modern, zero-dependency APIs:** C++20 and C99 libraries (`-fno-exceptions -fno-rtti`, zero hot-path allocations), plus optional Python, Rust, and Go bindings.
->
-> New projects should use [**Serval**](https://github.com/catid/serval). The original Wirehair documentation is preserved below for existing users.
+> See Serval's [README](https://github.com/catid/serval#readme) and [benchmarks](https://github.com/catid/serval/blob/main/BENCHMARKS.md) for side-by-side numbers.
 
 # Wirehair
 ## Fast and Portable Fountain Codes in C
