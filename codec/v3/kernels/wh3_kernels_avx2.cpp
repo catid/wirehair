@@ -469,6 +469,63 @@ void avx2_r0_gf32_matmul(
     }
 }
 
+template <typename ColIdx>
+void avx2_propagate_peel_64b_tmpl(
+    uint8_t* slab_buf,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges,
+    uint32_t t_start,
+    uint32_t p0_count,
+    const uint16_t* res_deg,
+    const ColIdx* res_edges,
+    uint32_t q_count,
+    uint64_t* work_bres,
+    uint32_t bwords,
+    uint32_t w_off,
+    uint32_t w_cnt) noexcept
+{
+    const ColIdx* ep = peel_edges;
+    for (uint32_t t = t_start; t < p0_count; ++t) {
+        if (t + 24u < p0_count) _mm_prefetch(reinterpret_cast<const char*>(slab_buf + static_cast<size_t>(piv_col[t + 24u]) * 64u), _MM_HINT_T0);
+        const uint32_t d = peel_deg[t];
+        __m256i a0 = _mm256_setzero_si256(), a1 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            _mm_prefetch(reinterpret_cast<const char*>(slab_buf + static_cast<size_t>(ep[i + 36u]) * 64u), _MM_HINT_T0);
+            const uint8_t* sp = slab_buf + static_cast<size_t>(ep[i]) * 64u;
+            a0 = _mm256_xor_si256(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(sp +  0)));
+            a1 = _mm256_xor_si256(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(sp + 32)));
+        }
+        ep += d;
+        uint8_t* dp = slab_buf + static_cast<size_t>(piv_col[t]) * 64u;
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dp +  0), a0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dp + 32), a1);
+    }
+    alignas(32) uint64_t tmp[8];
+    const ColIdx* rp = res_edges;
+    for (uint32_t k = 0; k < q_count; ++k) {
+        const uint32_t d = res_deg[k];
+        __m256i a0 = _mm256_setzero_si256(), a1 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint8_t* sp = slab_buf + static_cast<size_t>(rp[i]) * 64u;
+            a0 = _mm256_xor_si256(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(sp +  0)));
+            a1 = _mm256_xor_si256(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(sp + 32)));
+        }
+        rp += d;
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp + 0), a0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp + 4), a1);
+        uint64_t* out = work_bres + static_cast<size_t>(k) * bwords + w_off;
+        for (uint32_t w = 0; w < w_cnt; ++w) out[w] = tmp[w];
+    }
+}
+
+void avx2_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    avx2_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+void avx2_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    avx2_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+
 constexpr Wh3KernelTable kAvx2Table = {
     "AVX2",
     WirehairV3Isa_AVX2,
@@ -485,7 +542,14 @@ constexpr Wh3KernelTable kAvx2Table = {
     avx2_r0_gf8_matmul,
     avx2_r0_gf16_matmul,
     avx2_r0_gf32_matmul,
-    nullptr
+    nullptr,
+    wh3_scalar_sample_feistel_cands,
+    wh3_scalar_fpe_bijection_batch,
+    wh3_scalar_xor_aux_masks_u16,
+    wh3_scalar_xor_aux_masks_u32,
+    wh3_scalar_accum_sketch8_tags,
+    avx2_propagate_peel_64b_u16,
+    avx2_propagate_peel_64b_u32
 };
 
 } // namespace
@@ -499,6 +563,8 @@ void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R, const uint8_t* A, const uin
 void wh3_avx2_gf64_matvec_lanes(uint8_t* o, const uint64_t* M, const uint8_t* r, uint32_t fr, uint32_t hc, size_t ls, size_t nl) noexcept { avx2_gf64_matvec_lanes(o, M, r, fr, hc, ls, nl); }
 void wh3_avx2_r0_gf16_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint16_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { avx2_r0_gf16_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
 void wh3_avx2_r0_gf32_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint32_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { avx2_r0_gf32_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
+void wh3_avx2_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { avx2_propagate_peel_64b_u16(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
+void wh3_avx2_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { avx2_propagate_peel_64b_u32(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
 
 const Wh3KernelTable& wh3_kernels_avx2() noexcept {
     return kAvx2Table;

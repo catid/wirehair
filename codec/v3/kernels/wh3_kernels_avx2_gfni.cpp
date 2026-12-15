@@ -246,7 +246,14 @@ constexpr Wh3KernelTable kAvx2GfniTable = {
     avx2_gfni_r0_gf8_matmul,
     avx2_gfni_r0_gf16_matmul,
     avx2_gfni_r0_gf32_matmul,
-    nullptr
+    nullptr,
+    wh3_scalar_sample_feistel_cands,
+    wh3_scalar_fpe_bijection_batch,
+    wh3_scalar_xor_aux_masks_u16,
+    wh3_scalar_xor_aux_masks_u32,
+    wh3_scalar_accum_sketch8_tags,
+    wh3_avx2_propagate_peel_64b_u16,
+    wh3_avx2_propagate_peel_64b_u32
 };
 
 } // namespace

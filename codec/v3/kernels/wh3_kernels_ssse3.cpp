@@ -352,6 +352,71 @@ void ssse3_r0_gf16_matmul(
     }
 }
 
+template <typename ColIdx>
+void ssse3_propagate_peel_64b_tmpl(
+    uint8_t* slab_buf,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges,
+    uint32_t t_start,
+    uint32_t p0_count,
+    const uint16_t* res_deg,
+    const ColIdx* res_edges,
+    uint32_t q_count,
+    uint64_t* work_bres,
+    uint32_t bwords,
+    uint32_t w_off,
+    uint32_t w_cnt) noexcept
+{
+    const ColIdx* ep = peel_edges;
+    for (uint32_t t = t_start; t < p0_count; ++t) {
+        if (t + 24u < p0_count) _mm_prefetch(reinterpret_cast<const char*>(slab_buf + static_cast<size_t>(piv_col[t + 24u]) * 64u), _MM_HINT_T0);
+        const uint32_t d = peel_deg[t];
+        __m128i a0 = _mm_setzero_si128(), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            _mm_prefetch(reinterpret_cast<const char*>(slab_buf + static_cast<size_t>(ep[i + 36u]) * 64u), _MM_HINT_T0);
+            const uint8_t* sp = slab_buf + static_cast<size_t>(ep[i]) * 64u;
+            a0 = _mm_xor_si128(a0, _mm_load_si128(reinterpret_cast<const __m128i*>(sp +  0)));
+            a1 = _mm_xor_si128(a1, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 16)));
+            a2 = _mm_xor_si128(a2, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 32)));
+            a3 = _mm_xor_si128(a3, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 48)));
+        }
+        ep += d;
+        uint8_t* dp = slab_buf + static_cast<size_t>(piv_col[t]) * 64u;
+        _mm_store_si128(reinterpret_cast<__m128i*>(dp +  0), a0);
+        _mm_store_si128(reinterpret_cast<__m128i*>(dp + 16), a1);
+        _mm_store_si128(reinterpret_cast<__m128i*>(dp + 32), a2);
+        _mm_store_si128(reinterpret_cast<__m128i*>(dp + 48), a3);
+    }
+    alignas(16) uint64_t tmp[8];
+    const ColIdx* rp = res_edges;
+    for (uint32_t k = 0; k < q_count; ++k) {
+        const uint32_t d = res_deg[k];
+        __m128i a0 = _mm_setzero_si128(), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint8_t* sp = slab_buf + static_cast<size_t>(rp[i]) * 64u;
+            a0 = _mm_xor_si128(a0, _mm_load_si128(reinterpret_cast<const __m128i*>(sp +  0)));
+            a1 = _mm_xor_si128(a1, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 16)));
+            a2 = _mm_xor_si128(a2, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 32)));
+            a3 = _mm_xor_si128(a3, _mm_load_si128(reinterpret_cast<const __m128i*>(sp + 48)));
+        }
+        rp += d;
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp + 0), a0);
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp + 2), a1);
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp + 4), a2);
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp + 6), a3);
+        uint64_t* out = work_bres + static_cast<size_t>(k) * bwords + w_off;
+        for (uint32_t w = 0; w < w_cnt; ++w) out[w] = tmp[w];
+    }
+}
+
+void ssse3_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    ssse3_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+void ssse3_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    ssse3_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+
 constexpr Wh3KernelTable kSsse3Table = {
     "SSSE3",
     WirehairV3Isa_SSSE3,
@@ -368,7 +433,14 @@ constexpr Wh3KernelTable kSsse3Table = {
     ssse3_r0_gf8_matmul,
     ssse3_r0_gf16_matmul,
     wh3_scalar_r0_gf32_matmul,
-    nullptr
+    nullptr,
+    wh3_scalar_sample_feistel_cands,
+    wh3_scalar_fpe_bijection_batch,
+    wh3_scalar_xor_aux_masks_u16,
+    wh3_scalar_xor_aux_masks_u32,
+    wh3_scalar_accum_sketch8_tags,
+    ssse3_propagate_peel_64b_u16,
+    ssse3_propagate_peel_64b_u32
 };
 
 } // namespace

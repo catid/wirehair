@@ -221,6 +221,164 @@ inline void gf8_build_nibble_luts(uint8_t coeff, uint8_t lut_lo[16], uint8_t lut
 }
 
 // ============================================================================
+// Portable Feistel Bijections & Auxiliary Tag Hash (Shared With SIMD Kernels)
+// ============================================================================
+
+inline constexpr uint32_t wh3_ceil_log2_u64(uint64_t x) noexcept {
+    if (x <= 1ULL) return 1u;
+    uint32_t r = 0u;
+    uint64_t v = x - 1ULL;
+    while (v > 0ULL) {
+        v >>= 1;
+        ++r;
+    }
+    return r;
+}
+
+// 64-bit generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 62)
+inline constexpr uint64_t wh3_feistel_u64(uint64_t x, uint32_t bits, uint64_t key) noexcept {
+    const uint32_t a_bits = bits >> 1;
+    const uint32_t b_bits = bits - a_bits;
+    const uint64_t a_mask = (1ULL << a_bits) - 1ULL;
+    const uint64_t b_mask = (1ULL << b_bits) - 1ULL;
+    uint64_t l = x & a_mask;
+    uint64_t r = (x >> a_bits) & b_mask;
+    for (int rnd = 0; rnd < 4; ++rnd) {
+        uint64_t z1 = (r ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
+        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBULL;
+        l ^= (z1 >> 32) & a_mask;
+
+        uint64_t z2 = (l ^ ((key >> 17) | (key << 47))) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
+        z2 = (z2 ^ (z2 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
+        r ^= (z2 >> 32) & b_mask;
+    }
+    return l | (r << a_bits);
+}
+
+// Exact Black-Rogaway cycle-walked Format-Preserving Bijection on [0, domain) (4 <= domain <= 2^62)
+inline constexpr uint64_t wh3_fpe_bijection_u64(uint64_t x, uint64_t domain, uint64_t key) noexcept {
+    const uint32_t bits = (domain <= 4ULL) ? 2u : wh3_ceil_log2_u64(domain);
+    uint64_t y = wh3_feistel_u64(x, bits, key);
+    while (y >= domain) {
+        y = wh3_feistel_u64(y, bits, key);
+    }
+    return y;
+}
+
+// Generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 20) for cycle-walked active sampling!
+inline constexpr uint32_t wh3_feistel_bits(uint32_t x, uint32_t bits, uint64_t key) noexcept {
+    const uint32_t a_bits = bits >> 1;
+    const uint32_t b_bits = bits - a_bits;
+    const uint32_t a_mask = (1u << a_bits) - 1u;
+    const uint32_t b_mask = (1u << b_bits) - 1u;
+    uint32_t l = x & a_mask;
+    uint32_t r = (x >> a_bits) & b_mask;
+    for (int rnd = 0; rnd < 4; ++rnd) {
+        uint64_t z1 = (static_cast<uint64_t>(r) ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
+        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        l ^= static_cast<uint32_t>(z1 >> 32) & a_mask;
+
+        uint64_t z2 = (static_cast<uint64_t>(l) ^ (key >> 17)) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
+        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
+        r ^= static_cast<uint32_t>(z2 >> 32) & b_mask;
+    }
+    return l | (r << a_bits);
+}
+
+// Deterministic 64-bit auxiliary mask [bits 0..11 = H_0 (L_0), bits 12..63 = U (Z)] for column c
+inline constexpr uint64_t wh3_col_aux_mask64(uint64_t mask_key, uint32_t col_or_dummy) noexcept {
+    uint64_t z = mask_key ^ (static_cast<uint64_t>(col_or_dummy) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// 24-bit (12+12) 4-round balanced Feistel permutation on [0, 2^24)
+inline constexpr uint32_t wh3_feistel24(uint32_t x24, uint64_t key) noexcept {
+    uint32_t l = x24 & 0xFFFu;
+    uint32_t r = (x24 >> 12) & 0xFFFu;
+    for (int rnd = 0; rnd < 4; ++rnd) {
+        uint64_t z = ((static_cast<uint64_t>(r) ^ (key >> (rnd * 13))) +
+                      0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(rnd + 1));
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        const uint32_t f  = static_cast<uint32_t>(z >> 32) & 0xFFFu;
+        const uint32_t nl = r;
+        const uint32_t nr = l ^ f;
+        l = nl;
+        r = nr;
+    }
+    return l | (r << 12);
+}
+
+inline constexpr uint32_t wh3_feistel24_nz(uint32_t col, uint64_t key) noexcept {
+    uint32_t y = wh3_feistel24((col + 1u) & 0xFFFFFFu, key);
+    if (y == 0u) y = wh3_feistel24(0u, key);
+    return y;
+}
+
+inline constexpr uint32_t wh3_gf24_mul_ref(uint32_t a, uint32_t b) noexcept {
+    a &= 0xFFFFFFu;
+    b &= 0xFFFFFFu;
+    uint32_t res = 0u;
+    for (int i = 0; i < 24; ++i) {
+        if ((b >> i) & 1u) res ^= a;
+        const uint32_t hi = (a >> 23) & 1u;
+        a = (a << 1) & 0xFFFFFFu;
+        if (hi) a ^= 0x1Bu;
+    }
+    return res;
+}
+
+inline constexpr uint32_t wh3_gf24_red48(uint64_t p) noexcept {
+    const uint64_t hi1 = p >> 24;
+    const uint64_t p1  = (p & 0xFFFFFFULL) ^ hi1 ^ (hi1 << 1) ^ (hi1 << 3) ^ (hi1 << 4);
+    const uint64_t hi2 = p1 >> 24;
+    return static_cast<uint32_t>((p1 & 0xFFFFFFULL) ^ hi2 ^ (hi2 << 1) ^ (hi2 << 3) ^ (hi2 << 4));
+}
+
+inline constexpr uint32_t wh3_gf24_sqr(uint32_t v) noexcept {
+    uint64_t s = static_cast<uint64_t>(v & 0xFFFFFFu);
+    s = (s | (s << 16)) & 0x0000FFFF0000FFFFULL;
+    s = (s | (s <<  8)) & 0x00FF00FF00FF00FFULL;
+    s = (s | (s <<  4)) & 0x0F0F0F0F0F0F0F0FULL;
+    s = (s | (s <<  2)) & 0x3333333333333333ULL;
+    s = (s | (s <<  1)) & 0x5555555555555555ULL;
+    return wh3_gf24_red48(s);
+}
+
+inline constexpr uint32_t wh3_gf24_mul(uint32_t a, uint32_t b) noexcept {
+    constexpr uint64_t kLane4 = 0x11111111111ULL;
+    const uint64_t a0 = (a >> 0) & 0x111111ULL, a1 = (a >> 1) & 0x111111ULL;
+    const uint64_t a2 = (a >> 2) & 0x111111ULL, a3 = (a >> 3) & 0x111111ULL;
+    const uint64_t b0 = (b >> 0) & 0x111111ULL, b1 = (b >> 1) & 0x111111ULL;
+    const uint64_t b2 = (b >> 2) & 0x111111ULL, b3 = (b >> 3) & 0x111111ULL;
+
+    const uint64_t s0 =  (a0 * b0)               & kLane4;
+    const uint64_t s1 = ((a0 * b1 + a1 * b0)     & kLane4) << 1;
+    const uint64_t s2 = (((a0 * b2 + a1 * b1)    & kLane4) ^ ((a2 * b0)             & kLane4)) << 2;
+    const uint64_t s3 = (((a0 * b3 + a1 * b2)    & kLane4) ^ ((a2 * b1 + a3 * b0)   & kLane4)) << 3;
+    const uint64_t s4 = (((a1 * b3 + a2 * b2)    & kLane4) ^ ((a3 * b1)             & kLane4)) << 4;
+    const uint64_t s5 = ((a2 * b3 + a3 * b2)     & kLane4) << 5;
+    const uint64_t s6 = ((a3 * b3)               & kLane4) << 6;
+    return wh3_gf24_red48(s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6);
+}
+
+static_assert(wh3_gf24_sqr(0xFFFFFFu) == wh3_gf24_mul_ref(0xFFFFFFu, 0xFFFFFFu) &&
+              wh3_gf24_mul(0xFFFFFFu, 0xFFFFFFu) == wh3_gf24_mul_ref(0xFFFFFFu, 0xFFFFFFu) &&
+              wh3_gf24_mul(0xABCDEFu, 0xFEDCBAu) == wh3_gf24_mul_ref(0xABCDEFu, 0xFEDCBAu) &&
+              wh3_gf24_mul(0x800001u, 0x400003u) == wh3_gf24_mul_ref(0x800001u, 0x400003u),
+              "O(1) GF(2^24) mul/sqr must match reference bit-exact");
+
+inline constexpr uint64_t wh3_cube8_sketch48(uint32_t col, uint64_t sketch_key) noexcept {
+    const uint32_t v  = wh3_feistel24_nz(col, sketch_key);
+    const uint32_t v2 = wh3_gf24_sqr(v);
+    const uint32_t v3 = wh3_gf24_mul(v2, v);
+    return static_cast<uint64_t>(v) | (static_cast<uint64_t>(v3) << 24);
+}
+
+// ============================================================================
 // Multi-ISA Dispatch Table (Isolated Per-TU Implementations)
 // ============================================================================
 
@@ -325,6 +483,71 @@ struct Wh3KernelTable {
         const uint16_t* y_surv,
         uint32_t e,
         uint32_t n_surv) noexcept;
+
+    // Stage-1.0 vectorized cycle-walked Feistel candidate generator (`out_cands` capacity >= target_cnt + 8):
+    void (*sample_feistel_cands)(
+        uint32_t* out_cands,
+        uint32_t target_cnt,
+        uint32_t start_cur,
+        uint32_t bits,
+        uint32_t win_tot,
+        uint64_t fkey) noexcept;
+
+    // Stage-1.0 batched 64-bit Black-Rogaway FPE bijection for `d_act <= 4` rows:
+    void (*fpe_bijection_batch)(
+        uint64_t* out_y,
+        const uint64_t* in_x,
+        const uint64_t* domain,
+        const uint32_t* bits,
+        const uint64_t* key,
+        uint32_t count) noexcept;
+
+    // Stage-1.0 vectorized 64-bit auxiliary tag XOR reduction across row columns:
+    uint64_t (*xor_aux_masks_u16)(const uint16_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+    uint64_t (*xor_aux_masks_u32)(const uint32_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+
+    // Stage-1.3 vectorized 8x64 GF(2^24)* cube sketch accumulation over `[c_beg, c_end)`:
+    void (*accum_sketch8_tags)(
+        uint64_t* bkt_tag,
+        uint64_t* bkt_free,
+        const uint64_t* total_tag,
+        const uint64_t* total_free,
+        uint32_t c_beg,
+        uint32_t c_end,
+        uint64_t sketch_key,
+        bool has_free) noexcept;
+
+    // Whole-pass 512-bit (64 B = 1-ZMM) Stage-1.2a forward packed-tape peel propagation + residual accumulation:
+    // (`peel_edges` has >= 64 trailing zero elements so +36 software prefetch is 100% branchless & ASan-clean!)
+    void (*propagate_peel_64b_u16)(
+        uint8_t* slab_buf,
+        const uint16_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint16_t* peel_edges,
+        uint32_t t_start,
+        uint32_t p0_count,
+        const uint16_t* res_deg,
+        const uint16_t* res_edges,
+        uint32_t q_count,
+        uint64_t* work_bres,
+        uint32_t bwords,
+        uint32_t w_off,
+        uint32_t w_cnt) noexcept;
+
+    void (*propagate_peel_64b_u32)(
+        uint8_t* slab_buf,
+        const uint32_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint32_t* peel_edges,
+        uint32_t t_start,
+        uint32_t p0_count,
+        const uint16_t* res_deg,
+        const uint32_t* res_edges,
+        uint32_t q_count,
+        uint64_t* work_bres,
+        uint32_t bwords,
+        uint32_t w_off,
+        uint32_t w_cnt) noexcept;
 };
 
 const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept;
@@ -352,6 +575,13 @@ void wh3_scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff
 void wh3_scalar_r0_gf8_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint8_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t len) noexcept;
 void wh3_scalar_r0_gf16_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint16_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t even_len) noexcept;
 void wh3_scalar_r0_gf32_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint32_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t mult4_len) noexcept;
+void wh3_scalar_sample_feistel_cands(uint32_t* out_cands, uint32_t target_cnt, uint32_t start_cur, uint32_t bits, uint32_t win_tot, uint64_t fkey) noexcept;
+void wh3_scalar_fpe_bijection_batch(uint64_t* out_y, const uint64_t* in_x, const uint64_t* domain, const uint32_t* bits, const uint64_t* key, uint32_t count) noexcept;
+uint64_t wh3_scalar_xor_aux_masks_u16(const uint16_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+uint64_t wh3_scalar_xor_aux_masks_u32(const uint32_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+void wh3_scalar_accum_sketch8_tags(uint64_t* bkt_tag, uint64_t* bkt_free, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, bool has_free) noexcept;
+void wh3_scalar_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_scalar_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
 
 #if defined(__x86_64__) || defined(_M_X64)
 void wh3_avx2_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
@@ -363,6 +593,8 @@ void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_pla
 void wh3_avx2_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
 void wh3_avx2_r0_gf16_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint16_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t even_len) noexcept;
 void wh3_avx2_r0_gf32_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint32_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t mult4_len) noexcept;
+void wh3_avx2_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx2_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
 
 void wh3_avx512_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
 void wh3_avx512_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
@@ -370,6 +602,13 @@ void wh3_avx512_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32
 void wh3_avx512_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_avx512_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_avx512_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
+void wh3_avx512_sample_feistel_cands(uint32_t* out_cands, uint32_t target_cnt, uint32_t start_cur, uint32_t bits, uint32_t win_tot, uint64_t fkey) noexcept;
+void wh3_avx512_fpe_bijection_batch(uint64_t* out_y, const uint64_t* in_x, const uint64_t* domain, const uint32_t* bits, const uint64_t* key, uint32_t count) noexcept;
+uint64_t wh3_avx512_xor_aux_masks_u16(const uint16_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+uint64_t wh3_avx512_xor_aux_masks_u32(const uint32_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
+void wh3_avx512_accum_sketch8_tags(uint64_t* bkt_tag, uint64_t* bkt_free, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, bool has_free) noexcept;
+void wh3_avx512_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx512_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
 #endif
 
 } // namespace wirehair_v3

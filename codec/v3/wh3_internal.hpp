@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
 #endif
@@ -165,118 +166,46 @@ struct Wh3SplitMix64 {
     }
 };
 
-// 24-bit (12+12) 4-round balanced Feistel permutation on [0, 2^24)
-inline constexpr uint32_t wh3_feistel24(uint32_t x24, uint64_t key) noexcept {
-    uint32_t l = x24 & 0xFFFu;
-    uint32_t r = (x24 >> 12) & 0xFFFu;
-    for (int rnd = 0; rnd < 4; ++rnd) {
-        uint64_t z = ((static_cast<uint64_t>(r) ^ (key >> (rnd * 13))) +
-                      0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(rnd + 1));
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        const uint32_t f  = static_cast<uint32_t>(z >> 32) & 0xFFFu;
-        const uint32_t nl = r;
-        const uint32_t nr = l ^ f;
-        l = nl;
-        r = nr;
+// In-place 64x64 bit-matrix transpose: out[b] bit j == in[j] bit b (LSB = bit 0)
+inline constexpr void wh3_transpose_bit64x64(uint64_t m[64]) noexcept {
+    constexpr uint64_t kMasks[6] = {
+        0x5555555555555555ULL,
+        0x3333333333333333ULL,
+        0x0F0F0F0F0F0F0F0FULL,
+        0x00FF00FF00FF00FFULL,
+        0x0000FFFF0000FFFFULL,
+        0x00000000FFFFFFFFULL
+    };
+    for (uint32_t stg = 0u; stg < 6u; ++stg) {
+        const uint32_t w    = 1u << stg;
+        const uint64_t mask = kMasks[stg];
+        for (uint32_t i = 0u; i < 64u; i += 2u * w) {
+            for (uint32_t k = 0u; k < w; ++k) {
+                const uint64_t a0 = m[i + k];
+                const uint64_t a1 = m[i + k + w];
+                const uint64_t t  = ((a0 >> w) ^ a1) & mask;
+                m[i + k]     = a0 ^ (t << w);
+                m[i + k + w] = a1 ^ t;
+            }
+        }
     }
-    return l | (r << 12);
 }
 
-// Strict bijection {0 .. 2^24 - 2} -> GF(2^24)^* = {1 .. 2^24 - 1}:
-// If pi(col + 1) == 0, redirects to pi(0) != 0 (guaranteed unused by any other x >= 1!).
-inline constexpr uint32_t wh3_feistel24_nz(uint32_t col, uint64_t key) noexcept {
-    uint32_t y = wh3_feistel24((col + 1u) & 0xFFFFFFu, key);
-    if (y == 0u) y = wh3_feistel24(0u, key);
-    return y;
-}
-
-// Multiplication in GF(2^24) = F_2[X] / (X^24 + X^4 + X^3 + X + 1) (0x100001B)
-inline constexpr uint32_t wh3_gf24_mul(uint32_t a, uint32_t b) noexcept {
-    a &= 0xFFFFFFu;
-    b &= 0xFFFFFFu;
-    uint32_t res = 0u;
-    for (int i = 0; i < 24; ++i) {
-        if ((b >> i) & 1u) res ^= a;
-        const uint32_t hi = (a >> 23) & 1u;
-        a = (a << 1) & 0xFFFFFFu;
-        if (hi) a ^= 0x1Bu;
+consteval bool wh3_verify_transpose_bit64x64() noexcept {
+    uint64_t orig[64]{}, tr[64]{};
+    for (uint32_t j = 0u; j < 64u; ++j) {
+        orig[j] = (static_cast<uint64_t>(j + 1u) * 0x9E3779B97F4A7C15ULL) ^ (1ULL << j);
+        tr[j]   = orig[j];
     }
-    return res;
-}
-
-// L5 Certified 8x64 (512-bucket, 32 KiB L1D) One-Hot GF(2^24)^* Cube Sketch (provable d_min >= 6!):
-// Packs 48-bit (v_c, v_c^3) in (GF(2^24)^*)^2 -> 8 x 6-bit bucket indices!
-inline constexpr uint64_t wh3_cube8_sketch48(uint32_t col, uint64_t sketch_key) noexcept {
-    const uint32_t v  = wh3_feistel24_nz(col, sketch_key);
-    const uint32_t v2 = wh3_gf24_mul(v, v);
-    const uint32_t v3 = wh3_gf24_mul(v2, v);
-    return static_cast<uint64_t>(v) | (static_cast<uint64_t>(v3) << 24);
-}
-
-inline constexpr uint32_t wh3_ceil_log2_u64(uint64_t x) noexcept {
-    if (x <= 1ULL) return 1u;
-    uint32_t r = 0u;
-    uint64_t v = x - 1ULL;
-    while (v > 0ULL) {
-        v >>= 1;
-        ++r;
+    wh3_transpose_bit64x64(tr);
+    for (uint32_t b = 0u; b < 64u; ++b) {
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            if (((tr[b] >> j) & 1ULL) != ((orig[j] >> b) & 1ULL)) return false;
+        }
     }
-    return r;
+    return true;
 }
-
-// 64-bit generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 62)
-inline constexpr uint64_t wh3_feistel_u64(uint64_t x, uint32_t bits, uint64_t key) noexcept {
-    const uint32_t a_bits = bits >> 1;
-    const uint32_t b_bits = bits - a_bits;
-    const uint64_t a_mask = (1ULL << a_bits) - 1ULL;
-    const uint64_t b_mask = (1ULL << b_bits) - 1ULL;
-    uint64_t l = x & a_mask;
-    uint64_t r = (x >> a_bits) & b_mask;
-    for (int rnd = 0; rnd < 4; ++rnd) {
-        uint64_t z1 = (r ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
-        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBULL;
-        l ^= (z1 >> 32) & a_mask;
-
-        uint64_t z2 = (l ^ ((key >> 17) | (key << 47))) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
-        z2 = (z2 ^ (z2 >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
-        r ^= (z2 >> 32) & b_mask;
-    }
-    return l | (r << a_bits);
-}
-
-// Exact Black-Rogaway cycle-walked Format-Preserving Bijection on [0, domain) (4 <= domain <= 2^62):
-// Maps every x in [0, domain) 1-to-1 and uniformly onto [0, domain) in < 2 expected iterations!
-inline constexpr uint64_t wh3_fpe_bijection_u64(uint64_t x, uint64_t domain, uint64_t key) noexcept {
-    const uint32_t bits = (domain <= 4ULL) ? 2u : wh3_ceil_log2_u64(domain);
-    uint64_t y = wh3_feistel_u64(x, bits, key);
-    while (y >= domain) {
-        y = wh3_feistel_u64(y, bits, key);
-    }
-    return y;
-}
-
-// Generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 20) for cycle-walked active sampling!
-inline constexpr uint32_t wh3_feistel_bits(uint32_t x, uint32_t bits, uint64_t key) noexcept {
-    const uint32_t a_bits = bits >> 1;
-    const uint32_t b_bits = bits - a_bits;
-    const uint32_t a_mask = (1u << a_bits) - 1u;
-    const uint32_t b_mask = (1u << b_bits) - 1u;
-    uint32_t l = x & a_mask;
-    uint32_t r = (x >> a_bits) & b_mask;
-    for (int rnd = 0; rnd < 4; ++rnd) {
-        // Alternate half widths cleanly: (l:a, r:b) -> (nl = r:b, nr = l ^ F(r):a) -> swap Roles!
-        uint64_t z1 = (static_cast<uint64_t>(r) ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
-        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        l ^= static_cast<uint32_t>(z1 >> 32) & a_mask;
-
-        uint64_t z2 = (static_cast<uint64_t>(l) ^ (key >> 17)) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
-        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
-        r ^= static_cast<uint32_t>(z2 >> 32) & b_mask;
-    }
-    return l | (r << a_bits);
-}
+static_assert(wh3_verify_transpose_bit64x64(), "64x64 bit transpose sanity check");
 
 // Exact overflow-safe binomial coefficient C(n, k) for n <= 65,536 and k in {0..4}
 inline constexpr uint64_t wh3_binom_small(uint32_t n, uint32_t k) noexcept {
@@ -289,27 +218,122 @@ inline constexpr uint64_t wh3_binom_small(uint32_t n, uint32_t k) noexcept {
     return r;
 }
 
-// Exact integer colexicographic unranking of `rank in [0, C(n, k))` -> strictly ascending `out[0..k-1]` (k <= 4, n <= 65536)
+inline constexpr uint32_t wh3_bit_width64(uint64_t x) noexcept {
+    uint32_t w = 0u;
+    if (x >> 32) { w += 32u; x >>= 32; }
+    if (x >> 16) { w += 16u; x >>= 16; }
+    if (x >>  8) { w +=  8u; x >>=  8; }
+    if (x >>  4) { w +=  4u; x >>=  4; }
+    if (x >>  2) { w +=  2u; x >>=  2; }
+    if (x >>  1) { w +=  1u; x >>=  1; }
+    return w + static_cast<uint32_t>(x);
+}
+
+inline constexpr uint64_t wh3_binom2_fast(uint32_t n) noexcept {
+    return (static_cast<uint64_t>(n) * static_cast<uint64_t>(n - 1u)) >> 1;
+}
+
+inline constexpr uint64_t wh3_binom3_fast(uint32_t n) noexcept {
+    return (n < 3u) ? 0ULL
+        : ((((static_cast<uint64_t>(n) * static_cast<uint64_t>(n - 1u)) >> 1) *
+            static_cast<uint64_t>(n - 2u)) * 0xAAAAAAAAAAAAAAABULL);
+}
+
+inline constexpr uint64_t wh3_binom4_fast(uint32_t n) noexcept {
+    if (n < 4u) return 0ULL;
+    const uint64_t p1 = (static_cast<uint64_t>(n) * static_cast<uint64_t>(n - 1u)) >> 1;
+    const uint64_t p2 = (static_cast<uint64_t>(n - 2u) * static_cast<uint64_t>(n - 3u)) >> 1;
+    return ((p1 * p2) >> 1) * 0xAAAAAAAAAAAAAAABULL;
+}
+
+static_assert(wh3_binom3_fast(3u) == 1ULL && wh3_binom3_fast(65536u) == wh3_binom_small(65536u, 3u),
+              "0-IDIV binom3 exactness");
+static_assert(wh3_binom4_fast(4u) == 1ULL && wh3_binom4_fast(65536u) == wh3_binom_small(65536u, 4u),
+              "0-IDIV binom4 exactness");
+
+// Exact O(1) pure-integer-verified colexicographic unranking of `rank in [0, C(n, k))` -> strictly ascending `out[0..k-1]` (k <= 4, n <= 65536)
+// Zero 64-bit hardware IDIV instructions, zero libm symbol calls, constexpr-clean, and 100% bit-identical!
 inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, uint32_t out_idx[4]) noexcept {
-    uint32_t hi_bound = n;
-    for (uint32_t rem_k = k; rem_k >= 1u; --rem_k) {
-        if (rem_k == 1u) {
-            out_idx[0] = static_cast<uint32_t>(rank);
-            break;
-        }
-        uint32_t lo = rem_k - 1u;
-        uint32_t hi = hi_bound - 1u;
-        while (lo < hi) {
-            const uint32_t mid = (lo + hi + 1u) >> 1;
-            if (wh3_binom_small(mid, rem_k) <= rank) {
-                lo = mid;
-            } else {
-                hi = mid - 1u;
+    out_idx[0] = 0u; out_idx[1] = 0u; out_idx[2] = 0u; out_idx[3] = 0u;
+    if (std::is_constant_evaluated()) {
+        uint32_t hi_bound = n;
+        for (uint32_t rem_k = k; rem_k >= 1u; --rem_k) {
+            if (rem_k == 1u) {
+                out_idx[0] = static_cast<uint32_t>(rank);
+                break;
             }
+            uint32_t lo = rem_k - 1u;
+            uint32_t hi = hi_bound;
+            while (lo + 1u < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                const bool ok = (wh3_binom_small(mid, rem_k) <= rank);
+                lo = ok ? mid : lo;
+                hi = ok ? hi  : mid;
+            }
+            out_idx[rem_k - 1u] = lo;
+            rank -= wh3_binom_small(lo, rem_k);
+            hi_bound = lo;
         }
-        out_idx[rem_k - 1u] = lo;
-        rank -= wh3_binom_small(lo, rem_k);
-        hi_bound = lo;
+    } else {
+        uint32_t hi_bound = n;
+        if (k == 4u) {
+            uint32_t lo = 3u;
+            const uint32_t max_lo = hi_bound - 1u;
+            if (rank > 0ULL) {
+                const double q4 = __builtin_sqrt(__builtin_sqrt(24.0 * static_cast<double>(rank))) + 1.5;
+                lo = static_cast<uint32_t>(q4);
+                if (lo < 3u)     lo = 3u;
+                if (lo > max_lo) lo = max_lo;
+                while (lo < max_lo && wh3_binom4_fast(lo + 1u) <= rank) ++lo;
+                while (lo > 3u     && wh3_binom4_fast(lo) > rank)       --lo;
+            }
+            out_idx[3] = lo;
+            rank -= wh3_binom4_fast(lo);
+            hi_bound = lo;
+            k = 3u;
+        }
+        if (k == 3u) {
+            uint32_t lo = 2u;
+            const uint32_t max_lo = hi_bound - 1u;
+            if (rank > 0ULL) {
+                const double y = 6.0 * static_cast<double>(rank);
+                uint64_t bits = 0ULL, div3_hi = 0ULL;
+                std::memcpy(&bits, &y, sizeof(double));
+                wh3_umul128(bits, 0xAAAAAAAAAAAAAAABULL, div3_hi);
+                uint64_t cb_bits = (div3_hi >> 1) + 0x2A9F7893E4428000ULL;
+                double g = 1.0;
+                std::memcpy(&g, &cb_bits, sizeof(double));
+                g = (2.0 * g + y / (g * g)) * (1.0 / 3.0);
+                g = (2.0 * g + y / (g * g)) * (1.0 / 3.0);
+                lo = static_cast<uint32_t>(g) + 1u;
+                if (lo < 2u)     lo = 2u;
+                if (lo > max_lo) lo = max_lo;
+                while (lo < max_lo && wh3_binom3_fast(lo + 1u) <= rank) ++lo;
+                while (lo > 2u     && wh3_binom3_fast(lo) > rank)       --lo;
+            }
+            out_idx[2] = lo;
+            rank -= wh3_binom3_fast(lo);
+            hi_bound = lo;
+            k = 2u;
+        }
+        if (k == 2u) {
+            uint32_t lo = 1u;
+            const uint32_t max_lo = hi_bound - 1u;
+            if (rank > 0ULL) {
+                const double d = static_cast<double>((rank << 3) + 1ULL);
+                lo = (static_cast<uint32_t>(__builtin_sqrt(d)) + 1u) >> 1;
+                if (lo < 1u)     lo = 1u;
+                if (lo > max_lo) lo = max_lo;
+                while (lo < max_lo && wh3_binom2_fast(lo + 1u) <= rank) ++lo;
+                while (lo > 1u     && wh3_binom2_fast(lo) > rank)       --lo;
+            }
+            out_idx[1] = lo;
+            rank -= wh3_binom2_fast(lo);
+            k = 1u;
+        }
+        if (k == 1u) {
+            out_idx[0] = static_cast<uint32_t>(rank);
+        }
     }
 }
 
@@ -317,28 +341,22 @@ inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, ui
 inline uint32_t wh3_keyed_latin_rotor(uint32_t pkt_id, uint32_t L_slots, uint64_t seed) noexcept {
     if (L_slots <= 1u) return 0u;
     const uint32_t mask  = L_slots - 1u;
+    const uint32_t lgL   = wh3_ctz32(L_slots);
     const uint32_t phase = pkt_id & mask;
-    const uint64_t rnd   = static_cast<uint64_t>(pkt_id) / static_cast<uint64_t>(L_slots);
+    const uint64_t rnd   = ((L_slots & mask) == 0u)
+        ? static_cast<uint64_t>(pkt_id >> lgL)
+        : (static_cast<uint64_t>(pkt_id) / static_cast<uint64_t>(L_slots));
     uint64_t mix = (rnd * 0x9E3779B97F4A7C15ULL) ^ seed;
     mix = (mix ^ (mix >> 30)) * 0xBF58476D1CE4E5B9ULL;
     const uint32_t odd1 = static_cast<uint32_t>(mix) | 1u;
     const uint32_t odd2 = static_cast<uint32_t>(mix >> 32) | 1u;
     const uint32_t add1 = static_cast<uint32_t>((mix >> 16) ^ (rnd * 0x85EBCA6Bu));
-    const uint32_t lgL  = wh3_ctz32(L_slots);
     const uint32_t sh   = (lgL / 2u >= 1u) ? (lgL / 2u) : 1u;
     uint32_t x = (phase * odd1) & mask;
     x ^= (x >> sh);
     x = ((x + add1) * odd2) & mask;
     x ^= (x >> sh);
     return x & mask;
-}
-
-// Deterministic 64-bit auxiliary mask [bits 0..11 = H_0 (L_0), bits 12..63 = U (Z)] for column c
-inline uint64_t wh3_col_aux_mask64(uint64_t mask_key, uint32_t col_or_dummy) noexcept {
-    uint64_t z = mask_key ^ (static_cast<uint64_t>(col_or_dummy) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
 }
 
 // ============================================================================
