@@ -145,6 +145,29 @@ The validated pattern in this project was a targeted technical search that
 surfaced the primary inactivation-decoding paper, followed by a focused fetch
 of its authoritative arXiv page.
 
+## Documentation, Benchmarks & GitHub MathJax Rules
+
+### When to Update Docs
+Update `README.md`, benchmark tables/charts (`docs/charts/*.png`), `math.md`, `math_details.md`, and `docs/math/*.md` **together** before landing any milestone or algorithm/wire-profile wave:
+- **Benchmark refreshes:** Re-run quiet pinned benchmarks, regenerate all charts, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` / `BENCHMARKS.md` verbatim from verified CSVs.
+- **Algorithm / proof changes:** Keep `math.md` short (~5-minute human read, `< 18 KiB`) and split full derivations into chapters under `docs/math/` (`< 22 KiB` per chapter, indexed from `math_details.md`) so GitHub's browser MathJax never hits large-page timeouts.
+- **README tone:** Keep `README.md` crisp and product-facing — never include internal process jargon (`"Wave 3"`, `"Cycle 2"`, internal ticket IDs).
+
+### Mandatory GitHub GFM + MathJax v3 Formatting Rules
+GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeatedly break on GitHub even when regex checks pass:
+1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`, where `cmark-gfm` eats `_` subscripts into `<em>`, `*` superscripts, `\{`/`\}`, and hyphen-prefixed `degree-$\le 3$`).
+2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``** (`*$`x`$*` breaks into `$<code>x</code>$`; bold `**$`x`$**` and punctuation before `*` like `... $`x`$.*` are safe).
+3. **Display math MUST use fenced ` ```math ` blocks** (never raw `$$ ... $$`, where `cmark-gfm` strips `\\` -> `\` and `\&` -> `&`, causing MathJax `Misplaced &` errors).
+4. **Strict MathJax v3 TeX hygiene:** Never use `\[...\]`/`\(...\)`, never put `\textbackslash` inside `\text{...}`/`\texttt{...}`, always write `\mathbin{\&}` instead of bare `&`, avoid raw `|` inside GFM table math (`\mid`, `\lvert`/`\rvert`), and stick strictly to GitHub's supported MathJax v3 packages (never `physics`).
+
+### Mandatory Verification Gate Before Every Docs Push (No Exceptions)
+Before committing or pushing **any** edit to `README.md`, `BENCHMARKS.md`, `math.md`, `math_details.md`, or `docs/math/*.md`, run the 3-stage live-GitHub + real-MathJax-v3 verifier and require `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`:
+
+```bash
+python3 -B scripts/verify_github_math.py README.md
+# Add math.md math_details.md docs/math docs/BENCHMARKS.md as they are added/edited.
+```
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:7510c1e2 -->
 ## Beads Issue Tracker
 
