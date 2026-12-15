@@ -5,18 +5,14 @@
 namespace wirehair_v3 {
 namespace {
 
-inline __m512i vpclmul512_gf64(__m512i v, __m512i v_coeff, __m512i v_poly) noexcept {
-    const __m512i p_ev  = _mm512_clmulepi64_epi128(v, v_coeff, 0x00);
-    const __m512i r1_ev = _mm512_clmulepi64_epi128(p_ev, v_poly, 0x01);
-    const __m512i r2_ev = _mm512_clmulepi64_epi128(r1_ev, v_poly, 0x01);
-    const __m512i ev    = _mm512_ternarylogic_epi64(p_ev, r1_ev, r2_ev, 0x96);
-
-    const __m512i p_od  = _mm512_clmulepi64_epi128(v, v_coeff, 0x11);
-    const __m512i r1_od = _mm512_clmulepi64_epi128(p_od, v_poly, 0x01);
-    const __m512i r2_od = _mm512_clmulepi64_epi128(r1_od, v_poly, 0x01);
-    const __m512i od_hi = _mm512_bslli_epi128(_mm512_ternarylogic_epi64(p_od, r1_od, r2_od, 0x96), 8);
-
-    return _mm512_mask_blend_epi64(0xAAu, ev, od_hi);
+inline uint64_t clmul128_gf64_avx512(uint64_t a, uint64_t b) noexcept {
+    const __m128i va   = _mm_cvtsi64_si128(static_cast<long long>(a));
+    const __m128i vb   = _mm_cvtsi64_si128(static_cast<long long>(b));
+    const __m128i poly = _mm_cvtsi64_si128(static_cast<long long>(WH3_GF64_POLY));
+    const __m128i p    = _mm_clmulepi64_si128(va, vb, 0x00);
+    const __m128i r1   = _mm_clmulepi64_si128(p, poly, 0x01);
+    const __m128i r2   = _mm_clmulepi64_si128(r1, poly, 0x01);
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_xor_si128(_mm_xor_si128(p, r1), r2)));
 }
 
 void avx512_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
@@ -205,33 +201,33 @@ void avx512_plane_0transpose_mul_theta(
         for (; off + 64 <= strip_bytes; off += 64) {
             const __m512i b7 = _mm512_loadu_si512(B + 7 * strip_bytes + off);
             const __m512i hi = _mm512_srli_epi64(b7, 56);
-            _mm512_storeu_si512(R + 0 * strip_bytes + off,
-                _mm512_xor_si512(_mm512_loadu_si512(A + 0 * strip_bytes + off), _mm512_shuffle_epi8(b7, shuf_rol8)));
-            _mm512_storeu_si512(R + 1 * strip_bytes + off,
-                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 1 * strip_bytes + off),
-                                          _mm512_loadu_si512(B + 0 * strip_bytes + off), hi, 0x96));
-            _mm512_storeu_si512(R + 2 * strip_bytes + off,
-                _mm512_xor_si512(_mm512_loadu_si512(A + 2 * strip_bytes + off),
-                                 _mm512_loadu_si512(B + 1 * strip_bytes + off)));
-            _mm512_storeu_si512(R + 3 * strip_bytes + off,
-                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 3 * strip_bytes + off),
-                                          _mm512_loadu_si512(B + 2 * strip_bytes + off), hi, 0x96));
-            _mm512_storeu_si512(R + 4 * strip_bytes + off,
-                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 4 * strip_bytes + off),
-                                          _mm512_loadu_si512(B + 3 * strip_bytes + off), hi, 0x96));
-            _mm512_storeu_si512(R + 5 * strip_bytes + off,
-                _mm512_xor_si512(_mm512_loadu_si512(A + 5 * strip_bytes + off),
-                                 _mm512_loadu_si512(B + 4 * strip_bytes + off)));
-            _mm512_storeu_si512(R + 6 * strip_bytes + off,
-                _mm512_xor_si512(_mm512_loadu_si512(A + 6 * strip_bytes + off),
-                                 _mm512_loadu_si512(B + 5 * strip_bytes + off)));
+            // Reverse plane order 7..0 guarantees R == A and R == B in-place safety!
             _mm512_storeu_si512(R + 7 * strip_bytes + off,
                 _mm512_xor_si512(_mm512_loadu_si512(A + 7 * strip_bytes + off),
                                  _mm512_loadu_si512(B + 6 * strip_bytes + off)));
+            _mm512_storeu_si512(R + 6 * strip_bytes + off,
+                _mm512_xor_si512(_mm512_loadu_si512(A + 6 * strip_bytes + off),
+                                 _mm512_loadu_si512(B + 5 * strip_bytes + off)));
+            _mm512_storeu_si512(R + 5 * strip_bytes + off,
+                _mm512_xor_si512(_mm512_loadu_si512(A + 5 * strip_bytes + off),
+                                 _mm512_loadu_si512(B + 4 * strip_bytes + off)));
+            _mm512_storeu_si512(R + 4 * strip_bytes + off,
+                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 4 * strip_bytes + off),
+                                          _mm512_loadu_si512(B + 3 * strip_bytes + off), hi, 0x96));
+            _mm512_storeu_si512(R + 3 * strip_bytes + off,
+                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 3 * strip_bytes + off),
+                                          _mm512_loadu_si512(B + 2 * strip_bytes + off), hi, 0x96));
+            _mm512_storeu_si512(R + 2 * strip_bytes + off,
+                _mm512_xor_si512(_mm512_loadu_si512(A + 2 * strip_bytes + off),
+                                 _mm512_loadu_si512(B + 1 * strip_bytes + off)));
+            _mm512_storeu_si512(R + 1 * strip_bytes + off,
+                _mm512_ternarylogic_epi64(_mm512_loadu_si512(A + 1 * strip_bytes + off),
+                                          _mm512_loadu_si512(B + 0 * strip_bytes + off), hi, 0x96));
+            _mm512_storeu_si512(R + 0 * strip_bytes + off,
+                _mm512_xor_si512(_mm512_loadu_si512(A + 0 * strip_bytes + off), _mm512_shuffle_epi8(b7, shuf_rol8)));
         }
         if (off < strip_bytes) {
-            wh3_kernels_scalar().plane_0transpose_mul_theta(R_planes, A_planes, B_planes, num_blocks8, strip_bytes);
-            return;
+            wh3_scalar_plane_0transpose_tail(R, A, B, strip_bytes, off);
         }
     }
 }
@@ -245,27 +241,7 @@ void avx512_gf64_matvec_lanes(
     size_t lane_stride,
     size_t num_u64_lanes) noexcept
 {
-    const __m512i v_poly = _mm512_set1_epi64(static_cast<long long>(WH3_GF64_POLY));
-    if (num_u64_lanes == 8u) {
-        for (uint32_t r = 0; r < f_rows; ++r) {
-            uint8_t* dst = out_strips + static_cast<size_t>(r) * lane_stride;
-            __m512i acc = _mm512_setzero_si512();
-            const uint64_t* mrow = M_fxh + static_cast<size_t>(r) * h_cols;
-            for (uint32_t c = 0; c < h_cols; ++c) {
-                const uint64_t coeff = mrow[c];
-                if (coeff == 0ULL) continue;
-                const __m512i sv = _mm512_loadu_si512(rhs_strips + static_cast<size_t>(c) * lane_stride);
-                if (coeff == 1ULL) {
-                    acc = _mm512_xor_si512(acc, sv);
-                } else {
-                    const __m512i vc = _mm512_set1_epi64(static_cast<long long>(coeff));
-                    acc = _mm512_xor_si512(acc, vpclmul512_gf64(sv, vc, v_poly));
-                }
-            }
-            _mm512_storeu_si512(dst, acc);
-        }
-        return;
-    }
+    // Skylake-X / Cascade Lake compatible 128-bit PCLMULQDQ path (0 VPCLMULQDQ instructions!)
     for (uint32_t r = 0; r < f_rows; ++r) {
         uint8_t* dst = out_strips + static_cast<size_t>(r) * lane_stride;
         std::memset(dst, 0, num_u64_lanes * 8u);
@@ -278,19 +254,12 @@ void avx512_gf64_matvec_lanes(
                 avx512_xor_buf(dst, src, num_u64_lanes * 8u);
                 continue;
             }
-            const __m512i vc = _mm512_set1_epi64(static_cast<long long>(coeff));
-            size_t ln = 0;
-            for (; ln + 8 <= num_u64_lanes; ln += 8) {
-                const __m512i sv = _mm512_loadu_si512(src + ln * 8u);
-                const __m512i dv = _mm512_loadu_si512(dst + ln * 8u);
-                _mm512_storeu_si512(dst + ln * 8u, _mm512_xor_si512(dv, vpclmul512_gf64(sv, vc, v_poly)));
-            }
-            for (; ln < num_u64_lanes; ++ln) {
+            for (size_t ln = 0; ln < num_u64_lanes; ++ln) {
                 uint64_t sv = 0, dv = 0;
                 std::memcpy(&sv, src + ln * 8u, 8);
                 if (sv != 0ULL) {
                     std::memcpy(&dv, dst + ln * 8u, 8);
-                    dv ^= gf64_mul_ref(coeff, sv);
+                    dv ^= clmul128_gf64_avx512(coeff, sv);
                     std::memcpy(dst + ln * 8u, &dv, 8);
                 }
             }
@@ -373,7 +342,7 @@ void avx512_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, si
     wh3_kernels_avx2().r0_gf32_mul_add(dst, src, coeff, mult4_len);
 }
 
-const Wh3KernelTable kAvx512Table = {
+constexpr Wh3KernelTable kAvx512Table = {
     "AVX512",
     WirehairV3Isa_AVX512,
     avx512_xor_buf,
@@ -389,6 +358,13 @@ const Wh3KernelTable kAvx512Table = {
 };
 
 } // namespace
+
+void wh3_avx512_xor_buf(uint8_t* d, const uint8_t* s, size_t l) noexcept { avx512_xor_buf(d, s, l); }
+void wh3_avx512_xor_assign_multi(uint8_t* d, const uint8_t* const* s, uint32_t c, size_t l) noexcept { avx512_xor_assign_multi(d, s, c, l); }
+void wh3_avx512_xor_accum_multi(uint8_t* d, const uint8_t* const* s, uint32_t c, size_t l) noexcept { avx512_xor_accum_multi(d, s, c, l); }
+void wh3_avx512_build_tag64_table(uint8_t* t, const uint8_t* a, size_t s, size_t l) noexcept { avx512_build_tag64_table(t, a, s, l); }
+void wh3_avx512_apply_tag64_table(uint8_t* d, uint64_t m, const uint8_t* t, size_t s, size_t l) noexcept { avx512_apply_tag64_table(d, m, t, s, l); }
+void wh3_avx512_plane_0transpose_mul_theta(uint8_t* R, const uint8_t* A, const uint8_t* B, uint32_t nb, size_t sb) noexcept { avx512_plane_0transpose_mul_theta(R, A, B, nb, sb); }
 
 const Wh3KernelTable& wh3_kernels_avx512() noexcept {
     return kAvx512Table;

@@ -65,18 +65,18 @@ void neon_plane_0transpose_mul_theta(
         for (; off + 16 <= strip_bytes; off += 16) {
             const uint8x16_t b7 = vld1q_u8(B + 7 * strip_bytes + off);
             const uint8x16_t hi = vreinterpretq_u8_u64(vshrq_n_u64(vreinterpretq_u64_u8(b7), 56));
-            vst1q_u8(R + 0 * strip_bytes + off, veorq_u8(vld1q_u8(A + 0 * strip_bytes + off), vqtbl1q_u8(b7, idx_rol8)));
-            vst1q_u8(R + 1 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 1 * strip_bytes + off), vld1q_u8(B + 0 * strip_bytes + off)), hi));
-            vst1q_u8(R + 2 * strip_bytes + off, veorq_u8(vld1q_u8(A + 2 * strip_bytes + off), vld1q_u8(B + 1 * strip_bytes + off)));
-            vst1q_u8(R + 3 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 3 * strip_bytes + off), vld1q_u8(B + 2 * strip_bytes + off)), hi));
-            vst1q_u8(R + 4 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 4 * strip_bytes + off), vld1q_u8(B + 3 * strip_bytes + off)), hi));
-            vst1q_u8(R + 5 * strip_bytes + off, veorq_u8(vld1q_u8(A + 5 * strip_bytes + off), vld1q_u8(B + 4 * strip_bytes + off)));
-            vst1q_u8(R + 6 * strip_bytes + off, veorq_u8(vld1q_u8(A + 6 * strip_bytes + off), vld1q_u8(B + 5 * strip_bytes + off)));
+            // Reverse plane order 7..0 guarantees R == A and R == B in-place safety!
             vst1q_u8(R + 7 * strip_bytes + off, veorq_u8(vld1q_u8(A + 7 * strip_bytes + off), vld1q_u8(B + 6 * strip_bytes + off)));
+            vst1q_u8(R + 6 * strip_bytes + off, veorq_u8(vld1q_u8(A + 6 * strip_bytes + off), vld1q_u8(B + 5 * strip_bytes + off)));
+            vst1q_u8(R + 5 * strip_bytes + off, veorq_u8(vld1q_u8(A + 5 * strip_bytes + off), vld1q_u8(B + 4 * strip_bytes + off)));
+            vst1q_u8(R + 4 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 4 * strip_bytes + off), vld1q_u8(B + 3 * strip_bytes + off)), hi));
+            vst1q_u8(R + 3 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 3 * strip_bytes + off), vld1q_u8(B + 2 * strip_bytes + off)), hi));
+            vst1q_u8(R + 2 * strip_bytes + off, veorq_u8(vld1q_u8(A + 2 * strip_bytes + off), vld1q_u8(B + 1 * strip_bytes + off)));
+            vst1q_u8(R + 1 * strip_bytes + off, veorq_u8(veorq_u8(vld1q_u8(A + 1 * strip_bytes + off), vld1q_u8(B + 0 * strip_bytes + off)), hi));
+            vst1q_u8(R + 0 * strip_bytes + off, veorq_u8(vld1q_u8(A + 0 * strip_bytes + off), vqtbl1q_u8(b7, idx_rol8)));
         }
         if (off < strip_bytes) {
-            wh3_kernels_scalar().plane_0transpose_mul_theta(R_planes, A_planes, B_planes, num_blocks8, strip_bytes);
-            return;
+            wh3_scalar_plane_0transpose_tail(R, A, B, strip_bytes, off);
         }
     }
 }
@@ -103,21 +103,25 @@ void neon_r0_gf8_mul_add(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t
     }
 }
 
+constexpr Wh3KernelTable kNeonTable = {
+    "NEON",
+    WirehairV3Isa_NEON,
+    neon_xor_buf,
+    neon_xor_assign_multi,
+    neon_xor_accum_multi,
+    wh3_scalar_build_tag64_table,
+    wh3_scalar_apply_tag64_table,
+    neon_plane_0transpose_mul_theta,
+    wh3_scalar_gf64_matvec_lanes,
+    neon_r0_gf8_mul_add,
+    wh3_scalar_r0_gf16_mul_add,
+    wh3_scalar_r0_gf32_mul_add
+};
+
 } // namespace
 
 const Wh3KernelTable& wh3_kernels_neon() noexcept {
-    static const Wh3KernelTable tbl = []() {
-        Wh3KernelTable t = wh3_kernels_scalar();
-        t.name                       = "NEON";
-        t.isa_id                     = WirehairV3Isa_NEON;
-        t.xor_buf                    = neon_xor_buf;
-        t.xor_assign_multi           = neon_xor_assign_multi;
-        t.xor_accum_multi            = neon_xor_accum_multi;
-        t.plane_0transpose_mul_theta = neon_plane_0transpose_mul_theta;
-        t.r0_gf8_mul_add             = neon_r0_gf8_mul_add;
-        return t;
-    }();
-    return tbl;
+    return kNeonTable;
 }
 #endif
 

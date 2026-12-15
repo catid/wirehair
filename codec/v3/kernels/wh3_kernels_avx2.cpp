@@ -148,33 +148,33 @@ void avx2_plane_0transpose_mul_theta(
         for (; off + 32 <= strip_bytes; off += 32) {
             const __m256i b7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 7 * strip_bytes + off));
             const __m256i hi = _mm256_srli_epi64(b7, 56);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 0 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 0 * strip_bytes + off)), _mm256_shuffle_epi8(b7, shuf_rol8)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 1 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 1 * strip_bytes + off)),
-                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 0 * strip_bytes + off))), hi));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 2 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 2 * strip_bytes + off)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 1 * strip_bytes + off))));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 3 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 3 * strip_bytes + off)),
-                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 2 * strip_bytes + off))), hi));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 4 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 4 * strip_bytes + off)),
-                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 3 * strip_bytes + off))), hi));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 5 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 5 * strip_bytes + off)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 4 * strip_bytes + off))));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 6 * strip_bytes + off),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 6 * strip_bytes + off)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 5 * strip_bytes + off))));
+            // Reverse plane order 7..0 guarantees R == A and R == B in-place safety!
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 7 * strip_bytes + off),
                 _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 7 * strip_bytes + off)),
                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 6 * strip_bytes + off))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 6 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 6 * strip_bytes + off)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 5 * strip_bytes + off))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 5 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 5 * strip_bytes + off)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 4 * strip_bytes + off))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 4 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 4 * strip_bytes + off)),
+                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 3 * strip_bytes + off))), hi));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 3 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 3 * strip_bytes + off)),
+                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 2 * strip_bytes + off))), hi));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 2 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 2 * strip_bytes + off)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 1 * strip_bytes + off))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 1 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 1 * strip_bytes + off)),
+                                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + 0 * strip_bytes + off))), hi));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(R + 0 * strip_bytes + off),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + 0 * strip_bytes + off)), _mm256_shuffle_epi8(b7, shuf_rol8)));
         }
         if (off < strip_bytes) {
-            wh3_kernels_scalar().plane_0transpose_mul_theta(R_planes, A_planes, B_planes, num_blocks8, strip_bytes);
-            return;
+            wh3_scalar_plane_0transpose_tail(R, A, B, strip_bytes, off);
         }
     }
 }
@@ -332,7 +332,7 @@ void avx2_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size
     }
 }
 
-const Wh3KernelTable kAvx2Table = {
+constexpr Wh3KernelTable kAvx2Table = {
     "AVX2",
     WirehairV3Isa_AVX2,
     avx2_xor_buf,
@@ -348,6 +348,14 @@ const Wh3KernelTable kAvx2Table = {
 };
 
 } // namespace
+
+void wh3_avx2_xor_buf(uint8_t* d, const uint8_t* s, size_t l) noexcept { avx2_xor_buf(d, s, l); }
+void wh3_avx2_xor_assign_multi(uint8_t* d, const uint8_t* const* s, uint32_t c, size_t l) noexcept { avx2_xor_assign_multi(d, s, c, l); }
+void wh3_avx2_xor_accum_multi(uint8_t* d, const uint8_t* const* s, uint32_t c, size_t l) noexcept { avx2_xor_accum_multi(d, s, c, l); }
+void wh3_avx2_build_tag64_table(uint8_t* t, const uint8_t* a, size_t s, size_t l) noexcept { avx2_build_tag64_table(t, a, s, l); }
+void wh3_avx2_apply_tag64_table(uint8_t* d, uint64_t m, const uint8_t* t, size_t s, size_t l) noexcept { avx2_apply_tag64_table(d, m, t, s, l); }
+void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R, const uint8_t* A, const uint8_t* B, uint32_t nb, size_t sb) noexcept { avx2_plane_0transpose_mul_theta(R, A, B, nb, sb); }
+void wh3_avx2_gf64_matvec_lanes(uint8_t* o, const uint64_t* M, const uint8_t* r, uint32_t fr, uint32_t hc, size_t ls, size_t nl) noexcept { avx2_gf64_matvec_lanes(o, M, r, fr, hc, ls, nl); }
 
 const Wh3KernelTable& wh3_kernels_avx2() noexcept {
     return kAvx2Table;

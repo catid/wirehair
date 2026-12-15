@@ -1,4 +1,5 @@
 #include "wh3_kernels.hpp"
+#include <atomic>
 #include <cstring>
 
 namespace wirehair_v3 {
@@ -133,6 +134,44 @@ void scalar_apply_tag64_table(
     }
 }
 
+void scalar_plane_0transpose_tail_impl(
+    uint8_t* R,
+    const uint8_t* A,
+    const uint8_t* B,
+    size_t strip_bytes,
+    size_t start_off) noexcept
+{
+    for (size_t off = start_off; off + 8 <= strip_bytes; off += 8) {
+        const uint64_t a0 = load_u64(A + 0 * strip_bytes + off);
+        const uint64_t a1 = load_u64(A + 1 * strip_bytes + off);
+        const uint64_t a2 = load_u64(A + 2 * strip_bytes + off);
+        const uint64_t a3 = load_u64(A + 3 * strip_bytes + off);
+        const uint64_t a4 = load_u64(A + 4 * strip_bytes + off);
+        const uint64_t a5 = load_u64(A + 5 * strip_bytes + off);
+        const uint64_t a6 = load_u64(A + 6 * strip_bytes + off);
+        const uint64_t a7 = load_u64(A + 7 * strip_bytes + off);
+
+        const uint64_t b0 = load_u64(B + 0 * strip_bytes + off);
+        const uint64_t b1 = load_u64(B + 1 * strip_bytes + off);
+        const uint64_t b2 = load_u64(B + 2 * strip_bytes + off);
+        const uint64_t b3 = load_u64(B + 3 * strip_bytes + off);
+        const uint64_t b4 = load_u64(B + 4 * strip_bytes + off);
+        const uint64_t b5 = load_u64(B + 5 * strip_bytes + off);
+        const uint64_t b6 = load_u64(B + 6 * strip_bytes + off);
+        const uint64_t b7 = load_u64(B + 7 * strip_bytes + off);
+
+        const uint64_t hi = b7 >> 56;
+        store_u64(R + 0 * strip_bytes + off, a0 ^ rol64_8(b7));
+        store_u64(R + 1 * strip_bytes + off, a1 ^ b0 ^ hi);
+        store_u64(R + 2 * strip_bytes + off, a2 ^ b1);
+        store_u64(R + 3 * strip_bytes + off, a3 ^ b2 ^ hi);
+        store_u64(R + 4 * strip_bytes + off, a4 ^ b3 ^ hi);
+        store_u64(R + 5 * strip_bytes + off, a5 ^ b4);
+        store_u64(R + 6 * strip_bytes + off, a6 ^ b5);
+        store_u64(R + 7 * strip_bytes + off, a7 ^ b6);
+    }
+}
+
 void scalar_plane_0transpose_mul_theta(
     uint8_t* R_planes,
     const uint8_t* A_planes,
@@ -142,38 +181,8 @@ void scalar_plane_0transpose_mul_theta(
 {
     for (uint32_t blk = 0; blk < num_blocks8; ++blk) {
         const size_t base = static_cast<size_t>(blk) * 8u * strip_bytes;
-        const uint8_t* A = A_planes + base;
-        const uint8_t* B = B_planes + base;
-        uint8_t* R       = R_planes + base;
-        for (size_t off = 0; off + 8 <= strip_bytes; off += 8) {
-            const uint64_t a0 = load_u64(A + 0 * strip_bytes + off);
-            const uint64_t a1 = load_u64(A + 1 * strip_bytes + off);
-            const uint64_t a2 = load_u64(A + 2 * strip_bytes + off);
-            const uint64_t a3 = load_u64(A + 3 * strip_bytes + off);
-            const uint64_t a4 = load_u64(A + 4 * strip_bytes + off);
-            const uint64_t a5 = load_u64(A + 5 * strip_bytes + off);
-            const uint64_t a6 = load_u64(A + 6 * strip_bytes + off);
-            const uint64_t a7 = load_u64(A + 7 * strip_bytes + off);
-
-            const uint64_t b0 = load_u64(B + 0 * strip_bytes + off);
-            const uint64_t b1 = load_u64(B + 1 * strip_bytes + off);
-            const uint64_t b2 = load_u64(B + 2 * strip_bytes + off);
-            const uint64_t b3 = load_u64(B + 3 * strip_bytes + off);
-            const uint64_t b4 = load_u64(B + 4 * strip_bytes + off);
-            const uint64_t b5 = load_u64(B + 5 * strip_bytes + off);
-            const uint64_t b6 = load_u64(B + 6 * strip_bytes + off);
-            const uint64_t b7 = load_u64(B + 7 * strip_bytes + off);
-
-            const uint64_t hi = b7 >> 56;
-            store_u64(R + 0 * strip_bytes + off, a0 ^ rol64_8(b7));
-            store_u64(R + 1 * strip_bytes + off, a1 ^ b0 ^ hi);
-            store_u64(R + 2 * strip_bytes + off, a2 ^ b1);
-            store_u64(R + 3 * strip_bytes + off, a3 ^ b2 ^ hi);
-            store_u64(R + 4 * strip_bytes + off, a4 ^ b3 ^ hi);
-            store_u64(R + 5 * strip_bytes + off, a5 ^ b4);
-            store_u64(R + 6 * strip_bytes + off, a6 ^ b5);
-            store_u64(R + 7 * strip_bytes + off, a7 ^ b6);
-        }
+        scalar_plane_0transpose_tail_impl(
+            R_planes + base, A_planes + base, B_planes + base, strip_bytes, 0u);
     }
 }
 
@@ -279,7 +288,7 @@ void scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, si
     }
 }
 
-const Wh3KernelTable kScalarTable = {
+constexpr Wh3KernelTable kScalarTable = {
     "SCALAR",
     WirehairV3Isa_Scalar,
     scalar_xor_buf,
@@ -295,14 +304,15 @@ const Wh3KernelTable kScalarTable = {
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
-struct X86Caps {
-    bool ssse3       = false;
-    bool sse41       = false;
-    bool pclmul      = false;
-    bool avx2        = false;
-    bool gfni        = false;
-    bool vpclmul     = false;
-    bool avx512_core = false;
+enum X86CapBits : uint32_t {
+    CAP_INIT        = (1u << 0),
+    CAP_SSSE3       = (1u << 1),
+    CAP_SSE41       = (1u << 2),
+    CAP_PCLMUL      = (1u << 3),
+    CAP_AVX2        = (1u << 4),
+    CAP_GFNI        = (1u << 5),
+    CAP_VPCLMUL     = (1u << 6),
+    CAP_AVX512_CORE = (1u << 7)
 };
 
 inline void cpuid_ex(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) noexcept {
@@ -318,44 +328,70 @@ inline uint64_t xgetbv_0() noexcept {
     return (static_cast<uint64_t>(edx) << 32) | eax;
 }
 
-X86Caps detect_x86_caps() noexcept {
-    X86Caps caps;
+uint32_t detect_x86_caps_bits() noexcept {
+    uint32_t bits = CAP_INIT;
     uint32_t r0[4] = {};
     cpuid_ex(0u, 0u, r0);
     const uint32_t max_leaf = r0[0];
-    if (max_leaf < 1u) return caps;
+    if (max_leaf < 1u) return bits;
 
     uint32_t r1[4] = {};
     cpuid_ex(1u, 0u, r1);
-    caps.pclmul = ((r1[2] >> 1) & 1u) != 0u;
-    caps.ssse3  = ((r1[2] >> 9) & 1u) != 0u;
-    caps.sse41  = ((r1[2] >> 19) & 1u) != 0u;
+    if ((r1[2] >> 1) & 1u)  bits |= CAP_PCLMUL;
+    if ((r1[2] >> 9) & 1u)  bits |= CAP_SSSE3;
+    if ((r1[2] >> 19) & 1u) bits |= CAP_SSE41;
     const bool osxsave = ((r1[2] >> 27) & 1u) != 0u;
     const bool avx     = ((r1[2] >> 28) & 1u) != 0u;
 
-    if (!osxsave || !avx || max_leaf < 7u) return caps;
+    if (!osxsave || !avx || max_leaf < 7u) return bits;
 
     const uint64_t xcr0 = xgetbv_0();
     const bool os_avx    = (xcr0 & 0x6ULL) == 0x6ULL;
     const bool os_avx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;
-    if (!os_avx) return caps;
+    if (!os_avx) return bits;
 
     uint32_t r7[4] = {};
     cpuid_ex(7u, 0u, r7);
-    caps.avx2    = ((r7[1] >> 5) & 1u) != 0u;
-    caps.gfni    = ((r7[2] >> 8) & 1u) != 0u;
-    caps.vpclmul = ((r7[2] >> 10) & 1u) != 0u;
+    if ((r7[1] >> 5) & 1u)  bits |= CAP_AVX2;
+    if ((r7[2] >> 8) & 1u)  bits |= CAP_GFNI;
+    if ((r7[2] >> 10) & 1u) bits |= CAP_VPCLMUL;
 
     const bool f512  = ((r7[1] >> 16) & 1u) != 0u;
     const bool dq512 = ((r7[1] >> 17) & 1u) != 0u;
     const bool bw512 = ((r7[1] >> 30) & 1u) != 0u;
     const bool vl512 = ((r7[1] >> 31) & 1u) != 0u;
-    caps.avx512_core = os_avx512 && f512 && dq512 && bw512 && vl512;
-    return caps;
+    if (os_avx512 && f512 && dq512 && bw512 && vl512) bits |= CAP_AVX512_CORE;
+    return bits;
+}
+
+std::atomic<uint32_t> g_x86_caps{0u};
+
+inline uint32_t get_x86_caps_bits() noexcept {
+    uint32_t b = g_x86_caps.load(std::memory_order_relaxed);
+    if ((b & CAP_INIT) == 0u) {
+        b = detect_x86_caps_bits();
+        g_x86_caps.store(b, std::memory_order_relaxed);
+    }
+    return b;
 }
 #endif
 
 } // namespace
+
+void wh3_scalar_plane_0transpose_tail(
+    uint8_t* R,
+    const uint8_t* A,
+    const uint8_t* B,
+    size_t strip_bytes,
+    size_t start_off) noexcept
+{
+    scalar_plane_0transpose_tail_impl(R, A, B, strip_bytes, start_off);
+}
+void wh3_scalar_build_tag64_table(uint8_t* t, const uint8_t* a, size_t s, size_t l) noexcept { scalar_build_tag64_table(t, a, s, l); }
+void wh3_scalar_apply_tag64_table(uint8_t* d, uint64_t m, const uint8_t* t, size_t s, size_t l) noexcept { scalar_apply_tag64_table(d, m, t, s, l); }
+void wh3_scalar_gf64_matvec_lanes(uint8_t* o, const uint64_t* M, const uint8_t* r, uint32_t fr, uint32_t hc, size_t ls, size_t nl) noexcept { scalar_gf64_matvec_lanes(o, M, r, fr, hc, ls, nl); }
+void wh3_scalar_r0_gf16_mul_add(uint8_t* d, const uint8_t* s, uint16_t c, size_t l) noexcept { scalar_r0_gf16_mul_add(d, s, c, l); }
+void wh3_scalar_r0_gf32_mul_add(uint8_t* d, const uint8_t* s, uint32_t c, size_t l) noexcept { scalar_r0_gf32_mul_add(d, s, c, l); }
 
 const Wh3KernelTable& wh3_kernels_scalar() noexcept {
     return kScalarTable;
@@ -363,33 +399,39 @@ const Wh3KernelTable& wh3_kernels_scalar() noexcept {
 
 const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
-    static const X86Caps caps = detect_x86_caps();
+    const uint32_t caps = get_x86_caps_bits();
+    constexpr uint32_t kNeedSsse3      = CAP_SSSE3 | CAP_SSE41 | CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx2       = CAP_AVX2 | CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx2Gfni   = CAP_AVX2 | CAP_GFNI | CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx512     = CAP_AVX512_CORE | CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx512Gfni = CAP_AVX512_CORE | CAP_GFNI | CAP_PCLMUL | CAP_VPCLMUL;
+
     switch (override_isa) {
         case WirehairV3Isa_Scalar:
             return wh3_kernels_scalar();
         case WirehairV3Isa_SSSE3:
 #if defined(WH3_COMPILED_SSSE3)
-            if (caps.ssse3 && caps.sse41 && caps.pclmul) return wh3_kernels_ssse3();
+            if ((caps & kNeedSsse3) == kNeedSsse3) return wh3_kernels_ssse3();
 #endif
             return wh3_kernels_scalar();
         case WirehairV3Isa_AVX2:
 #if defined(WH3_COMPILED_AVX2)
-            if (caps.avx2 && caps.pclmul) return wh3_kernels_avx2();
+            if ((caps & kNeedAvx2) == kNeedAvx2) return wh3_kernels_avx2();
 #endif
             return wh3_kernels_scalar();
         case WirehairV3Isa_AVX2_GFNI:
 #if defined(WH3_COMPILED_AVX2_GFNI)
-            if (caps.avx2 && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx2_gfni();
+            if ((caps & kNeedAvx2Gfni) == kNeedAvx2Gfni) return wh3_kernels_avx2_gfni();
 #endif
             return wh3_kernels_scalar();
         case WirehairV3Isa_AVX512:
 #if defined(WH3_COMPILED_AVX512)
-            if (caps.avx512_core && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512();
+            if ((caps & kNeedAvx512) == kNeedAvx512) return wh3_kernels_avx512();
 #endif
             return wh3_kernels_scalar();
         case WirehairV3Isa_AVX512_GFNI:
 #if defined(WH3_COMPILED_AVX512_GFNI)
-            if (caps.avx512_core && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512_gfni();
+            if ((caps & kNeedAvx512Gfni) == kNeedAvx512Gfni) return wh3_kernels_avx512_gfni();
 #endif
             return wh3_kernels_scalar();
         case WirehairV3Isa_NEON:
@@ -398,19 +440,19 @@ const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noe
         case WirehairV3Isa_Padding:
         default:
 #if defined(WH3_COMPILED_AVX512_GFNI)
-            if (caps.avx512_core && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512_gfni();
+            if ((caps & kNeedAvx512Gfni) == kNeedAvx512Gfni) return wh3_kernels_avx512_gfni();
 #endif
 #if defined(WH3_COMPILED_AVX512)
-            if (caps.avx512_core && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512();
+            if ((caps & kNeedAvx512) == kNeedAvx512) return wh3_kernels_avx512();
 #endif
 #if defined(WH3_COMPILED_AVX2_GFNI)
-            if (caps.avx2 && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx2_gfni();
+            if ((caps & kNeedAvx2Gfni) == kNeedAvx2Gfni) return wh3_kernels_avx2_gfni();
 #endif
 #if defined(WH3_COMPILED_AVX2)
-            if (caps.avx2 && caps.pclmul) return wh3_kernels_avx2();
+            if ((caps & kNeedAvx2) == kNeedAvx2) return wh3_kernels_avx2();
 #endif
 #if defined(WH3_COMPILED_SSSE3)
-            if (caps.ssse3 && caps.sse41 && caps.pclmul) return wh3_kernels_ssse3();
+            if ((caps & kNeedSsse3) == kNeedSsse3) return wh3_kernels_ssse3();
 #endif
             return wh3_kernels_scalar();
     }
