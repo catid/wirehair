@@ -13,25 +13,36 @@ if(NOT EXISTS "${MANIFEST}")
     message(FATAL_ERROR "ELF export manifest does not exist: ${MANIFEST}")
 endif()
 
-# Parse the deliberately small linker-map grammar strictly.  Keeping this
-# parser independent from the linker's parser catches malformed or accidentally
-# broadened manifests before they can become ABI policy.
+# Parse the deliberately small multi-version linker-map grammar strictly.
+# Keeping this parser independent from the linker's parser catches malformed,
+# mis-versioned, or accidentally broadened manifests before they become ABI.
 file(STRINGS "${MANIFEST}" manifest_lines)
 set(state version)
-set(abi_version "")
+set(current_version "")
+set(abi_versions "")
 set(public_symbols "")
+set(stanza_symbols "")
+set(expected_exports "")
+set(saw_local_wildcard FALSE)
+
 foreach(line IN LISTS manifest_lines)
     string(STRIP "${line}" line)
     if(line STREQUAL "")
         continue()
     endif()
 
-    if(state STREQUAL version)
+    if(state STREQUAL version OR state STREQUAL between_or_done)
         if(NOT line MATCHES "^([A-Za-z_][A-Za-z0-9_.]*)[ \t]*\\{$")
             message(FATAL_ERROR
                 "Malformed export manifest version line: '${line}'")
         endif()
-        set(abi_version "${CMAKE_MATCH_1}")
+        set(current_version "${CMAKE_MATCH_1}")
+        if(current_version IN_LIST abi_versions)
+            message(FATAL_ERROR
+                "Duplicate version node in export manifest: ${current_version}")
+        endif()
+        list(APPEND abi_versions "${current_version}")
+        set(stanza_symbols "")
         set(state global)
     elseif(state STREQUAL global)
         if(NOT line STREQUAL "global:")
@@ -41,18 +52,38 @@ foreach(line IN LISTS manifest_lines)
         set(state symbols)
     elseif(state STREQUAL symbols)
         if(line STREQUAL "local:")
-            if(NOT public_symbols)
-                message(FATAL_ERROR "Export manifest has no public symbols")
+            if(NOT stanza_symbols)
+                message(FATAL_ERROR
+                    "Export manifest stanza ${current_version} has no public symbols")
             endif()
             set(state wildcard)
+        elseif(line MATCHES "^\\}([ \t]+([A-Za-z_][A-Za-z0-9_.]*))?;$")
+            set(parent_version "${CMAKE_MATCH_2}")
+            if(NOT stanza_symbols)
+                message(FATAL_ERROR
+                    "Export manifest stanza ${current_version} has no public symbols")
+            endif()
+            if(NOT saw_local_wildcard)
+                message(FATAL_ERROR
+                    "Export manifest must hide unlisted symbols with 'local: *;' before derived stanza ${current_version}")
+            endif()
+            if(NOT parent_version STREQUAL "")
+                if(parent_version STREQUAL current_version OR
+                   NOT parent_version IN_LIST abi_versions)
+                    message(FATAL_ERROR
+                        "Export manifest stanza ${current_version} references unknown parent '${parent_version}'")
+                endif()
+            endif()
+            set(state between_or_done)
         elseif(line MATCHES "^(wirehair_[A-Za-z0-9_]+);$")
             set(symbol "${CMAKE_MATCH_1}")
-            list(FIND public_symbols "${symbol}" duplicate_index)
-            if(NOT duplicate_index EQUAL -1)
+            if(symbol IN_LIST public_symbols)
                 message(FATAL_ERROR
                     "Duplicate public symbol in export manifest: ${symbol}")
             endif()
             list(APPEND public_symbols "${symbol}")
+            list(APPEND stanza_symbols "${symbol}")
+            list(APPEND expected_exports "${symbol}@@${current_version}")
         else()
             message(FATAL_ERROR
                 "Malformed public symbol in export manifest: '${line}'")
@@ -62,19 +93,29 @@ foreach(line IN LISTS manifest_lines)
             message(FATAL_ERROR
                 "Export manifest must hide every unlisted symbol; found '${line}'")
         endif()
+        set(saw_local_wildcard TRUE)
         set(state close)
     elseif(state STREQUAL close)
-        if(NOT line STREQUAL "};")
+        if(NOT line MATCHES "^\\}([ \t]+([A-Za-z_][A-Za-z0-9_.]*))?;$")
             message(FATAL_ERROR
                 "Malformed export manifest closing line: '${line}'")
         endif()
-        set(state done)
+        set(parent_version "${CMAKE_MATCH_2}")
+        if(NOT parent_version STREQUAL "")
+            if(parent_version STREQUAL current_version OR
+               NOT parent_version IN_LIST abi_versions)
+                message(FATAL_ERROR
+                    "Export manifest stanza ${current_version} references unknown parent '${parent_version}'")
+            endif()
+        endif()
+        set(state between_or_done)
     else()
         message(FATAL_ERROR
-            "Unexpected content after export manifest: '${line}'")
+            "Unexpected parser state '${state}' at '${line}'")
     endif()
 endforeach()
-if(NOT state STREQUAL done)
+
+if(NOT state STREQUAL between_or_done OR NOT saw_local_wildcard)
     message(FATAL_ERROR
         "Truncated export manifest; parser stopped in '${state}' state")
 endif()
@@ -91,11 +132,7 @@ if(NOT nm_result EQUAL 0)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/ParseElfExports.cmake")
-wirehair_parse_elf_exports("${nm_output}" "${abi_version}" actual_exports)
-set(expected_exports "")
-foreach(symbol IN LISTS public_symbols)
-    list(APPEND expected_exports "${symbol}@@${abi_version}")
-endforeach()
+wirehair_parse_elf_exports("${nm_output}" "${abi_versions}" actual_exports)
 list(SORT expected_exports)
 list(SORT actual_exports)
 
@@ -112,13 +149,15 @@ if(NOT actual_exports STREQUAL expected_exports)
             list(APPEND extra "${symbol}")
         endif()
     endforeach()
+    string(REPLACE ";" ", " abi_versions_str "${abi_versions}")
     message(FATAL_ERROR
         "ELF dynamic export mismatch for ${LIBRARY}\n"
-        "ABI version: ${abi_version}\n"
+        "ABI versions: ${abi_versions_str}\n"
         "Missing: ${missing}\nExtra: ${extra}\n"
         "Complete nm output:\n${nm_output}")
 endif()
 
 list(LENGTH public_symbols public_symbol_count)
+string(REPLACE ";" ", " abi_versions_str "${abi_versions}")
 message(STATUS
-    "Verified ${public_symbol_count} public ELF symbols at ${abi_version}")
+    "Verified ${public_symbol_count} public ELF symbols across [${abi_versions_str}]")

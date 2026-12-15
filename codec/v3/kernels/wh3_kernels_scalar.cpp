@@ -1,0 +1,431 @@
+#include "wh3_kernels.hpp"
+#include <cstring>
+
+namespace wirehair_v3 {
+namespace {
+
+// Strict baseline-clean unaligned 64-bit load/store via memcpy (0 UB, 0 SIMD leaks)
+inline uint64_t load_u64(const void* p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline void store_u64(void* p, uint64_t v) noexcept {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+inline uint64_t rol64_8(uint64_t x) noexcept {
+    return (x << 8) | (x >> 56);
+}
+
+void scalar_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        store_u64(dst + i +  0, load_u64(dst + i +  0) ^ load_u64(src + i +  0));
+        store_u64(dst + i +  8, load_u64(dst + i +  8) ^ load_u64(src + i +  8));
+        store_u64(dst + i + 16, load_u64(dst + i + 16) ^ load_u64(src + i + 16));
+        store_u64(dst + i + 24, load_u64(dst + i + 24) ^ load_u64(src + i + 24));
+    }
+    for (; i + 8 <= len; i += 8) {
+        store_u64(dst + i, load_u64(dst + i) ^ load_u64(src + i));
+    }
+    for (; i < len; ++i) {
+        dst[i] ^= src[i];
+    }
+}
+
+void scalar_xor_assign_multi(
+    uint8_t* dst,
+    const uint8_t* const* srcs,
+    uint32_t count,
+    size_t len) noexcept
+{
+    if (count == 0u) {
+        std::memset(dst, 0, len);
+        return;
+    }
+    if (count == 1u) {
+        std::memcpy(dst, srcs[0], len);
+        return;
+    }
+    const uint8_t* s0 = srcs[0];
+    const uint8_t* s1 = srcs[1];
+    size_t i = 0;
+    if (count == 5u) {
+        const uint8_t* s2 = srcs[2];
+        const uint8_t* s3 = srcs[3];
+        const uint8_t* s4 = srcs[4];
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v = (load_u64(s0 + i) ^ load_u64(s1 + i)) ^
+                         (load_u64(s2 + i) ^ load_u64(s3 + i)) ^ load_u64(s4 + i);
+            store_u64(dst + i, v);
+        }
+        for (; i < len; ++i) {
+            dst[i] = static_cast<uint8_t>((s0[i] ^ s1[i]) ^ (s2[i] ^ s3[i]) ^ s4[i]);
+        }
+        return;
+    }
+    for (; i + 8 <= len; i += 8) {
+        store_u64(dst + i, load_u64(s0 + i) ^ load_u64(s1 + i));
+    }
+    for (; i < len; ++i) {
+        dst[i] = static_cast<uint8_t>(s0[i] ^ s1[i]);
+    }
+    for (uint32_t k = 2u; k < count; ++k) {
+        scalar_xor_buf(dst, srcs[k], len);
+    }
+}
+
+void scalar_xor_accum_multi(
+    uint8_t* dst,
+    const uint8_t* const* srcs,
+    uint32_t count,
+    size_t len) noexcept
+{
+    for (uint32_t k = 0u; k < count; ++k) {
+        scalar_xor_buf(dst, srcs[k], len);
+    }
+}
+
+void scalar_build_tag64_table(
+    uint8_t* table_8x256,
+    const uint8_t* aux64,
+    size_t strip_stride,
+    size_t strip_len) noexcept
+{
+    for (uint32_t b = 0; b < 8u; ++b) {
+        uint8_t* bank = table_8x256 + (static_cast<size_t>(b) * 256u * strip_stride);
+        std::memset(bank, 0, strip_len);
+        for (uint32_t bit = 0; bit < 8u; ++bit) {
+            const uint8_t* src = aux64 + (static_cast<size_t>(b * 8u + bit) * strip_stride);
+            const uint32_t step = 1u << bit;
+            std::memcpy(bank + step * strip_stride, src, strip_len);
+            for (uint32_t m = 1u; m < step; ++m) {
+                uint8_t* out = bank + (step + m) * strip_stride;
+                const uint8_t* prev = bank + m * strip_stride;
+                size_t i = 0;
+                for (; i + 8 <= strip_len; i += 8) {
+                    store_u64(out + i, load_u64(prev + i) ^ load_u64(src + i));
+                }
+                for (; i < strip_len; ++i) {
+                    out[i] = static_cast<uint8_t>(prev[i] ^ src[i]);
+                }
+            }
+        }
+    }
+}
+
+void scalar_apply_tag64_table(
+    uint8_t* dst,
+    uint64_t mask64,
+    const uint8_t* table_8x256,
+    size_t strip_stride,
+    size_t strip_len) noexcept
+{
+    if (mask64 == 0ULL) return;
+    for (uint32_t b = 0; b < 8u; ++b) {
+        const uint32_t idx = static_cast<uint32_t>((mask64 >> (8u * b)) & 0xFFULL);
+        if (idx != 0u) {
+            const uint8_t* row = table_8x256 + (static_cast<size_t>(b * 256u + idx) * strip_stride);
+            scalar_xor_buf(dst, row, strip_len);
+        }
+    }
+}
+
+void scalar_plane_0transpose_mul_theta(
+    uint8_t* R_planes,
+    const uint8_t* A_planes,
+    const uint8_t* B_planes,
+    uint32_t num_blocks8,
+    size_t strip_bytes) noexcept
+{
+    for (uint32_t blk = 0; blk < num_blocks8; ++blk) {
+        const size_t base = static_cast<size_t>(blk) * 8u * strip_bytes;
+        const uint8_t* A = A_planes + base;
+        const uint8_t* B = B_planes + base;
+        uint8_t* R       = R_planes + base;
+        for (size_t off = 0; off + 8 <= strip_bytes; off += 8) {
+            const uint64_t a0 = load_u64(A + 0 * strip_bytes + off);
+            const uint64_t a1 = load_u64(A + 1 * strip_bytes + off);
+            const uint64_t a2 = load_u64(A + 2 * strip_bytes + off);
+            const uint64_t a3 = load_u64(A + 3 * strip_bytes + off);
+            const uint64_t a4 = load_u64(A + 4 * strip_bytes + off);
+            const uint64_t a5 = load_u64(A + 5 * strip_bytes + off);
+            const uint64_t a6 = load_u64(A + 6 * strip_bytes + off);
+            const uint64_t a7 = load_u64(A + 7 * strip_bytes + off);
+
+            const uint64_t b0 = load_u64(B + 0 * strip_bytes + off);
+            const uint64_t b1 = load_u64(B + 1 * strip_bytes + off);
+            const uint64_t b2 = load_u64(B + 2 * strip_bytes + off);
+            const uint64_t b3 = load_u64(B + 3 * strip_bytes + off);
+            const uint64_t b4 = load_u64(B + 4 * strip_bytes + off);
+            const uint64_t b5 = load_u64(B + 5 * strip_bytes + off);
+            const uint64_t b6 = load_u64(B + 6 * strip_bytes + off);
+            const uint64_t b7 = load_u64(B + 7 * strip_bytes + off);
+
+            const uint64_t hi = b7 >> 56;
+            store_u64(R + 0 * strip_bytes + off, a0 ^ rol64_8(b7));
+            store_u64(R + 1 * strip_bytes + off, a1 ^ b0 ^ hi);
+            store_u64(R + 2 * strip_bytes + off, a2 ^ b1);
+            store_u64(R + 3 * strip_bytes + off, a3 ^ b2 ^ hi);
+            store_u64(R + 4 * strip_bytes + off, a4 ^ b3 ^ hi);
+            store_u64(R + 5 * strip_bytes + off, a5 ^ b4);
+            store_u64(R + 6 * strip_bytes + off, a6 ^ b5);
+            store_u64(R + 7 * strip_bytes + off, a7 ^ b6);
+        }
+    }
+}
+
+void scalar_gf64_matvec_lanes(
+    uint8_t* out_strips,
+    const uint64_t* M_fxh,
+    const uint8_t* rhs_strips,
+    uint32_t f_rows,
+    uint32_t h_cols,
+    size_t lane_stride,
+    size_t num_u64_lanes) noexcept
+{
+    for (uint32_t r = 0; r < f_rows; ++r) {
+        uint8_t* dst = out_strips + static_cast<size_t>(r) * lane_stride;
+        std::memset(dst, 0, num_u64_lanes * 8u);
+        const uint64_t* mrow = M_fxh + static_cast<size_t>(r) * h_cols;
+        for (uint32_t c = 0; c < h_cols; ++c) {
+            const uint64_t coeff = mrow[c];
+            if (coeff == 0ULL) continue;
+            const uint8_t* src = rhs_strips + static_cast<size_t>(c) * lane_stride;
+            if (coeff == 1ULL) {
+                scalar_xor_buf(dst, src, num_u64_lanes * 8u);
+                continue;
+            }
+            for (size_t ln = 0; ln < num_u64_lanes; ++ln) {
+                const uint64_t sv = load_u64(src + ln * 8u);
+                if (sv != 0ULL) {
+                    store_u64(dst + ln * 8u, load_u64(dst + ln * 8u) ^ gf64_mul_ref(coeff, sv));
+                }
+            }
+        }
+    }
+}
+
+void scalar_r0_gf8_mul_add(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t len) noexcept {
+    if (coeff == 0u) return;
+    if (coeff == 1u) {
+        scalar_xor_buf(dst, src, len);
+        return;
+    }
+    uint8_t lut_lo[16], lut_hi[16];
+    gf8_build_nibble_luts(coeff, lut_lo, lut_hi);
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t v = src[i];
+        dst[i] ^= static_cast<uint8_t>(lut_lo[v & 0x0Fu] ^ lut_hi[v >> 4]);
+    }
+}
+
+void scalar_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept {
+    if (coeff == 0u) return;
+    if (coeff == 1u) {
+        scalar_xor_buf(dst, src, even_len);
+        return;
+    }
+    const uint8_t a  = static_cast<uint8_t>(coeff & 0xFFu);
+    const uint8_t b  = static_cast<uint8_t>((coeff >> 8) & 0xFFu);
+    const uint8_t kb = gf8_mul_ref(WH3_GF16_KAPPA, b);
+    const uint8_t ab = static_cast<uint8_t>(a ^ b);
+    uint8_t a_lo[16], a_hi[16], kb_lo[16], kb_hi[16], b_lo[16], b_hi[16], ab_lo[16], ab_hi[16];
+    gf8_build_nibble_luts(a,  a_lo,  a_hi);
+    gf8_build_nibble_luts(kb, kb_lo, kb_hi);
+    gf8_build_nibble_luts(b,  b_lo,  b_hi);
+    gf8_build_nibble_luts(ab, ab_lo, ab_hi);
+    for (size_t i = 0; i + 2 <= even_len; i += 2) {
+        const uint8_t x = src[i];
+        const uint8_t y = src[i + 1];
+        const uint8_t ax  = static_cast<uint8_t>(a_lo[x & 0x0Fu]  ^ a_hi[x >> 4]);
+        const uint8_t kby = static_cast<uint8_t>(kb_lo[y & 0x0Fu] ^ kb_hi[y >> 4]);
+        const uint8_t bx  = static_cast<uint8_t>(b_lo[x & 0x0Fu]  ^ b_hi[x >> 4]);
+        const uint8_t aby = static_cast<uint8_t>(ab_lo[y & 0x0Fu] ^ ab_hi[y >> 4]);
+        dst[i]     ^= static_cast<uint8_t>(ax ^ kby);
+        dst[i + 1] ^= static_cast<uint8_t>(bx ^ aby);
+    }
+}
+
+void scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept {
+    if (coeff == 0u) return;
+    if (coeff == 1u) {
+        scalar_xor_buf(dst, src, mult4_len);
+        return;
+    }
+    uint8_t M[4][4];
+    gf32_expand_byte_matrix(coeff, M);
+    uint8_t lo[4][4][16], hi[4][4][16];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            gf8_build_nibble_luts(M[r][c], lo[r][c], hi[r][c]);
+        }
+    }
+    for (size_t i = 0; i + 4 <= mult4_len; i += 4) {
+        const uint8_t b0 = src[i + 0];
+        const uint8_t b1 = src[i + 1];
+        const uint8_t b2 = src[i + 2];
+        const uint8_t b3 = src[i + 3];
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t v = static_cast<uint8_t>(
+                lo[r][0][b0 & 0x0Fu] ^ hi[r][0][b0 >> 4] ^
+                lo[r][1][b1 & 0x0Fu] ^ hi[r][1][b1 >> 4] ^
+                lo[r][2][b2 & 0x0Fu] ^ hi[r][2][b2 >> 4] ^
+                lo[r][3][b3 & 0x0Fu] ^ hi[r][3][b3 >> 4]);
+            dst[i + static_cast<size_t>(r)] ^= v;
+        }
+    }
+}
+
+const Wh3KernelTable kScalarTable = {
+    "SCALAR",
+    WirehairV3Isa_Scalar,
+    scalar_xor_buf,
+    scalar_xor_assign_multi,
+    scalar_xor_accum_multi,
+    scalar_build_tag64_table,
+    scalar_apply_tag64_table,
+    scalar_plane_0transpose_mul_theta,
+    scalar_gf64_matvec_lanes,
+    scalar_r0_gf8_mul_add,
+    scalar_r0_gf16_mul_add,
+    scalar_r0_gf32_mul_add
+};
+
+#if defined(__x86_64__) || defined(_M_X64)
+struct X86Caps {
+    bool ssse3       = false;
+    bool sse41       = false;
+    bool pclmul      = false;
+    bool avx2        = false;
+    bool gfni        = false;
+    bool vpclmul     = false;
+    bool avx512_core = false;
+};
+
+inline void cpuid_ex(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) noexcept {
+    __asm__ volatile(
+        "cpuid"
+        : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
+        : "a"(leaf), "c"(subleaf));
+}
+
+inline uint64_t xgetbv_0() noexcept {
+    uint32_t eax = 0, edx = 0;
+    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+}
+
+X86Caps detect_x86_caps() noexcept {
+    X86Caps caps;
+    uint32_t r0[4] = {};
+    cpuid_ex(0u, 0u, r0);
+    const uint32_t max_leaf = r0[0];
+    if (max_leaf < 1u) return caps;
+
+    uint32_t r1[4] = {};
+    cpuid_ex(1u, 0u, r1);
+    caps.pclmul = ((r1[2] >> 1) & 1u) != 0u;
+    caps.ssse3  = ((r1[2] >> 9) & 1u) != 0u;
+    caps.sse41  = ((r1[2] >> 19) & 1u) != 0u;
+    const bool osxsave = ((r1[2] >> 27) & 1u) != 0u;
+    const bool avx     = ((r1[2] >> 28) & 1u) != 0u;
+
+    if (!osxsave || !avx || max_leaf < 7u) return caps;
+
+    const uint64_t xcr0 = xgetbv_0();
+    const bool os_avx    = (xcr0 & 0x6ULL) == 0x6ULL;
+    const bool os_avx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;
+    if (!os_avx) return caps;
+
+    uint32_t r7[4] = {};
+    cpuid_ex(7u, 0u, r7);
+    caps.avx2    = ((r7[1] >> 5) & 1u) != 0u;
+    caps.gfni    = ((r7[2] >> 8) & 1u) != 0u;
+    caps.vpclmul = ((r7[2] >> 10) & 1u) != 0u;
+
+    const bool f512  = ((r7[1] >> 16) & 1u) != 0u;
+    const bool dq512 = ((r7[1] >> 17) & 1u) != 0u;
+    const bool bw512 = ((r7[1] >> 30) & 1u) != 0u;
+    const bool vl512 = ((r7[1] >> 31) & 1u) != 0u;
+    caps.avx512_core = os_avx512 && f512 && dq512 && bw512 && vl512;
+    return caps;
+}
+#endif
+
+} // namespace
+
+const Wh3KernelTable& wh3_kernels_scalar() noexcept {
+    return kScalarTable;
+}
+
+const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const X86Caps caps = detect_x86_caps();
+    switch (override_isa) {
+        case WirehairV3Isa_Scalar:
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_SSSE3:
+#if defined(WH3_COMPILED_SSSE3)
+            if (caps.ssse3 && caps.sse41 && caps.pclmul) return wh3_kernels_ssse3();
+#endif
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_AVX2:
+#if defined(WH3_COMPILED_AVX2)
+            if (caps.avx2 && caps.pclmul) return wh3_kernels_avx2();
+#endif
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_AVX2_GFNI:
+#if defined(WH3_COMPILED_AVX2_GFNI)
+            if (caps.avx2 && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx2_gfni();
+#endif
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_AVX512:
+#if defined(WH3_COMPILED_AVX512)
+            if (caps.avx512_core && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512();
+#endif
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_AVX512_GFNI:
+#if defined(WH3_COMPILED_AVX512_GFNI)
+            if (caps.avx512_core && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512_gfni();
+#endif
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_NEON:
+            return wh3_kernels_scalar();
+        case WirehairV3Isa_Auto:
+        case WirehairV3Isa_Padding:
+        default:
+#if defined(WH3_COMPILED_AVX512_GFNI)
+            if (caps.avx512_core && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512_gfni();
+#endif
+#if defined(WH3_COMPILED_AVX512)
+            if (caps.avx512_core && caps.pclmul && caps.vpclmul) return wh3_kernels_avx512();
+#endif
+#if defined(WH3_COMPILED_AVX2_GFNI)
+            if (caps.avx2 && caps.gfni && caps.pclmul && caps.vpclmul) return wh3_kernels_avx2_gfni();
+#endif
+#if defined(WH3_COMPILED_AVX2)
+            if (caps.avx2 && caps.pclmul) return wh3_kernels_avx2();
+#endif
+#if defined(WH3_COMPILED_SSSE3)
+            if (caps.ssse3 && caps.sse41 && caps.pclmul) return wh3_kernels_ssse3();
+#endif
+            return wh3_kernels_scalar();
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(WH3_COMPILED_NEON)
+    if (override_isa == WirehairV3Isa_Auto || override_isa == WirehairV3Isa_NEON) {
+        return wh3_kernels_neon();
+    }
+#endif
+    (void)override_isa;
+    return wh3_kernels_scalar();
+#else
+    (void)override_isa;
+    return wh3_kernels_scalar();
+#endif
+}
+
+} // namespace wirehair_v3
