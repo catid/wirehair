@@ -6,11 +6,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <malloc.h>
 #include <new>
 #include <pthread.h>
 #include <thread>
 #include <vector>
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+# include <malloc.h>
+# define WH3_HAS_GLIBC_MALLINFO2 1
+#endif
 
 #if defined(__has_feature)
 # if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
@@ -190,7 +194,9 @@ void run_roundtrip_case(
 
 #ifndef WH3_TEST_SANITIZED
     const uint64_t new_before = g_cpp_new_count.load();
+# if defined(WH3_HAS_GLIBC_MALLINFO2)
     const struct mallinfo2 mi_before = mallinfo2();
+# endif
     g_track_hot_alloc = (opt_exec == nullptr);
 #endif
 
@@ -277,6 +283,7 @@ void run_roundtrip_case(
     if (opt_exec == nullptr) {
         g_track_hot_alloc = false;
         const uint64_t new_after = g_cpp_new_count.load();
+# if defined(WH3_HAS_GLIBC_MALLINFO2)
         const struct mallinfo2 mi_after = mallinfo2();
         if (new_after != new_before || mi_after.uordblks != mi_before.uordblks) {
             std::fprintf(stderr, "HOT ALLOC VIOLATION: new_delta=%llu heap_delta=%zd\n",
@@ -284,6 +291,13 @@ void run_roundtrip_case(
                          static_cast<ssize_t>(mi_after.uordblks) - static_cast<ssize_t>(mi_before.uordblks));
             std::abort();
         }
+# else
+        if (new_after != new_before) {
+            std::fprintf(stderr, "HOT ALLOC VIOLATION: new_delta=%llu\n",
+                         static_cast<unsigned long long>(new_after - new_before));
+            std::abort();
+        }
+# endif
     }
 #endif
 
@@ -1166,6 +1180,203 @@ void test_phase0_kernels_canary_tsan_and_frozen_kats() {
         }
     }
 
+    // 1b. Exhaustive 256 x 256 = 65,536-pair GF(2^8)/0x11D + GF(2^16)/GF(2^32) Cantor Tower + 2-step NEON vmull_p8(0x1D)
+    //     + VGF2P8AFFINEQB + T=0xFFAACC88F0A0C080ULL Isomorphism + Merged Cauchy differential test across ALL 7 ISAs!
+    {
+        auto gf8_mul_11b_ref = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+            uint8_t r = 0u;
+            for (int i = 0; i < 8; ++i) {
+                if ((b >> i) & 1u) r ^= a;
+                const uint8_t hi = static_cast<uint8_t>(a >> 7);
+                a = static_cast<uint8_t>(a << 1);
+                if (hi) a ^= 0x1Bu;
+            }
+            return r;
+        };
+        auto gf8_inv_11b_ref = [&](uint8_t a) noexcept -> uint8_t {
+            if (a == 0u) return 0u;
+            uint8_t r = 1u, cur = a, e = 254u;
+            while (e > 0u) {
+                if (e & 1u) r = gf8_mul_11b_ref(r, cur);
+                cur = gf8_mul_11b_ref(cur, cur);
+                e >>= 1;
+            }
+            return r;
+        };
+
+        // Algebraic exhaustive 65,536-pair + 256-inverse check:
+        AlignedBuf src256(256u), dst_ref(256u), dst_isa(256u);
+        for (uint32_t a = 0u; a < 256u; ++a) {
+            src256.ptr[a] = static_cast<uint8_t>(a);
+            const uint8_t xa  = static_cast<uint8_t>(a);
+            const uint8_t ta  = wirehair_v3::wh3_iso_11d_11b_byte(xa);
+            WH3_REQUIRE(wirehair_v3::wh3_iso_11d_11b_byte(ta) == xa);
+            const uint8_t inv_11d = wirehair_v3::gf8_inv_ref(xa);
+            const uint8_t inv_iso = wirehair_v3::wh3_iso_11d_11b_byte(gf8_inv_11b_ref(ta));
+            WH3_REQUIRE(inv_11d == inv_iso);
+            if (a != 0u) WH3_REQUIRE(wirehair_v3::gf8_mul_ref(xa, inv_11d) == 1u);
+
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                const uint8_t xb  = static_cast<uint8_t>(b);
+                const uint8_t ref = wirehair_v3::gf8_mul_ref(xa, xb);
+                const uint8_t fst = wirehair_v3::gf8_mul_fast(xa, xb);
+                const uint8_t pml = wirehair_v3::wh3_gf8_pmull2step_11d_ref(xa, xb);
+                const uint8_t aff = wirehair_v3::wh3_eval_affine_qword(xa, wirehair_v3::WH3_GFNI_MUL_MAT_11D.mat[b]);
+                const uint8_t iso = wirehair_v3::wh3_iso_11d_11b_byte(
+                    gf8_mul_11b_ref(ta, wirehair_v3::wh3_iso_11d_11b_byte(xb)));
+                WH3_REQUIRE(ref == fst && ref == pml && ref == aff && ref == iso);
+            }
+        }
+        WH3_REQUIRE(wirehair_v3::gf8_inv_ref(0x53u) == 0x8Cu);
+
+        // Live hardware SIMD execution of ALL 65,536 (src_byte, coeff) pairs across every compiled ISA!
+        for (uint32_t coeff = 0u; coeff < 256u; ++coeff) {
+            const uint8_t cf = static_cast<uint8_t>(coeff);
+            for (uint32_t x = 0u; x < 256u; ++x) {
+                dst_ref.ptr[x] = static_cast<uint8_t>((x * 37u + coeff) & 0xFFu);
+            }
+            AlignedBuf init_snap(256u);
+            std::memcpy(init_snap.ptr, dst_ref.ptr, 256u);
+            k_ref->r0_gf8_mul_add(dst_ref.ptr, src256.ptr, cf, 256u);
+            for (WirehairV3IsaOverride isa : all_isas) {
+                const auto* ker = get_kernels(isa);
+                std::memcpy(dst_isa.ptr, init_snap.ptr, 256u);
+                ker->r0_gf8_mul_add(dst_isa.ptr, src256.ptr, cf, 256u);
+                WH3_REQUIRE(std::memcmp(dst_isa.ptr, dst_ref.ptr, 256u) == 0);
+            }
+        }
+
+        // Live multi-row GEMM (len in {7, 65, 1408} covering S=1408 22-ZMM fastpath + unaligned tails!)
+        // + GF(2^16)/GF(2^32) AoS mul_add & matmul (> 64 cols to exercise c_base > 0!) + merged Cauchy builder!
+        {
+            constexpr uint32_t n_cols = 70u, n_rows = 5u;
+            constexpr size_t kSliceStride = 1472u; // 64B-aligned >= 1420
+            AlignedBuf col_slab(n_cols * kSliceStride);
+            const uint8_t* src_ptrs[n_cols];
+            for (uint32_t c = 0u; c < n_cols; ++c) {
+                uint8_t* p = col_slab.ptr + c * kSliceStride;
+                fill_pattern(p, 1420u, 0x9000ULL + c);
+                src_ptrs[c] = p;
+            }
+            uint8_t  c8 [n_rows * n_cols];
+            uint16_t c16[n_rows * n_cols];
+            uint32_t c32[n_rows * n_cols];
+            wirehair_v3::Wh3SplitMix64 crng(0x11D011D011D0ULL);
+            for (uint32_t i = 0u; i < n_rows * n_cols; ++i) {
+                c8[i]  = static_cast<uint8_t>(crng.next() & 0xFFu);
+                c16[i] = static_cast<uint16_t>(crng.next() & 0xFFFFu);
+                c32[i] = (i % 17u == 0u) ? 1u : ((i % 19u == 0u) ? 0u : static_cast<uint32_t>(crng.next()));
+            }
+            AlignedBuf d_ref_slab(n_rows * kSliceStride), d_isa_slab(n_rows * kSliceStride);
+            uint8_t *rp[n_rows], *ip[n_rows];
+            for (uint32_t r = 0u; r < n_rows; ++r) {
+                rp[r] = d_ref_slab.ptr + r * kSliceStride;
+                ip[r] = d_isa_slab.ptr + r * kSliceStride;
+            }
+            // Direct AoS mul_add check for GF(2^16) and GF(2^32) across unaligned/aligned lengths
+            for (uint16_t cf16 : {uint16_t(0u), uint16_t(1u), uint16_t(0xA55Au), uint16_t(0xBEEFu)}) {
+                fill_pattern(rp[0], 262u, 0x1600ULL ^ cf16);
+                std::memcpy(rp[1], rp[0], 262u);
+                k_ref->r0_gf16_mul_add(rp[0], src_ptrs[0], cf16, 262u);
+                for (WirehairV3IsaOverride isa : all_isas) {
+                    std::memcpy(ip[0], rp[1], 262u);
+                    get_kernels(isa)->r0_gf16_mul_add(ip[0], src_ptrs[0], cf16, 262u);
+                    WH3_REQUIRE(std::memcmp(ip[0], rp[0], 262u) == 0);
+                }
+            }
+            for (uint32_t cf32 : {uint32_t(0u), uint32_t(1u), uint32_t(0x89ABCDEFu), uint32_t(0xDEADBEEFu)}) {
+                fill_pattern(rp[0], 140u, 0x3200ULL ^ cf32);
+                std::memcpy(rp[1], rp[0], 140u);
+                k_ref->r0_gf32_mul_add(rp[0], src_ptrs[1], cf32, 140u);
+                for (WirehairV3IsaOverride isa : all_isas) {
+                    std::memcpy(ip[0], rp[1], 140u);
+                    get_kernels(isa)->r0_gf32_mul_add(ip[0], src_ptrs[1], cf32, 140u);
+                    WH3_REQUIRE(std::memcmp(ip[0], rp[0], 140u) == 0);
+                }
+            }
+            for (size_t l8 : {size_t(7), size_t(65), size_t(1408)}) {
+                k_ref->r0_gf8_matmul(rp, 0u, src_ptrs, 0u, c8, n_rows, n_cols, l8);
+                for (WirehairV3IsaOverride isa : all_isas) {
+                    const auto* ker = get_kernels(isa);
+                    ker->r0_gf8_matmul(ip, 0u, src_ptrs, 0u, c8, n_rows, n_cols, l8);
+                    for (uint32_t r = 0u; r < n_rows; ++r) {
+                        WH3_REQUIRE(std::memcmp(ip[r], rp[r], l8) == 0);
+                    }
+                }
+            }
+            for (size_t l16 : {size_t(14), size_t(130), size_t(262)}) {
+                k_ref->r0_gf16_matmul(rp, 0u, src_ptrs, 0u, c16, n_rows, n_cols, l16);
+                for (WirehairV3IsaOverride isa : all_isas) {
+                    const auto* ker = get_kernels(isa);
+                    ker->r0_gf16_matmul(ip, 0u, src_ptrs, 0u, c16, n_rows, n_cols, l16);
+                    for (uint32_t r = 0u; r < n_rows; ++r) {
+                        WH3_REQUIRE(std::memcmp(ip[r], rp[r], l16) == 0);
+                    }
+                }
+            }
+            for (size_t l32 : {size_t(20), size_t(68), size_t(140)}) {
+                k_ref->r0_gf32_matmul(rp, 0u, src_ptrs, 0u, c32, n_rows, n_cols, l32);
+                for (WirehairV3IsaOverride isa : all_isas) {
+                    const auto* ker = get_kernels(isa);
+                    ker->r0_gf32_matmul(ip, 0u, src_ptrs, 0u, c32, n_rows, n_cols, l32);
+                    for (uint32_t r = 0u; r < n_rows; ++r) {
+                        WH3_REQUIRE(std::memcmp(ip[r], rp[r], l32) == 0);
+                    }
+                }
+            }
+
+            // Verify hardware r0_gf8_build_merged_cauchy (when non-null) matches exact 0x11D Cauchy inverse * C_surv!
+            constexpr uint32_t e_mc = 19u, ns_mc = 71u, K_mc = e_mc + ns_mc;
+            uint32_t x_rep[e_mc];
+            uint16_t y_miss[e_mc], y_surv[ns_mc];
+            for (uint32_t i = 0u; i < e_mc;  ++i) { x_rep[i] = K_mc + 5u * i; y_miss[i] = static_cast<uint16_t>(3u * i + 1u); }
+            uint32_t sc = 0u;
+            for (uint16_t y = 0u; y < K_mc && sc < ns_mc; ++y) {
+                bool is_m = false;
+                for (uint32_t i = 0u; i < e_mc; ++i) if (y_miss[i] == y) is_m = true;
+                if (!is_m) y_surv[sc++] = y;
+            }
+            uint8_t M_exp[e_mc * K_mc]{}, C_surv_exp[e_mc * ns_mc]{};
+            for (uint32_t i = 0u; i < e_mc; ++i) {
+                for (uint32_t s = 0u; s < ns_mc; ++s) {
+                    C_surv_exp[i * ns_mc + s] = wirehair_v3::gf8_inv_ref(static_cast<uint8_t>(x_rep[i]) ^ static_cast<uint8_t>(y_surv[s]));
+                }
+            }
+            for (uint32_t j = 0u; j < e_mc; ++j) {
+                uint8_t ny = 1u, dy = 1u;
+                const uint8_t yj = static_cast<uint8_t>(y_miss[j]);
+                for (uint32_t k = 0u; k < e_mc; ++k) {
+                    ny = wirehair_v3::gf8_mul_ref(ny, static_cast<uint8_t>(x_rep[k]) ^ yj);
+                    if (k != j) dy = wirehair_v3::gf8_mul_ref(dy, yj ^ static_cast<uint8_t>(y_miss[k]));
+                }
+                const uint8_t yfj = wirehair_v3::gf8_mul_ref(ny, wirehair_v3::gf8_inv_ref(dy));
+                for (uint32_t i = 0u; i < e_mc; ++i) {
+                    uint8_t nx = 1u, dx = 1u;
+                    const uint8_t xi = static_cast<uint8_t>(x_rep[i]);
+                    for (uint32_t k = 0u; k < e_mc; ++k) {
+                        nx = wirehair_v3::gf8_mul_ref(nx, xi ^ static_cast<uint8_t>(y_miss[k]));
+                        if (k != i) dx = wirehair_v3::gf8_mul_ref(dx, xi ^ static_cast<uint8_t>(x_rep[k]));
+                    }
+                    const uint8_t xfi = wirehair_v3::gf8_mul_ref(nx, wirehair_v3::gf8_inv_ref(dx));
+                    const uint8_t cij = wirehair_v3::gf8_mul_ref(wirehair_v3::gf8_mul_ref(yfj, xfi), wirehair_v3::gf8_inv_ref(xi ^ yj));
+                    M_exp[j * K_mc + i] = cij;
+                    for (uint32_t s = 0u; s < ns_mc; ++s) {
+                        M_exp[j * K_mc + e_mc + s] ^= wirehair_v3::gf8_mul_ref(cij, C_surv_exp[i * ns_mc + s]);
+                    }
+                }
+            }
+            for (WirehairV3IsaOverride isa : all_isas) {
+                const auto* ker = get_kernels(isa);
+                if (ker->r0_gf8_build_merged_cauchy != nullptr) {
+                    AlignedBuf mm(e_mc * K_mc), cs(e_mc * ns_mc), scr(3584u);
+                    ker->r0_gf8_build_merged_cauchy(mm.ptr, cs.ptr, scr.ptr, x_rep, y_miss, y_surv, e_mc, ns_mc);
+                    WH3_REQUIRE(std::memcmp(cs.ptr, C_surv_exp, sizeof(C_surv_exp)) == 0);
+                    WH3_REQUIRE(std::memcmp(mm.ptr, M_exp,      sizeof(M_exp))      == 0);
+                }
+            }
+        }
+    }
+
     // 2. Exact-size canary arena tests (including R0 S=7 at 1T & 63T!)
     {
         SimpleThreadPool pool63(63u);
@@ -1322,8 +1533,8 @@ void test_phase0_kernels_canary_tsan_and_frozen_kats() {
         };
         const WireKatCase kat_cases[] = {
             {    2u,    7u,    7u, 0x1001u, 0x0ee88661ae0ec450ULL},
-            {   64u, 1408u, 1399u, 0x1002u, 0x0061057ce580f120ULL},
-            {  287u,   13u,    9u, 0x1003u, 0x84d216ab4e69cb41ULL},
+            {   64u, 1408u, 1399u, 0x1002u, 0xe53863aff97c367dULL},
+            {  287u,   13u,    9u, 0x1003u, 0xf45ade53814f246cULL},
             {  288u,    7u,    7u, 0x2001u, 0x26eaca1f8fe5351cULL},
             {  288u, 1408u, 1408u, 0x2002u, 0x02696dcb392b73eeULL},
             { 1024u, 1409u, 1401u, 0x2003u, 0xb000941ac7aa255cULL},
@@ -1331,6 +1542,7 @@ void test_phase0_kernels_canary_tsan_and_frozen_kats() {
             {60001u,   64u,   61u, 0x3001u, 0x74c511ee4c17e2daULL},
             {65536u,   75u,   75u, 0x3002u, 0x27344bc6286a3cc4ULL},
         };
+        bool all_kats_match = true;
         for (const auto& kc : kat_cases) {
             const uint64_t msg_bytes = static_cast<uint64_t>(kc.K - 1u) * kc.S + kc.final_S;
             AlignedBuf msg(static_cast<size_t>(msg_bytes));
@@ -1338,28 +1550,48 @@ void test_phase0_kernels_canary_tsan_and_frozen_kats() {
 
             WirehairV3Descriptor d{};
             WH3_REQUIRE(wirehair_v3_descriptor_init(&d, 0ULL, msg_bytes, kc.S, kc.seed) == WirehairV3_Success);
-            WirehairV3Requirements er{};
-            WH3_REQUIRE(wirehair_v3_encoder_requirements(&d, nullptr, &er) == WirehairV3_Success);
-            AlignedBuf ea(er.arena_bytes), pkt(kc.S);
-            WirehairV3Encoder* enc = nullptr;
-            WH3_REQUIRE(wirehair_v3_encoder_init(&d, msg.ptr, nullptr, ea.ptr, ea.len, &enc) == WirehairV3_Success);
 
-            uint64_t fnv = 0xCBF29CE484222325ULL;
-            auto hash_pkt = [&](uint32_t pid) {
-                uint32_t plen = 0u;
-                WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, pid, pkt.ptr, kc.S, &plen) == WirehairV3_Success);
-                WH3_REQUIRE(plen == kc.S);
-                for (uint32_t b = 0; b < plen; ++b) {
-                    fnv ^= pkt.ptr[b];
-                    fnv *= 0x100000001B3ULL;
-                }
-            };
-            for (uint32_t j = 0; j < 16u; ++j) hash_pkt(kc.K + j);
-            hash_pkt(0x80000000u + kc.K);
-            hash_pkt(0xFFFFFFFFu);
+            uint64_t fnv_ref = 0ULL;
+            bool have_ref = false;
+            for (WirehairV3IsaOverride isa : all_isas) {
+                if (kc.K > 288u && isa != WirehairV3Isa_Scalar && isa != WirehairV3Isa_AVX512_GFNI) continue;
+                WirehairV3EncoderOptions eo{};
+                eo.struct_bytes    = sizeof(eo);
+                eo.options_version = WIREHAIR_V3_API_VERSION;
+                eo.source_policy   = WirehairV3Source_BorrowedImmutable;
+                eo.isa_override    = isa;
+                WirehairV3Requirements er{};
+                WH3_REQUIRE(wirehair_v3_encoder_requirements(&d, &eo, &er) == WirehairV3_Success);
+                AlignedBuf ea(er.arena_bytes), pkt(kc.S);
+                WirehairV3Encoder* enc = nullptr;
+                WH3_REQUIRE(wirehair_v3_encoder_init(&d, msg.ptr, &eo, ea.ptr, ea.len, &enc) == WirehairV3_Success);
 
-            WH3_REQUIRE(fnv == kc.expected_fnv);
+                uint64_t fnv = 0xCBF29CE484222325ULL;
+                auto hash_pkt = [&](uint32_t pid) {
+                    uint32_t plen = 0u;
+                    WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, pid, pkt.ptr, kc.S, &plen) == WirehairV3_Success);
+                    WH3_REQUIRE(plen == kc.S);
+                    for (uint32_t b = 0; b < plen; ++b) {
+                        fnv ^= pkt.ptr[b];
+                        fnv *= 0x100000001B3ULL;
+                    }
+                };
+                for (uint32_t j = 0; j < 16u; ++j) hash_pkt(kc.K + j);
+                hash_pkt(0x80000000u + kc.K);
+                hash_pkt(0xFFFFFFFFu);
+
+                if (!have_ref) { fnv_ref = fnv; have_ref = true; }
+                else           { WH3_REQUIRE(fnv == fnv_ref); }
+            }
+            if (fnv_ref != kc.expected_fnv) {
+                std::fprintf(stderr, "KAT K=%u S=%u seed=0x%x got=0x%016llxULL exp=0x%016llxULL\n",
+                             kc.K, kc.S, kc.seed,
+                             static_cast<unsigned long long>(fnv_ref),
+                             static_cast<unsigned long long>(kc.expected_fnv));
+                all_kats_match = false;
+            }
         }
+        WH3_REQUIRE(all_kats_match);
     }
 }
 

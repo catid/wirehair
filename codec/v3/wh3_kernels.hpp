@@ -1,9 +1,8 @@
 #pragma once
 
 #include <wirehair/wirehair_v3.h>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include <stddef.h>
+#include <stdint.h>
 
 namespace wirehair_v3 {
 
@@ -13,13 +12,14 @@ __extension__ using wh3_u128 = unsigned __int128;
 
 // ============================================================================
 // Portable Field Constants & Exact Reference Helpers
-//   - GF(2^8)  : F_2[z] / (z^8 + z^4 + z^3 + z + 1), 0x11B (AES / GFNI native)
-//   - GF(2^16) : GF(2^8)[u] / (u^2 + u + 0x20), Tr(0x20) = 1
-//   - GF(2^32) : GF(2^16)[v] / (v^2 + v + 0x20*u), Tr(0x20*u) = 1
+//   - GF(2^8)  : F_2[z] / (z^8 + z^4 + z^3 + z^2 + 1), 0x11D (standard primitive RS, ord(0x02) = 255)
+//   - GF(2^16) : GF(2^8)[u] / (u^2 + u + 0x20), Tr_{0x11D}(0x20) = 1
+//   - GF(2^32) : GF(2^16)[v] / (v^2 + v + 0x20*u), Tr_{GF16}(0x20*u) = 1
 //   - GF(2^64) : F_2[x] / (x^64 + x^4 + x^3 + x + 1), 0x1B
 // ============================================================================
 
-inline constexpr uint8_t  WH3_GF8_POLY   = 0x1Bu;
+inline constexpr uint8_t  WH3_GF8_POLY   = 0x1Du;
+inline constexpr uint8_t  WH3_GF8_GEN    = 0x02u;
 inline constexpr uint8_t  WH3_GF16_KAPPA = 0x20u;
 inline constexpr uint64_t WH3_GF64_POLY  = 0x1BULL;
 
@@ -51,7 +51,7 @@ consteval Wh3Gf8Tables wh3_make_gf8_tables() noexcept {
         t.exp[i]        = cur;
         t.exp[i + 255u] = cur;
         t.log[cur]      = static_cast<uint8_t>(i);
-        cur = gf8_mul_ref(cur, 0x03u); // 0x03 = (z + 1) is primitive mod 0x11B
+        cur = gf8_mul_ref(cur, WH3_GF8_GEN); // 0x02 = z is primitive mod 0x11D (ord = 255)
     }
     t.exp[510] = 1u;
     t.exp[511] = 0u;
@@ -64,8 +64,121 @@ consteval Wh3Gf8Tables wh3_make_gf8_tables() noexcept {
 }
 
 inline constexpr Wh3Gf8Tables WH3_GF8_TAB = wh3_make_gf8_tables();
-static_assert(WH3_GF8_TAB.exp[255] == 1u && WH3_GF8_TAB.inv[0x53] == 0xCAu,
-              "GF(2^8) 0x11B table sanity check (AES S-box 0x53^-1 == 0xCA)");
+static_assert(WH3_GF8_TAB.exp[255] == 1u && WH3_GF8_TAB.exp[1] == 0x02u && WH3_GF8_TAB.inv[0x53] == 0x8Cu,
+              "GF(2^8) 0x11D table sanity check (ord(0x02) == 255, 0x53^-1 == 0x8C)");
+
+inline constexpr uint8_t wh3_gf8_trace_ref(uint8_t a) noexcept {
+    uint8_t t = 0u, cur = a;
+    for (int i = 0; i < 8; ++i) {
+        t ^= cur;
+        cur = gf8_mul_ref(cur, cur);
+    }
+    return t;
+}
+static_assert(wh3_gf8_trace_ref(WH3_GF16_KAPPA) == 1u,
+              "Tr_{0x11D}(0x20) must equal 1 so u^2 + u + 0x20 is irreducible over GF(2^8)/0x11D");
+
+// ============================================================================
+// Hardware GFNI 0x11D Multiplication Matrices & Self-Inverse 0x11D<->0x11B Iso
+// ============================================================================
+
+inline constexpr uint64_t wh3_build_affine_qword_from_cols(const uint8_t col_map[8]) noexcept {
+    uint64_t mat = 0ULL;
+    for (int out_bit = 0; out_bit < 8; ++out_bit) {
+        uint64_t row = 0ULL;
+        for (int in_bit = 0; in_bit < 8; ++in_bit) {
+            if (((col_map[in_bit] >> out_bit) & 1u) != 0u) {
+                row |= (1ULL << in_bit);
+            }
+        }
+        mat |= (row << (8 * (7 - out_bit)));
+    }
+    return mat;
+}
+
+inline constexpr uint8_t wh3_eval_affine_qword(uint8_t x, uint64_t mat, uint8_t imm = 0u) noexcept {
+    uint8_t out = 0u;
+    for (int k = 0; k < 8; ++k) {
+        uint8_t v = static_cast<uint8_t>(((mat >> (8 * k)) & 0xFFULL) & x);
+        v ^= static_cast<uint8_t>(v >> 4);
+        v ^= static_cast<uint8_t>(v >> 2);
+        v ^= static_cast<uint8_t>(v >> 1);
+        out |= static_cast<uint8_t>((v & 1u) << (7 - k));
+    }
+    return static_cast<uint8_t>(out ^ imm);
+}
+
+struct Wh3GfniMulMat11D {
+    uint64_t mat[256];
+};
+
+consteval Wh3GfniMulMat11D wh3_make_gfni_mul_mat_11d() noexcept {
+    Wh3GfniMulMat11D t{};
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        uint8_t cols[8]{};
+        for (int b = 0; b < 8; ++b) {
+            cols[b] = gf8_mul_ref(static_cast<uint8_t>(c), static_cast<uint8_t>(1u << b));
+        }
+        t.mat[c] = wh3_build_affine_qword_from_cols(cols);
+    }
+    return t;
+}
+
+// 2 KiB .rodata VGF2P8AFFINEQB table for planar constant-multiplier GF(2^8)/0x11D (0 .init_array!)
+inline constexpr Wh3GfniMulMat11D WH3_GFNI_MUL_MAT_11D = wh3_make_gfni_mul_mat_11d();
+
+// Exact self-inverse Pascal shift isomorphism T = T^-1 : GF(2^8)/0x11D <-> GF(2^8)/0x11B (z |-> z + 1)
+inline constexpr uint64_t WH3_GFNI_ISO_11D_11B = 0xFFAACC88F0A0C080ULL;
+
+struct Wh3Iso11D11BTab {
+    uint8_t b[256];
+};
+
+consteval Wh3Iso11D11BTab wh3_make_iso_11d_11b_tab() noexcept {
+    Wh3Iso11D11BTab t{};
+    for (uint32_t x = 0u; x < 256u; ++x) {
+        t.b[x] = wh3_eval_affine_qword(static_cast<uint8_t>(x), WH3_GFNI_ISO_11D_11B, 0u);
+    }
+    return t;
+}
+
+inline constexpr Wh3Iso11D11BTab WH3_ISO_11D_11B_TAB = wh3_make_iso_11d_11b_tab();
+
+inline constexpr uint8_t wh3_iso_11d_11b_byte(uint8_t x) noexcept {
+    return WH3_ISO_11D_11B_TAB.b[x];
+}
+
+// Exact integer emulation of 2-step ARMv8.0-A NEON `vmull_p8` + `vmulq_p8(..., 0x1D)` carryless reduction:
+inline constexpr uint16_t wh3_clmul8_ref(uint8_t a, uint8_t b) noexcept {
+    uint16_t r = 0u;
+    for (int i = 0; i < 8; ++i) {
+        if ((b >> i) & 1u) {
+            r ^= static_cast<uint16_t>(static_cast<uint16_t>(a) << i);
+        }
+    }
+    return r;
+}
+
+inline constexpr uint8_t wh3_gf8_pmull2step_11d_ref(uint8_t a, uint8_t b) noexcept {
+    const uint16_t prod = wh3_clmul8_ref(a, b);
+    const uint8_t  lo1  = static_cast<uint8_t>(prod & 0xFFu);
+    const uint8_t  hi1  = static_cast<uint8_t>(prod >> 8);
+    const uint16_t red1 = wh3_clmul8_ref(hi1, WH3_GF8_POLY);
+    const uint8_t  lo2  = static_cast<uint8_t>(red1 & 0xFFu);
+    const uint8_t  hi2  = static_cast<uint8_t>(red1 >> 8); // deg <= 2 (hi2 <= 7)
+    const uint16_t red2 = wh3_clmul8_ref(hi2, WH3_GF8_POLY); // deg <= 6 (< 256, fits in 8-bit vmulq_p8!)
+    return static_cast<uint8_t>(lo1 ^ lo2 ^ static_cast<uint8_t>(red2));
+}
+
+static_assert(WH3_GFNI_MUL_MAT_11D.mat[0x01] == 0x0102040810204080ULL &&
+              WH3_GFNI_MUL_MAT_11D.mat[0x02] == 0x8001828488102040ULL &&
+              WH3_GFNI_MUL_MAT_11D.mat[0x20] == 0x8810A8D83871E2C4ULL &&
+              WH3_GFNI_MUL_MAT_11D.mat[0x53] == 0x55AB0250F5EAD5AAULL &&
+              wh3_iso_11d_11b_byte(0x02u) == 0x03u &&
+              wh3_iso_11d_11b_byte(wh3_iso_11d_11b_byte(0x53u)) == 0x53u &&
+              wh3_gf8_pmull2step_11d_ref(0xFFu, 0xFFu) == gf8_mul_ref(0xFFu, 0xFFu) &&
+              wh3_gf8_pmull2step_11d_ref(0x53u, 0x8Cu) == 0x01u,
+              "0x11D GFNI matrix, self-inverse 0x11D<->0x11B isomorphism & 2-step PMULL sanity check");
 
 inline uint8_t gf8_mul_fast(uint8_t a, uint8_t b) noexcept {
     if (a == 0u || b == 0u) return 0u;
@@ -198,7 +311,7 @@ inline uint64_t gf64_inv_ref(uint64_t a) noexcept {
     return gf64_mul_ref(x63, x63);                          // 2^64 - 2
 }
 
-// Build low/high 16-byte nibble multiplication LUTs for GF(2^8) mod 0x11B
+// Build low/high 16-byte nibble multiplication LUTs for GF(2^8) mod 0x11D
 inline void gf8_build_nibble_luts(uint8_t coeff, uint8_t lut_lo[16], uint8_t lut_hi[16]) noexcept {
     lut_lo[0] = 0u;
     lut_hi[0] = 0u;
