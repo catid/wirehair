@@ -1394,7 +1394,10 @@ uint32_t wh3_generate_packet_row(
         ? (((5u - d_act) < p.p_pool) ? (5u - d_act) : p.p_pool)
         : 0u;
 
-    uint32_t raw_taps[1600];
+    uint32_t local_raw_taps[SortTaps ? 1600u : 1u];
+    uint32_t* const raw_taps = (!SortTaps && out_sparse_cols == nullptr && out_all_taps != nullptr)
+        ? out_all_taps
+        : local_raw_taps;
     raw_taps[0] = 0u;
     uint32_t cnt = 0u;
 
@@ -1641,6 +1644,10 @@ uint32_t wh3_generate_packet_row(
         }
     } else {
         out_tag64 = 0ULL;
+    }
+    if (raw_taps == out_all_taps) {
+        if (out_all_cnt != nullptr) *out_all_cnt = cnt;
+        return cnt;
     }
     if (p.b_dummy == 0u && out_all_taps == nullptr && out_sparse_cols != nullptr) {
         if constexpr (sizeof(ColIdx) == sizeof(uint32_t)) {
@@ -5931,16 +5938,20 @@ inline void wh3_emit_from_taps(
         return;
     }
     const size_t S = enc->block_bytes;
-    const uint8_t* ptrs[256];
-    const uint32_t m0 = (all_cnt < 256u) ? all_cnt : 256u;
+    const uint8_t* ptrs[64];
+    const uint32_t m0 = (all_cnt < 64u) ? all_cnt : 64u;
     for (uint32_t i = 0; i < m0; ++i) {
-        ptrs[i] = prepared_Y + static_cast<size_t>(all_taps[i]) * S;
+        const uint8_t* p = prepared_Y + static_cast<size_t>(all_taps[i]) * S;
+        __builtin_prefetch(p, 0, 1);
+        ptrs[i] = p;
     }
     enc->kernels->xor_assign_multi(out, ptrs, m0, out_bytes);
-    for (uint32_t off = 256u; off < all_cnt; off += 256u) {
-        const uint32_t m = (all_cnt - off < 256u) ? (all_cnt - off) : 256u;
+    for (uint32_t off = 64u; off < all_cnt; off += 64u) {
+        const uint32_t m = (all_cnt - off < 64u) ? (all_cnt - off) : 64u;
         for (uint32_t i = 0; i < m; ++i) {
-            ptrs[i] = prepared_Y + static_cast<size_t>(all_taps[off + i]) * S;
+            const uint8_t* p = prepared_Y + static_cast<size_t>(all_taps[off + i]) * S;
+            __builtin_prefetch(p, 0, 1);
+            ptrs[i] = p;
         }
         enc->kernels->xor_accum_multi(out, ptrs, m, out_bytes);
     }
@@ -5986,29 +5997,15 @@ void wh3_emit_repair_range(
     const uint32_t S = enc->block_bytes;
     const uint8_t* prep_Y = st->prepared_Y;
 
-    uint32_t taps_a[1600];
-    uint32_t taps_b[1600];
-    uint32_t cnt_cur = 0u, cnt_nxt = 0u;
+    uint32_t taps[1600];
+    uint32_t cnt = 0u;
     uint64_t tag_unused = 0ULL;
 
-    uint32_t* cur_t = taps_a;
-    uint32_t* nxt_t = taps_b;
-    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
-        st->code, enc->kernels, repair_ids[i_beg], nullptr, cur_t, &cnt_cur, tag_unused);
-
     for (uint32_t i = i_beg; i < i_end; ++i) {
-        if (i + 1u < i_end) {
-            wh3_generate_packet_row<ColIdx, IsRing, false, false>(
-                st->code, enc->kernels, repair_ids[i + 1u], nullptr, nxt_t, &cnt_nxt, tag_unused);
-            const uint32_t pf_n = (cnt_nxt < 16u) ? cnt_nxt : 16u;
-            for (uint32_t k = 0u; k < pf_n; ++k) {
-                __builtin_prefetch(prep_Y + static_cast<size_t>(nxt_t[k]) * S, 0, 1);
-            }
-        }
+        wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+            st->code, enc->kernels, repair_ids[i], nullptr, taps, &cnt, tag_unused);
         wh3_emit_from_taps<ColIdx, IsRing>(
-            enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(repairs_out[i]), S);
-        uint32_t* tmp_p = cur_t; cur_t = nxt_t; nxt_t = tmp_p;
-        cnt_cur = cnt_nxt;
+            enc, prep_Y, taps, cnt, static_cast<uint8_t*>(repairs_out[i]), S);
     }
 }
 
@@ -6021,40 +6018,19 @@ void wh3_emit_batch_worker(void* vctx, uint32_t wid) noexcept {
             const uint64_t rkey = c->st->code.rotor_key;
             const uint32_t S = c->enc->block_bytes;
             const uint8_t* prep_Y = c->st->prepared_Y;
-            uint32_t taps_a[1600];
-            uint32_t taps_b[1600];
-            uint32_t* cur_t = taps_a;
-            uint32_t* nxt_t = taps_b;
-            uint32_t cnt_cur = 0u, cnt_nxt = 0u;
+            uint32_t taps[1600];
+            uint32_t cnt = 0u;
             uint64_t tag_unused = 0ULL;
 
-            uint32_t cur_i = UINT32_MAX;
             for (uint32_t i = 0u; i < c->count; ++i) {
                 const uint32_t sl = wh3_keyed_latin_rotor(c->repair_ids[i], L, rkey);
                 const uint32_t owner = (sl * c->n_workers) / L;
                 if (owner != wid) continue;
 
-                if (cur_i == UINT32_MAX) {
-                    cur_i = i;
-                    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
-                        c->st->code, c->enc->kernels, c->repair_ids[cur_i], nullptr, cur_t, &cnt_cur, tag_unused);
-                } else {
-                    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
-                        c->st->code, c->enc->kernels, c->repair_ids[i], nullptr, nxt_t, &cnt_nxt, tag_unused);
-                    const uint32_t pf_n = (cnt_nxt < 16u) ? cnt_nxt : 16u;
-                    for (uint32_t k = 0u; k < pf_n; ++k) {
-                        __builtin_prefetch(prep_Y + static_cast<size_t>(nxt_t[k]) * S, 0, 1);
-                    }
-                    wh3_emit_from_taps<ColIdx, IsRing>(
-                        c->enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(c->repairs_out[cur_i]), S);
-                    uint32_t* tmp_p = cur_t; cur_t = nxt_t; nxt_t = tmp_p;
-                    cnt_cur = cnt_nxt;
-                    cur_i   = i;
-                }
-            }
-            if (cur_i != UINT32_MAX) {
+                wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+                    c->st->code, c->enc->kernels, c->repair_ids[i], nullptr, taps, &cnt, tag_unused);
                 wh3_emit_from_taps<ColIdx, IsRing>(
-                    c->enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(c->repairs_out[cur_i]), S);
+                    c->enc, prep_Y, taps, cnt, static_cast<uint8_t*>(c->repairs_out[i]), S);
             }
             return;
         }

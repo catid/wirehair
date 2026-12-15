@@ -2,13 +2,31 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
-#include <cstring>
+#if !defined(__GNUC__) && !defined(__clang__)
+#include <string.h>
+#endif
 
 namespace wirehair_v3 {
 #if defined(__aarch64__) || defined(_M_ARM64)
 namespace {
 
-// Strictly ARMv8.0-A clean NEON (balanced 2-input veorq_u8 across 4 SIMD pipes; ZERO EOR3/SHA3!)
+inline void neon_memzero(void* dst, size_t len) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memset(dst, 0, len);
+#else
+    memset(dst, 0, len);
+#endif
+}
+
+inline void neon_memcpy(void* dst, const void* src, size_t len) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(dst, src, len);
+#else
+    memcpy(dst, src, len);
+#endif
+}
+
+// Strictly ARMv8.0-A clean NEON (balanced 2-input veorq_u8 across 4 SIMD pipes; ZERO EOR3/SHA3/crypto-PMULL64!)
 void neon_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
     size_t i = 0;
     for (; i + 64 <= len; i += 64) {
@@ -24,8 +42,8 @@ void neon_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
 }
 
 void neon_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept {
-    if (count == 0u) { std::memset(dst, 0, len); return; }
-    if (count == 1u) { std::memcpy(dst, srcs[0], len); return; }
+    if (count == 0u) { neon_memzero(dst, len); return; }
+    if (count == 1u) { neon_memcpy(dst, srcs[0], len); return; }
     size_t i = 0;
     for (; i + 64 <= len; i += 64) {
         uint8x16_t a0 = vld1q_u8(srcs[0] + i +  0);
@@ -91,11 +109,11 @@ void neon_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t cou
 void neon_build_tag64_table(uint8_t* table_16x16, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept {
     for (uint32_t nb = 0; nb < 16u; ++nb) {
         uint8_t* bank = table_16x16 + static_cast<size_t>(nb) * 16u * strip_stride;
-        std::memset(bank, 0, strip_len);
+        neon_memzero(bank, strip_len);
         for (uint32_t bit = 0; bit < 4u; ++bit) {
             const uint8_t* src = aux64 + static_cast<size_t>(nb * 4u + bit) * strip_stride;
             const uint32_t step = 1u << bit;
-            std::memcpy(bank + step * strip_stride, src, strip_len);
+            neon_memcpy(bank + step * strip_stride, src, strip_len);
             for (uint32_t m = 1u; m < step; ++m) {
                 uint8_t* out = bank + (step + m) * strip_stride;
                 const uint8_t* prev = bank + m * strip_stride;
@@ -151,6 +169,29 @@ void neon_plane_0transpose_mul_theta(
     }
 }
 
+// Baseline ARMv8.0-A AdvSIMD 16-lane per-byte GF(2^8) mod 0x11D multiply via 2-step 8-bit `vmull_p8` + `vmulq_p8(0x1D)`:
+// Since deg(x^4 + x^3 + x^2 + 1) = 4, hi2 has degree <= 2 (< 8), so step 2 fits in 8-bit `vmulq_p8` with 0 overflow!
+inline uint8x16_t neon_gf2p8mul_11d(uint8x16_t a, uint8x16_t b) noexcept {
+    const poly8x16_t pa     = vreinterpretq_p8_u8(a);
+    const poly8x16_t pb     = vreinterpretq_p8_u8(b);
+    const poly8x8_t  v1d_8  = vdup_n_p8(static_cast<poly8_t>(WH3_GF8_POLY));
+    const poly8x16_t v1d_16 = vdupq_n_p8(static_cast<poly8_t>(WH3_GF8_POLY));
+
+    const uint8x16_t p_lo = vreinterpretq_u8_p16(vmull_p8(vget_low_p8(pa), vget_low_p8(pb)));
+    const uint8x16_t p_hi = vreinterpretq_u8_p16(vmull_high_p8(pa, pb));
+    const uint8x16_t lo1  = vuzp1q_u8(p_lo, p_hi);
+    const uint8x16_t hi1  = vuzp2q_u8(p_lo, p_hi);
+
+    const poly8x16_t phi1  = vreinterpretq_p8_u8(hi1);
+    const uint8x16_t r1_lo = vreinterpretq_u8_p16(vmull_p8(vget_low_p8(phi1), v1d_8));
+    const uint8x16_t r1_hi = vreinterpretq_u8_p16(vmull_high_p8(phi1, v1d_16));
+    const uint8x16_t lo2   = vuzp1q_u8(r1_lo, r1_hi);
+    const uint8x16_t hi2   = vuzp2q_u8(r1_lo, r1_hi);
+
+    const uint8x16_t red2 = vreinterpretq_u8_p8(vmulq_p8(vreinterpretq_p8_u8(hi2), v1d_16));
+    return veorq_u8(veorq_u8(lo1, lo2), red2);
+}
+
 void neon_r0_gf8_mul_add(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t len) noexcept {
     if (coeff == 0u) return;
     if (coeff == 1u) { neon_xor_buf(dst, src, len); return; }
@@ -173,6 +214,65 @@ void neon_r0_gf8_mul_add(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t
     }
 }
 
+void neon_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept {
+    if (coeff == 0u) return;
+    if (coeff == 1u) { neon_xor_buf(dst, src, even_len); return; }
+    const uint8_t a  = static_cast<uint8_t>(coeff & 0xFFu);
+    const uint8_t b  = static_cast<uint8_t>((coeff >> 8) & 0xFFu);
+    const uint8_t kb = gf8_mul_fast(WH3_GF16_KAPPA, b);
+    const uint8_t ab = static_cast<uint8_t>(a ^ b);
+    const uint8x16_t c_diag  = vreinterpretq_u8_u16(vdupq_n_u16(static_cast<uint16_t>(a)  | (static_cast<uint16_t>(ab) << 8)));
+    const uint8x16_t c_cross = vreinterpretq_u8_u16(vdupq_n_u16(static_cast<uint16_t>(kb) | (static_cast<uint16_t>(b)  << 8)));
+    static constexpr uint8_t kSwap16[16] = {1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14};
+    const uint8x16_t swap_adj = vld1q_u8(kSwap16);
+    size_t i = 0;
+    for (; i + 16 <= even_len; i += 16) {
+        const uint8x16_t v  = vld1q_u8(src + i);
+        const uint8x16_t vs = vqtbl1q_u8(v, swap_adj);
+        const uint8x16_t p  = veorq_u8(neon_gf2p8mul_11d(v, c_diag), neon_gf2p8mul_11d(vs, c_cross));
+        vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), p));
+    }
+    if (i < even_len) {
+        wh3_scalar_r0_gf16_mul_add(dst + i, src + i, coeff, even_len - i);
+    }
+}
+
+void neon_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept {
+    if (coeff == 0u) return;
+    if (coeff == 1u) { neon_xor_buf(dst, src, mult4_len); return; }
+    uint8_t M[4][4];
+    gf32_expand_byte_matrix(coeff, M);
+    auto pack4 = [](uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) noexcept -> uint32_t {
+        return static_cast<uint32_t>(b0) |
+               (static_cast<uint32_t>(b1) << 8) |
+               (static_cast<uint32_t>(b2) << 16) |
+               (static_cast<uint32_t>(b3) << 24);
+    };
+    const uint8x16_t k0 = vreinterpretq_u8_u32(vdupq_n_u32(pack4(M[0][0], M[1][1], M[2][2], M[3][3])));
+    const uint8x16_t k1 = vreinterpretq_u8_u32(vdupq_n_u32(pack4(M[0][1], M[1][2], M[2][3], M[3][0])));
+    const uint8x16_t k2 = vreinterpretq_u8_u32(vdupq_n_u32(pack4(M[0][2], M[1][3], M[2][0], M[3][1])));
+    const uint8x16_t k3 = vreinterpretq_u8_u32(vdupq_n_u32(pack4(M[0][3], M[1][0], M[2][1], M[3][2])));
+    static constexpr uint8_t kR1[16] = {1,2,3,0, 5,6,7,4, 9,10,11,8, 13,14,15,12};
+    static constexpr uint8_t kR2[16] = {2,3,0,1, 6,7,4,5, 10,11,8,9, 14,15,12,13};
+    static constexpr uint8_t kR3[16] = {3,0,1,2, 7,4,5,6, 11,8,9,10, 15,12,13,14};
+    const uint8x16_t r1 = vld1q_u8(kR1);
+    const uint8x16_t r2 = vld1q_u8(kR2);
+    const uint8x16_t r3 = vld1q_u8(kR3);
+    size_t i = 0;
+    for (; i + 16 <= mult4_len; i += 16) {
+        const uint8x16_t v0  = vld1q_u8(src + i);
+        const uint8x16_t v1  = vqtbl1q_u8(v0, r1);
+        const uint8x16_t v2  = vqtbl1q_u8(v0, r2);
+        const uint8x16_t v3  = vqtbl1q_u8(v0, r3);
+        const uint8x16_t p01 = veorq_u8(neon_gf2p8mul_11d(v0, k0), neon_gf2p8mul_11d(v1, k1));
+        const uint8x16_t p23 = veorq_u8(neon_gf2p8mul_11d(v2, k2), neon_gf2p8mul_11d(v3, k3));
+        vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), veorq_u8(p01, p23)));
+    }
+    if (i < mult4_len) {
+        wh3_scalar_r0_gf32_mul_add(dst + i, src + i, coeff, mult4_len - i);
+    }
+}
+
 // Shared-nibble 4-row x 32B (2-vec) ARMv8.0-A NEON GF(2^8) GEMM (21 <= 32 NEON registers, 0 EOR3!)
 void neon_r0_gf8_matmul(
     uint8_t* const* dst_ptrs,
@@ -186,7 +286,7 @@ void neon_r0_gf8_matmul(
 {
     if (len == 0u || n_rows == 0u) return;
     if (n_cols == 0u) {
-        for (uint32_t r = 0; r < n_rows; ++r) std::memset(dst_ptrs[r] + dst_off, 0, len);
+        for (uint32_t r = 0; r < n_rows; ++r) neon_memzero(dst_ptrs[r] + dst_off, len);
         return;
     }
     const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
@@ -238,8 +338,8 @@ void neon_r0_gf8_matmul(
             vst1q_u8(d3 + off +  0, a3_0); vst1q_u8(d3 + off + 16, a3_1);
         }
         if (off < len) {
-            std::memset(d0 + off, 0, len - off); std::memset(d1 + off, 0, len - off);
-            std::memset(d2 + off, 0, len - off); std::memset(d3 + off, 0, len - off);
+            neon_memzero(d0 + off, len - off); neon_memzero(d1 + off, len - off);
+            neon_memzero(d2 + off, len - off); neon_memzero(d3 + off, len - off);
             for (uint32_t c = 0; c < n_cols; ++c) {
                 if (cr0[c]) neon_r0_gf8_mul_add(d0 + off, src_ptrs[c] + src_off + off, cr0[c], len - off);
                 if (cr1[c]) neon_r0_gf8_mul_add(d1 + off, src_ptrs[c] + src_off + off, cr1[c], len - off);
@@ -250,10 +350,52 @@ void neon_r0_gf8_matmul(
     }
     for (; r < n_rows; ++r) {
         uint8_t* dst = dst_ptrs[r] + dst_off;
-        std::memset(dst, 0, len);
+        neon_memzero(dst, len);
         const uint8_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
         for (uint32_t c = 0; c < n_cols; ++c) {
             if (cr[c]) neon_r0_gf8_mul_add(dst, src_ptrs[c] + src_off, cr[c], len);
+        }
+    }
+}
+
+void neon_r0_gf16_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint16_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t even_len) noexcept
+{
+    if (even_len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        neon_memzero(dst, even_len);
+        const uint16_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (cr[c]) neon_r0_gf16_mul_add(dst, src_ptrs[c] + src_off, cr[c], even_len);
+        }
+    }
+}
+
+void neon_r0_gf32_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint32_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t mult4_len) noexcept
+{
+    if (mult4_len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        neon_memzero(dst, mult4_len);
+        const uint32_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (cr[c]) neon_r0_gf32_mul_add(dst, src_ptrs[c] + src_off, cr[c], mult4_len);
         }
     }
 }
@@ -371,8 +513,8 @@ void neon_exec_peel_stage2_tmpl(
         const uint32_t r = piv_row[t];
         const uint32_t d = peel_deg[t];
         uint8_t* dp = col_base + static_cast<size_t>(piv_col[t]) * col_stride;
-        if (r < rx_view.n_rx) std::memcpy(dp, rx_view.ptr(r), strip_len);
-        else                  std::memset(dp, 0, strip_len);
+        if (r < rx_view.n_rx) neon_memcpy(dp, rx_view.ptr(r), strip_len);
+        else                  neon_memzero(dp, strip_len);
         for (uint32_t i = 0u; i < d; ++i) {
             neon_xor_buf(dp, col_base + static_cast<size_t>(ep[i]) * col_stride, strip_len);
         }
@@ -398,11 +540,11 @@ constexpr Wh3KernelTable kNeonTable = {
     neon_plane_0transpose_mul_theta,
     wh3_scalar_gf64_matvec_lanes,
     neon_r0_gf8_mul_add,
-    wh3_scalar_r0_gf16_mul_add,
-    wh3_scalar_r0_gf32_mul_add,
+    neon_r0_gf16_mul_add,
+    neon_r0_gf32_mul_add,
     neon_r0_gf8_matmul,
-    wh3_scalar_r0_gf16_matmul,
-    wh3_scalar_r0_gf32_matmul,
+    neon_r0_gf16_matmul,
+    neon_r0_gf32_matmul,
     nullptr,
     wh3_scalar_sample_feistel_cands,
     wh3_scalar_fpe_bijection_batch,
