@@ -1,11 +1,13 @@
 #pragma once
 
 #include "wh3_kernels.hpp"
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <type_traits>
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 
@@ -151,9 +153,11 @@ struct Wh3Arena {
 
     template <typename T>
     T* alloc_array(size_t count, size_t a = 64u) noexcept {
+        static_assert(std::is_trivial_v<T>, "Wh3Arena requires trivial types");
         if (count == 0u) return nullptr;
         if (count > (~size_t(0)) / sizeof(T)) return nullptr;
-        return static_cast<T*>(alloc_bytes(count * sizeof(T), a));
+        void* raw = alloc_bytes(count * sizeof(T), a);
+        return (raw != nullptr) ? ::new (raw) T[count] : nullptr;
     }
 };
 
@@ -405,8 +409,16 @@ static_assert(wh3_binom3_fast(3u) == 1ULL && wh3_binom3_fast(65536u) == wh3_bino
 static_assert(wh3_binom4_fast(4u) == 1ULL && wh3_binom4_fast(65536u) == wh3_binom_small(65536u, 4u),
               "0-IDIV binom4 exactness");
 
+inline double wh3_fast_sqrt(double x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_sqrt(x);
+#else
+    return std::sqrt(x);
+#endif
+}
+
 // Exact O(1) pure-integer-verified colexicographic unranking of `rank in [0, C(n, k))` -> strictly ascending `out[0..k-1]` (k <= 4, n <= 65536)
-// Zero 64-bit hardware IDIV instructions, zero libm symbol calls, constexpr-clean, and 100% bit-identical!
+// Zero 64-bit hardware IDIV instructions, MSVC/GCC/Clang portable, constexpr-clean, and 100% bit-identical!
 inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, uint32_t out_idx[4]) noexcept {
     out_idx[0] = 0u; out_idx[1] = 0u; out_idx[2] = 0u; out_idx[3] = 0u;
     if (std::is_constant_evaluated()) {
@@ -434,7 +446,7 @@ inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, ui
             uint32_t lo = 3u;
             const uint32_t max_lo = hi_bound - 1u;
             if (rank > 0ULL) {
-                const double q4 = __builtin_sqrt(__builtin_sqrt(24.0 * static_cast<double>(rank))) + 1.5;
+                const double q4 = wh3_fast_sqrt(wh3_fast_sqrt(24.0 * static_cast<double>(rank))) + 1.5;
                 lo = static_cast<uint32_t>(q4);
                 if (lo < 3u)     lo = 3u;
                 if (lo > max_lo) lo = max_lo;
@@ -475,7 +487,7 @@ inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, ui
             const uint32_t max_lo = hi_bound - 1u;
             if (rank > 0ULL) {
                 const double d = static_cast<double>((rank << 3) + 1ULL);
-                lo = (static_cast<uint32_t>(__builtin_sqrt(d)) + 1u) >> 1;
+                lo = (static_cast<uint32_t>(wh3_fast_sqrt(d)) + 1u) >> 1;
                 if (lo < 1u)     lo = 1u;
                 if (lo > max_lo) lo = max_lo;
                 while (lo < max_lo && wh3_binom2_fast(lo + 1u) <= rank) ++lo;
@@ -682,6 +694,7 @@ struct Wh3EncoderBase {
     const Wh3KernelTable*    kernels;
     const uint8_t*           borrowed_msg;
     uint8_t*                 owned_msg;
+    uint8_t*                 detach_buf;
     bool                     encoded_ready;
     void*                    regime_state;
 };

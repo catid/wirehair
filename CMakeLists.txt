@@ -396,7 +396,7 @@ else()
         if(BUILD_SHARED_LIBS)
             add_library(wirehair_static STATIC
                 ${LIB_SOURCE_FILES}
-                ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
             set_target_properties(wirehair_static PROPERTIES
                 OUTPUT_NAME wirehair_static)
             wirehair_configure_library(wirehair_static STATIC)
@@ -404,7 +404,7 @@ else()
         else()
             add_library(wirehair_shared SHARED
                 ${LIB_SOURCE_FILES}
-                ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
+                ${WIREHAIR_V3_SHARED_OBJECT_EXPRESSIONS})
             set_target_properties(wirehair_shared PROPERTIES
                 OUTPUT_NAME wirehair_shared
                 # Keep the import library distinct from the primary static

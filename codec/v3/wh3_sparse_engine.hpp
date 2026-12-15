@@ -2,7 +2,7 @@
 
 #include "wh3_internal.hpp"
 #include <algorithm>
-#include <cmath>
+#include <atomic>
 #include <cstring>
 
 namespace wirehair_v3 {
@@ -139,97 +139,173 @@ inline Wh3SparseParams wh3_compute_sparse_params(
     return p;
 }
 
+// ============================================================================
+// Pure-Integer Deterministic Q60 Fixed-Point Math (`0` double/float/libm/FMA!)
+// Guarantees 100% bit-identical degree CDFs across x86, ARM64, GCC, Clang, MSVC
+// ============================================================================
+
+inline constexpr uint64_t WH3_Q60_ONE = (1ULL << 60);
+inline constexpr uint64_t WH3_LN2_Q60 = 0x0B17217F7D1CF79BULL; // round(ln(2) * 2^60), exact 16-digit Q60
+
+inline constexpr uint64_t wh3_q60_mul(uint64_t a, uint64_t b) noexcept {
+    uint64_t hi = 0ULL;
+    const uint64_t lo = wh3_umul128_portable(a, b, hi);
+    return (lo >> 60) | (hi << 4);
+}
+
+// Portable exact 128-by-64 unsigned division for `hi < den` (constexpr & 32/64-bit clean!)
+inline constexpr uint64_t wh3_u128_div64(uint64_t hi, uint64_t lo, uint64_t den) noexcept {
+    if (den == 0ULL) return 0ULL;
+    uint64_t rem = hi;
+    uint64_t q   = 0ULL;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t carry = rem >> 63;
+        rem = (rem << 1) | ((lo >> i) & 1ULL);
+        if (carry != 0ULL || rem >= den) {
+            rem -= den;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+}
+
+inline constexpr uint64_t wh3_q60_div(uint64_t num_q60, uint64_t den_q60) noexcept {
+    return wh3_u128_div64(num_q60 >> 4, num_q60 << 60, den_q60);
+}
+
+// Exact deterministic Q60 `-ln(x)` for `x_q60 in (0, 2^60]` via `2 * atanh((1-u)/(1+u))` (`u in [0.5, 1.0]`)
+inline constexpr uint64_t wh3_neg_ln_q60(uint64_t x_q60) noexcept {
+    if (x_q60 == 0ULL || x_q60 >= WH3_Q60_ONE) return 0ULL;
+    uint32_t k = 0u;
+    uint64_t m = x_q60;
+    while (m < (WH3_Q60_ONE >> 1)) {
+        m <<= 1;
+        ++k;
+    }
+    const uint64_t z  = wh3_q60_div(WH3_Q60_ONE - m, WH3_Q60_ONE + m);
+    const uint64_t z2 = wh3_q60_mul(z, z);
+    uint64_t pw  = z;
+    uint64_t acc = 0ULL;
+    for (uint32_t i = 0u; i < 19u; ++i) {
+        acc += pw / (2ULL * i + 1ULL);
+        pw   = wh3_q60_mul(pw, z2);
+    }
+    return static_cast<uint64_t>(k) * WH3_LN2_Q60 + 2ULL * acc;
+}
+
 struct Wh3HcdfTable {
-    double val[1025];
+    uint64_t val_u53[1025];
 };
 
 consteval Wh3HcdfTable wh3_make_hcdf_table() noexcept {
     Wh3HcdfTable t{};
-    t.val[0] = 0.0;
-    t.val[1] = 0.0;
-    constexpr double c_h = 0.007406;
-    constexpr double b0  = 1.0 - c_h;
-    double hsum = 0.0, pw = 1.0;
-    for (int d = 2; d <= 1024; ++d) {
-        hsum += pw / static_cast<double>(d);
-        t.val[d] = hsum;
-        pw *= b0;
+    uint64_t raw_q60[1025]{};
+    // b0 = 1 - 0.007406 = 992594 / 1000000 in exact Q60:
+    const uint64_t b0_q60 = wh3_u128_div64(992594ULL >> 4, 992594ULL << 60, 1000000ULL);
+    uint64_t hsum = 0ULL;
+    uint64_t pw   = WH3_Q60_ONE;
+    for (uint32_t d = 2u; d <= 1024u; ++d) {
+        hsum += pw / d;
+        raw_q60[d] = hsum;
+        pw = wh3_q60_mul(pw, b0_q60);
     }
-    for (int d = 2; d <= 1024; ++d) t.val[d] /= hsum;
+    for (uint32_t d = 2u; d < 1024u; ++d) {
+        t.val_u53[d] = wh3_q60_div(raw_q60[d], hsum) >> 7;
+    }
+    t.val_u53[1024] = (1ULL << 53);
     return t;
 }
 
 inline constexpr Wh3HcdfTable WH3_HCDF = wh3_make_hcdf_table();
 
-// Fixed-capacity Matched-Fold degree table (D0 <= 512 => <= 516 entries, 0 heap!)
+// Fixed-capacity Matched-Fold degree table (D0 <= 512 => <= 516 entries, 0 heap, 0 float/double!)
 struct Wh3DegreeTable {
     uint16_t degs[520];
-    uint64_t cdf_u64[520]; // Scaled to [0, 2^53) for exact integer comparison
+    uint64_t cdf_u64[520]; // Scaled to [0, 2^53] for exact integer comparison
     uint8_t  top8_lut[256]; // Exact O(1) direct index when top 8 bits uniquely determine degree (>96% hit!)
     uint32_t count;
 
-    void init(uint32_t D0, double alpha0) noexcept {
-        const double J_target = 0.5 * (1.0 - alpha0);
-        double lo = 0.002, hi = 0.020;
-        for (int it = 0; it < 70; ++it) {
-            const double mid = 0.5 * (lo + hi);
-            const double b0  = 1.0 - mid;
-            if (mid * (-std::log(mid) - b0) / (b0 * b0) > J_target) {
+    void init(uint32_t D0, uint32_t K, uint32_t n_b) noexcept {
+        const uint64_t alpha0_q60 = wh3_u128_div64(
+            static_cast<uint64_t>(K) >> 4,
+            static_cast<uint64_t>(K) << 60,
+            static_cast<uint64_t>(n_b));
+        const uint64_t J_target_q60 = (WH3_Q60_ONE - alpha0_q60) >> 1;
+
+        uint64_t lo = WH3_Q60_ONE / 500ULL; // exact 0.002 in Q60 (0 overflow!)
+        uint64_t hi = WH3_Q60_ONE / 50ULL;  // exact 0.020 in Q60 (0 overflow!)
+        for (int it = 0; it < 60; ++it) {
+            const uint64_t mid = (lo + hi) >> 1;
+            const uint64_t b0  = WH3_Q60_ONE - mid;
+            const uint64_t nln = wh3_neg_ln_q60(mid);
+            const uint64_t num = (nln > b0) ? wh3_q60_mul(mid, nln - b0) : 0ULL;
+            const uint64_t den = wh3_q60_mul(b0, b0);
+            if (wh3_q60_div(num, den) > J_target_q60) {
                 hi = mid;
             } else {
                 lo = mid;
             }
         }
-        const double c    = 0.5 * (lo + hi);
-        const double lam  = (1.0 - c) / (1.0 + c);
-        const double lam2 = lam * lam;
-        const double target_mean = std::log(1.0 / c) / alpha0;
+        const uint64_t c_q60    = (lo + hi) >> 1;
+        const uint64_t lam_q60  = wh3_q60_div(WH3_Q60_ONE - c_q60, WH3_Q60_ONE + c_q60);
+        const uint64_t lam2_q60 = wh3_q60_mul(lam_q60, lam_q60);
+        const uint64_t target_mean_q60 = wh3_q60_div(wh3_neg_ln_q60(c_q60), alpha0_q60);
 
-        double A_prev = 1.0;
-        double A_cur  = 0.5 * (1.0 + lam2);
-        double s      = 0.0;
-        double m_part = 0.0;
+        uint64_t A_prev = WH3_Q60_ONE;
+        uint64_t A_cur  = (WH3_Q60_ONE + lam2_q60) >> 1;
+        uint64_t s_q60  = 0ULL;
+        uint64_t m_part_q60 = 0ULL;
         count = 0u;
 
-        constexpr double kScale53 = 9007199254740992.0; // 2^53
         for (uint32_t d = 2u; d <= D0; ++d) {
-            const double aval = (d == 2u) ? 1.0 : A_cur;
+            const uint64_t aval = (d == 2u) ? WH3_Q60_ONE : A_cur;
             if (d >= 3u) {
-                const double j = static_cast<double>(d - 2u);
-                const double A_next = ((j + 0.5) * (1.0 + lam2) * A_cur - j * lam2 * A_prev) / (j + 1.0);
+                const uint64_t j  = static_cast<uint64_t>(d - 2u);
+                const uint64_t t1 = wh3_q60_mul(WH3_Q60_ONE + lam2_q60, A_cur);
+                const uint64_t t2 = wh3_q60_mul(lam2_q60, A_prev);
+                uint64_t h1 = 0ULL, h2 = 0ULL;
+                const uint64_t l1 = wh3_umul128_portable(t1, 2ULL * j + 1ULL, h1);
+                const uint64_t l2 = wh3_umul128_portable(t2, 2ULL * j,        h2);
+                const uint64_t dl = l1 - l2;
+                const uint64_t dh = h1 - h2 - ((l1 < l2) ? 1ULL : 0ULL);
+                const uint64_t A_next = wh3_u128_div64(dh, dl, 2ULL * (j + 1ULL));
                 A_prev = A_cur;
                 A_cur  = A_next;
             }
-            const double prob = (lam * aval) / (alpha0 * static_cast<double>(d) * static_cast<double>(d - 1u));
-            s += prob;
-            m_part += static_cast<double>(d) * prob;
+            const uint64_t dd       = static_cast<uint64_t>(d) * static_cast<uint64_t>(d - 1u);
+            const uint64_t prob_q60 = wh3_q60_div(wh3_q60_mul(lam_q60, aval), alpha0_q60) / dd;
+            s_q60      += prob_q60;
+            m_part_q60 += prob_q60 * static_cast<uint64_t>(d);
             degs[count] = static_cast<uint16_t>(d);
-            const double clamped = (s >= 1.0) ? 1.0 : s;
-            cdf_u64[count] = static_cast<uint64_t>(clamped * kScale53);
+            const uint64_t clamped = (s_q60 >= WH3_Q60_ONE) ? WH3_Q60_ONE : s_q60;
+            cdf_u64[count] = clamped >> 7;
             ++count;
         }
 
-        const double p_rem = (1.0 - s > 1e-12) ? (1.0 - s) : 0.0;
-        if (p_rem > 0.0) {
-            const double exact_fold = (target_mean - m_part) / p_rem;
-            const int f_floor = static_cast<int>(std::floor(exact_fold));
-            const uint32_t d_lo = (f_floor > static_cast<int>(D0 + 1u))
-                ? static_cast<uint32_t>(f_floor)
-                : (D0 + 1u);
-            double frac_hi = exact_fold - static_cast<double>(d_lo);
-            if (frac_hi < 0.0) frac_hi = 0.0;
-            if (frac_hi > 1.0) frac_hi = 1.0;
-            if (frac_hi > 1e-9) {
-                const double c1 = s + p_rem * (1.0 - frac_hi);
-                degs[count]     = static_cast<uint16_t>(d_lo);
-                cdf_u64[count]  = static_cast<uint64_t>((c1 >= 1.0 ? 1.0 : c1) * kScale53);
+        const uint64_t p_rem_q60 = (WH3_Q60_ONE > s_q60 + (WH3_Q60_ONE >> 40))
+            ? (WH3_Q60_ONE - s_q60)
+            : 0ULL;
+        if (p_rem_q60 > 0ULL && target_mean_q60 > m_part_q60) {
+            const uint64_t diff_q60 = target_mean_q60 - m_part_q60;
+            // Scale quotient to Q48 so fold degrees up to 65,535 fit in uint64_t without overflow:
+            const uint64_t exact_fold_q48 = wh3_u128_div64(diff_q60 >> 16, diff_q60 << 48, p_rem_q60);
+            const uint32_t f_floor = static_cast<uint32_t>(exact_fold_q48 >> 48);
+            const uint32_t d_lo    = (f_floor > D0 + 1u) ? f_floor : (D0 + 1u);
+            const uint64_t d_lo_q48 = static_cast<uint64_t>(d_lo) << 48;
+            uint64_t frac_hi_q48 = (exact_fold_q48 > d_lo_q48) ? (exact_fold_q48 - d_lo_q48) : 0ULL;
+            if (frac_hi_q48 > (1ULL << 48)) frac_hi_q48 = (1ULL << 48);
+            if (frac_hi_q48 > (1ULL << 18)) {
+                const uint64_t one_minus_q60 = ((1ULL << 48) - frac_hi_q48) << 12;
+                const uint64_t c1_q60 = s_q60 + wh3_q60_mul(p_rem_q60, one_minus_q60);
+                degs[count]    = static_cast<uint16_t>(d_lo);
+                cdf_u64[count] = ((c1_q60 >= WH3_Q60_ONE) ? WH3_Q60_ONE : c1_q60) >> 7;
                 ++count;
-                degs[count]     = static_cast<uint16_t>(d_lo + 1u);
-                cdf_u64[count]  = static_cast<uint64_t>(kScale53);
+                degs[count]    = static_cast<uint16_t>(d_lo + 1u);
+                cdf_u64[count] = (1ULL << 53);
                 ++count;
             } else {
-                degs[count]     = static_cast<uint16_t>(d_lo);
-                cdf_u64[count]  = static_cast<uint64_t>(kScale53);
+                degs[count]    = static_cast<uint16_t>(d_lo);
+                cdf_u64[count] = (1ULL << 53);
                 ++count;
             }
         }
@@ -471,11 +547,53 @@ struct Wh3CodeStatic {
 };
 
 inline void wh3_cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#if defined(_MSC_VER)
+# if defined(_M_X64) || defined(_M_IX86)
+    _mm_pause();
+# elif defined(_M_ARM64)
+    __yield();
+# endif
+#elif defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
 #endif
+}
+
+inline void wh3_prefetch_r(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T2);
+#else
+    (void)p;
+#endif
+}
+
+inline void wh3_prefetch_w(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 1, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T2);
+#else
+    (void)p;
+#endif
+}
+
+inline uint32_t wh3_atomic_load_u32(uint32_t* p, std::memory_order ord) noexcept {
+    return std::atomic_ref<uint32_t>(*p).load(ord);
+}
+inline void wh3_atomic_store_u32(uint32_t* p, uint32_t v, std::memory_order ord) noexcept {
+    std::atomic_ref<uint32_t>(*p).store(v, ord);
+}
+inline uint32_t wh3_atomic_fetch_add_u32(uint32_t* p, uint32_t v, std::memory_order ord) noexcept {
+    return std::atomic_ref<uint32_t>(*p).fetch_add(v, ord);
+}
+inline uint32_t wh3_atomic_fetch_sub_u32(uint32_t* p, uint32_t v, std::memory_order ord) noexcept {
+    return std::atomic_ref<uint32_t>(*p).fetch_sub(v, ord);
+}
+inline uint32_t wh3_atomic_fetch_or_u32(uint32_t* p, uint32_t v, std::memory_order ord) noexcept {
+    return std::atomic_ref<uint32_t>(*p).fetch_or(v, ord);
 }
 
 inline void wh3_wave_caps_for_k(uint32_t K, bool is_ring, uint32_t& out_max_waves, uint32_t& out_max_tasks) noexcept {
@@ -1052,7 +1170,7 @@ bool wh3_init_code_static(
         code.T_mat[k] = srng.next() & ((1ULL << WH3_CLOSURE_H) - 1ULL);
     }
 
-    code.dtbl.init(p.fold_D0, static_cast<double>(p.K) / static_cast<double>(p.n_b));
+    code.dtbl.init(p.fold_D0, p.K, p.n_b);
 
     const uint32_t perm_words = (p.n_b + 63u) / 64u;
     code.is_perm.bits   = code.is_perm_bits;
@@ -1132,11 +1250,11 @@ bool wh3_init_code_static(
     Wh3SplitMix64 crng(code.chk_seed);
     uint64_t raw_sum = 0ULL;
     for (uint32_t r = 0; r < p.s_checks; ++r) {
-        const double u = static_cast<double>(crng.next() >> 11) * (1.0 / 9007199254740992.0);
+        const uint64_t u53 = crng.next() >> 11;
         uint32_t lo = 2u, hi = 1024u;
         while (lo < hi) {
             const uint32_t mid = (lo + hi) >> 1;
-            if (u <= WH3_HCDF.val[mid]) hi = mid; else lo = mid + 1u;
+            if (u53 <= WH3_HCDF.val_u53[mid]) hi = mid; else lo = mid + 1u;
         }
         rem_deg[r] = lo;
         raw_sum += lo;
@@ -1371,6 +1489,32 @@ inline uint32_t wh3_packet_row_sparse_deg(
     }
 }
 
+// Zero-recursion in-place heapsort (`0 B` recursive stack vs introsort's 2*log2(N) frames!)
+inline void wh3_heapsort_u32(uint32_t* a, uint32_t n) noexcept {
+    if (n <= 1u) return;
+    auto sift_down = [a](uint32_t root, uint32_t end) noexcept {
+        for (;;) {
+            uint32_t child = (root << 1) + 1u;
+            if (child >= end) break;
+            if (child + 1u < end && a[child] < a[child + 1u]) ++child;
+            if (a[root] >= a[child]) break;
+            const uint32_t tmp = a[root];
+            a[root]  = a[child];
+            a[child] = tmp;
+            root     = child;
+        }
+    };
+    for (uint32_t i = n >> 1; i > 0u; --i) {
+        sift_down(i - 1u, n);
+    }
+    for (uint32_t end = n - 1u; end > 0u; --end) {
+        const uint32_t tmp = a[0];
+        a[0]   = a[end];
+        a[end] = tmp;
+        sift_down(0u, end);
+    }
+}
+
 // Certified WH3-Merged-Bijection sparse packet row generator across packet_id in [0, 2^32):
 //   - Unclipped 1536 active ceiling (`raw_taps[1600]`, 0 clipped Matched-Fold tails across K in [288, 4,194,304])
 //   - Exact active non-permanent count == target_act (0 dummy contamination inside flat_act_cols)
@@ -1395,9 +1539,14 @@ uint32_t wh3_generate_packet_row(
         : 0u;
 
     uint32_t local_raw_taps[SortTaps ? 1600u : 1u];
-    uint32_t* const raw_taps = (!SortTaps && out_sparse_cols == nullptr && out_all_taps != nullptr)
-        ? out_all_taps
-        : local_raw_taps;
+    if constexpr (!SortTaps) {
+        if (out_all_taps == nullptr) {
+            if (out_all_cnt != nullptr) *out_all_cnt = 0u;
+            out_tag64 = 0ULL;
+            return 0u;
+        }
+    }
+    uint32_t* const raw_taps = SortTaps ? local_raw_taps : out_all_taps;
     raw_taps[0] = 0u;
     uint32_t cnt = 0u;
 
@@ -1555,56 +1704,58 @@ uint32_t wh3_generate_packet_row(
             const uint32_t target_act = (d_act < max_act) ? d_act : max_act;
             const uint32_t bits       = (win_tot <= 4u) ? 2u : wh3_ceil_log2_u32(win_tot);
             const uint32_t cur        = prng.bound(1u << bits);
-            uint32_t cand_buf[1536u + 16u];
+            // Sample directly into raw_taps (capacity >= 1600 >= 1536+16) and map in-place (-6,208 B stack!)
             if (ker != nullptr) {
-                ker->sample_feistel_cands(cand_buf, target_act, cur, bits, win_tot, fkey);
+                ker->sample_feistel_cands(raw_taps, target_act, cur, bits, win_tot, fkey);
             } else {
                 const uint32_t dom_mask = (1u << bits) - 1u;
                 uint32_t ccur = cur, ccnt = 0u;
                 while (ccnt < target_act) {
                     const uint32_t cand = wh3_feistel_bits(ccur, bits, fkey);
                     ccur = (ccur + 1u) & dom_mask;
-                    if (cand < win_tot) cand_buf[ccnt++] = cand;
+                    if (cand < win_tot) raw_taps[ccnt++] = cand;
                 }
             }
             if (contig) {
                 const ColIdx* base_cols = code.slot_act_cols + win_beg[0];
                 for (uint32_t k = 0u; k < target_act; ++k) {
-                    raw_taps[cnt++] = base_cols[cand_buf[k]];
+                    raw_taps[k] = base_cols[raw_taps[k]];
                 }
             } else {
                 for (uint32_t k = 0u; k < target_act; ++k) {
-                    uint32_t off = cand_buf[k];
+                    uint32_t off = raw_taps[k];
                     for (uint32_t w = 0; w < p.w_slots; ++w) {
                         if (off < win_len[w]) {
-                            raw_taps[cnt++] = code.slot_act_cols[win_beg[w] + off];
+                            raw_taps[k] = code.slot_act_cols[win_beg[w] + off];
                             break;
                         }
                         off -= win_len[w];
                     }
                 }
             }
+            cnt = target_act;
         } else {
             const uint32_t act_sz     = code.flat_pool_len;
             const uint32_t max_act    = (act_sz < 1536u) ? act_sz : 1536u;
             const uint32_t target_act = (d_act < max_act) ? d_act : max_act;
             const uint32_t bits       = (act_sz <= 4u) ? 2u : wh3_ceil_log2_u32(act_sz);
             const uint32_t cur        = prng.bound(1u << bits);
-            uint32_t cand_buf[1536u + 16u];
+            // Sample directly into raw_taps (capacity >= 1600 >= 1536+16) and map in-place (-6,208 B stack!)
             if (ker != nullptr) {
-                ker->sample_feistel_cands(cand_buf, target_act, cur, bits, act_sz, fkey);
+                ker->sample_feistel_cands(raw_taps, target_act, cur, bits, act_sz, fkey);
             } else {
                 const uint32_t dom_mask = (1u << bits) - 1u;
                 uint32_t ccur = cur, ccnt = 0u;
                 while (ccnt < target_act) {
                     const uint32_t cand = wh3_feistel_bits(ccur, bits, fkey);
                     ccur = (ccur + 1u) & dom_mask;
-                    if (cand < act_sz) cand_buf[ccnt++] = cand;
+                    if (cand < act_sz) raw_taps[ccnt++] = cand;
                 }
             }
             for (uint32_t k = 0u; k < target_act; ++k) {
-                raw_taps[cnt++] = code.map_flat_act_col(cand_buf[k]);
+                raw_taps[k] = code.map_flat_act_col(raw_taps[k]);
             }
+            cnt = target_act;
             if (p.b_dummy > 0u) {
                 const uint32_t n_dum = static_cast<uint32_t>(wh3_binom_small(p.b_dummy, 2u));
                 const uint32_t r_dum = prng.bound(n_dum);
@@ -1628,7 +1779,7 @@ uint32_t wh3_generate_packet_row(
                 raw_taps[j] = v;
             }
         } else {
-            std::sort(raw_taps, raw_taps + cnt);
+            wh3_heapsort_u32(raw_taps, cnt);
         }
     }
 
@@ -2154,7 +2305,7 @@ void wh3_s11_hist_worker(void* vctx, uint32_t wid) noexcept {
         for (const uint16_t* ep = eb; ep != ee; ++ep) {
             const uint32_t col = c->code->decode_rsl_edge16(rsl, *ep);
             if (c->code->is_col_perm(col)) continue;
-            __atomic_fetch_add(c->col_start + col, 1u, __ATOMIC_RELAXED);
+            wh3_atomic_fetch_add_u32(c->col_start + col, 1u, std::memory_order_relaxed);
             x32 ^= col;
             ++d_np;
         }
@@ -2174,7 +2325,7 @@ void wh3_s11_scatter_worker(void* vctx, uint32_t wid) noexcept {
         for (const uint16_t* ep = eb; ep != ee; ++ep) {
             const uint32_t col = c->code->decode_rsl_edge16(rsl, *ep);
             if (c->code->is_col_perm(col)) continue;
-            const uint32_t pos = __atomic_fetch_sub(c->col_start + col, 1u, __ATOMIC_RELAXED) - 1u;
+            const uint32_t pos = wh3_atomic_fetch_sub_u32(c->col_start + col, 1u, std::memory_order_relaxed) - 1u;
             c->col_edges[pos] = static_cast<RowIdx>(r);
         }
     }
@@ -2199,8 +2350,8 @@ void wh3_pack_count_worker(void* vctx, uint32_t wid) noexcept {
     for (uint32_t t = t_beg; t < t_end; ++t) {
         if (t + 24u < t_end) {
             const uint32_t r_pf = c->ws->get_piv_row(t + 24u);
-            if (r_pf < c->n_rx) __builtin_prefetch(c->ws->row_edge_off + r_pf, 0, 1);
-            else                __builtin_prefetch(c->code->chk_row_off + (r_pf - c->n_rx), 0, 1);
+            if (r_pf < c->n_rx) wh3_prefetch_r(c->ws->row_edge_off + r_pf);
+            else                wh3_prefetch_r(c->code->chk_row_off + (r_pf - c->n_rx));
         }
         const uint32_t r = c->ws->get_piv_row(t);
         const uint32_t full_d = (r < c->n_rx)
@@ -2223,13 +2374,13 @@ void wh3_pack_copy_worker(void* vctx, uint32_t wid) noexcept {
     for (uint32_t t = t_beg; t < t_end; ++t) {
         if (t + 32u < t_end) {
             const uint32_t r32 = c->ws->get_piv_row(t + 32u);
-            if (r32 < c->n_rx) __builtin_prefetch(c->ws->row_edge_off + r32, 0, 1);
-            else               __builtin_prefetch(c->code->chk_row_off + (r32 - c->n_rx), 0, 1);
+            if (r32 < c->n_rx) wh3_prefetch_r(c->ws->row_edge_off + r32);
+            else               wh3_prefetch_r(c->code->chk_row_off + (r32 - c->n_rx));
         }
         if (t + 16u < t_end) {
             const uint32_t r16 = c->ws->get_piv_row(t + 16u);
-            if (r16 < c->n_rx) __builtin_prefetch(c->ws->pkt_csr_u16 + c->ws->row_edge_off[r16], 0, 1);
-            else               __builtin_prefetch(c->code->chk_edges_u16 + c->code->chk_row_off[r16 - c->n_rx], 0, 1);
+            if (r16 < c->n_rx) wh3_prefetch_r(c->ws->pkt_csr_u16 + c->ws->row_edge_off[r16]);
+            else               wh3_prefetch_r(c->code->chk_edges_u16 + c->code->chk_row_off[r16 - c->n_rx]);
         }
         const uint32_t r      = c->ws->get_piv_row(t);
         const uint32_t pcol   = c->ws->piv_col[t];
@@ -2281,12 +2432,12 @@ void wh3_s12_word_mt_worker(void* vctx, uint32_t wid) noexcept {
                 ep += d;
                 continue;
             }
-            if (t + 24u < ws.p0_count) __builtin_prefetch(my_col + ws.piv_col[t + 24u], 1, 1);
+            if (t + 24u < ws.p0_count) wh3_prefetch_w(my_col + ws.piv_col[t + 24u]);
             const uint16_t rsl = IsRing ? ws.piv_rsl[t] : 0u;
             uint64_t acc = 0ULL;
             if constexpr (!IsRing) {
                 for (uint32_t i = 0u; i < d; ++i) {
-                    __builtin_prefetch(my_col + ep[i + 32u], 0, 1);
+                    wh3_prefetch_r(my_col + ep[i + 32u]);
                     acc ^= my_col[ep[i]];
                 }
             } else {
@@ -2346,7 +2497,7 @@ void wh3_s12_prop_4word(
                 ep += d;
                 continue;
             }
-            if (t + 20u < ws.p0_count) __builtin_prefetch(slab4 + static_cast<size_t>(ws.piv_col[t + 20u]) * 4u, 1, 1);
+            if (t + 20u < ws.p0_count) wh3_prefetch_w(slab4 + static_cast<size_t>(ws.piv_col[t + 20u]) * 4u);
             const uint16_t rsl = IsRing ? ws.piv_rsl[t] : 0u;
             uint32_t b8[8];
             code.fill_rsl_bases(rsl, b8);
@@ -2509,7 +2660,7 @@ WirehairV3Result wh3_run_s11_peeler_and_waves(
             const uint32_t end = ws.row_edge_off[r + 1u];
             for (uint32_t e = beg; e < end; ++e) {
                 if constexpr (!IsRing) {
-                    if (e + 16u < pkt_tot) __builtin_prefetch(col_start + ws.pkt_csr_u16[e + 16u], 1, 1);
+                    if (e + 16u < pkt_tot) wh3_prefetch_w(col_start + ws.pkt_csr_u16[e + 16u]);
                 }
                 const uint32_t c = code.decode_rsl_edge16(rsl, ws.pkt_csr_u16[e]);
                 if (!code.is_col_perm(c)) col_edges[--col_start[c]] = static_cast<RowIdx>(r);
@@ -2524,7 +2675,7 @@ WirehairV3Result wh3_run_s11_peeler_and_waves(
             const uint32_t end = code.chk_row_off[cr + 1u];
             for (uint32_t e = beg; e < end; ++e) {
                 if constexpr (!IsRing) {
-                    if (e + 16u < chk_tot) __builtin_prefetch(col_start + code.chk_edges_u16[e + 16u], 1, 1);
+                    if (e + 16u < chk_tot) wh3_prefetch_w(col_start + code.chk_edges_u16[e + 16u]);
                 }
                 const uint32_t c = code.decode_rsl_edge16(rsl, code.chk_edges_u16[e]);
                 if (!code.is_col_perm(c)) col_edges[--col_start[c]] = static_cast<RowIdx>(r);
@@ -2609,7 +2760,7 @@ WirehairV3Result wh3_run_s11_peeler_and_waves(
         const uint32_t e_beg  = col_start[col];
         const uint32_t e_end  = col_start[col + 1u];
         for (uint32_t e = e_beg; e < e_end; ++e) {
-            if (e + 8u < e_end) __builtin_prefetch(row_state + col_edges[e + 8u], 1, 1);
+            if (e + 8u < e_end) wh3_prefetch_w(row_state + col_edges[e + 8u]);
             const uint32_t r  = col_edges[e];
             const uint64_t rs = row_state[r];
             if ((rs & 0x7FFFu) == 0ULL) continue;
@@ -2663,7 +2814,7 @@ WirehairV3Result wh3_run_s11_peeler_and_waves(
                 const RowIdx   nx = q_next[r];
                 q_head_b[cur_qb]  = nx;
                 if (nx != kRowNil) {
-                    __builtin_prefetch(row_state + nx, 0, 1);
+                    wh3_prefetch_r(row_state + nx);
                 } else {
                     q_tail_b[cur_qb] = kRowNil;
                     q_mask[cur_qb >> 6] &= ~(1ULL << (cur_qb & 63u));
@@ -3086,13 +3237,13 @@ WirehairV3Result wh3_compile_sparse_plan(
             for (uint32_t t = 0u; t < ws.p0_count; ++t) {
                 if (t + 32u < ws.p0_count) {
                     const uint32_t r32 = ws.get_piv_row(t + 32u);
-                    if (r32 < n_rx) __builtin_prefetch(ws.row_edge_off + r32, 0, 1);
-                    else            __builtin_prefetch(code.chk_row_off + (r32 - n_rx), 0, 1);
+                    if (r32 < n_rx) wh3_prefetch_r(ws.row_edge_off + r32);
+                    else            wh3_prefetch_r(code.chk_row_off + (r32 - n_rx));
                 }
                 if (t + 16u < ws.p0_count) {
                     const uint32_t r16 = ws.get_piv_row(t + 16u);
-                    if (r16 < n_rx) __builtin_prefetch(ws.pkt_csr_u16 + ws.row_edge_off[r16], 0, 1);
-                    else            __builtin_prefetch(code.chk_edges_u16 + code.chk_row_off[r16 - n_rx], 0, 1);
+                    if (r16 < n_rx) wh3_prefetch_r(ws.pkt_csr_u16 + ws.row_edge_off[r16]);
+                    else            wh3_prefetch_r(code.chk_edges_u16 + code.chk_row_off[r16 - n_rx]);
                 }
                 const uint32_t r      = ws.get_piv_row(t);
                 const uint32_t pcol   = ws.piv_col[t];
@@ -3315,10 +3466,10 @@ WirehairV3Result wh3_compile_sparse_plan(
         const uint16_t* ep = ws.packed_edges_u16;
         for (uint32_t t = 0; t < ws.p0_count; ++t) {
             if (t + 24u < ws.p0_count) {
-                __builtin_prefetch(ws.total_tag + ws.piv_col[t + 24u], 1, 1);
+                wh3_prefetch_w(ws.total_tag + ws.piv_col[t + 24u]);
                 if (ws.row_init_tag != nullptr) {
                     const uint32_t r24 = ws.get_piv_row(t + 24u);
-                    if (r24 < n_rx) __builtin_prefetch(ws.row_init_tag + r24, 0, 1);
+                    if (r24 < n_rx) wh3_prefetch_r(ws.row_init_tag + r24);
                 }
             }
             const uint32_t r    = ws.get_piv_row(t);
@@ -3336,7 +3487,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                     acc = wh3_col_aux_mask64(code.mask_key, pcol) ^
                           ((d > 0u) ? ker.xor_aux_masks_u16(ep, d, code.mask_key) : 0ULL);
                     for (uint32_t i = 0u; i < d; ++i) {
-                        __builtin_prefetch(ws.total_tag + ep[i + 36u], 0, 1);
+                        wh3_prefetch_r(ws.total_tag + ep[i + 36u]);
                         acc ^= ws.total_tag[ep[i]];
                     }
                 } else {
@@ -3348,7 +3499,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                 }
             } else {
                 for (uint32_t i = 0u; i < d; ++i) {
-                    if constexpr (!IsRing) __builtin_prefetch(ws.total_tag + ep[i + 36u], 0, 1);
+                    if constexpr (!IsRing) wh3_prefetch_r(ws.total_tag + ep[i + 36u]);
                     acc ^= ws.total_tag[code.decode_rsl_edge16(rsl, ep[i])];
                 }
             }
@@ -3796,11 +3947,11 @@ WirehairV3Result wh3_compile_sparse_plan(
                     ep += d;
                     continue;
                 }
-                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
+                if (t + 24u < ws.p0_count) wh3_prefetch_w(delta_tag + ws.piv_col[t + 24u]);
                 const uint16_t rsl = IsRing ? ws.piv_rsl[t] : 0u;
                 uint64_t dt = 0ULL;
                 for (uint32_t i = 0u; i < d; ++i) {
-                    if constexpr (!IsRing) __builtin_prefetch(delta_tag + ep[i + 36u], 0, 1);
+                    if constexpr (!IsRing) wh3_prefetch_r(delta_tag + ep[i + 36u]);
                     dt ^= delta_tag[code.decode_rsl_edge16(rsl, ep[i])];
                 }
                 ep += d;
@@ -3813,7 +3964,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                     ep += d;
                     continue;
                 }
-                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
+                if (t + 24u < ws.p0_count) wh3_prefetch_w(delta_tag + ws.piv_col[t + 24u]);
                 const uint16_t rsl = IsRing ? ws.piv_rsl[t] : 0u;
                 uint64_t dt = 0ULL, fr = 0ULL;
                 for (uint32_t i = 0u; i < d; ++i) {
@@ -5470,7 +5621,7 @@ void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
     };
 
     for (;;) {
-        const uint32_t gph = __atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE);
+        const uint32_t gph = wh3_atomic_load_u32(&m->cur_phase, std::memory_order_acquire);
         if (gph >= m->total_gph) break;
 
         const uint32_t s_idx = gph / m->phases_per_strip;
@@ -5524,28 +5675,28 @@ void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
                     }
                     if (owner != wid) continue;
                     const uint32_t bit = (1u << ti);
-                    const uint32_t old = __atomic_fetch_or(&m->ph_words[gph], bit, __ATOMIC_RELAXED);
+                    const uint32_t old = wh3_atomic_fetch_or_u32(&m->ph_words[gph], bit, std::memory_order_relaxed);
                     if ((old & bit) == 0u) {
                         run_peel_ti(ti);
                         ++done_cnt;
                     }
                 }
                 if (done_cnt > 0u) {
-                    const uint32_t prev_done = __atomic_fetch_add(&m->ph_words[gph], done_cnt << 16, __ATOMIC_ACQ_REL);
+                    const uint32_t prev_done = wh3_atomic_fetch_add_u32(&m->ph_words[gph], done_cnt << 16, std::memory_order_acq_rel);
                     if ((prev_done >> 16) + done_cnt == n_tasks) {
-                        __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
+                        wh3_atomic_store_u32(&m->cur_phase, gph + 1u, std::memory_order_release);
                         continue;
                     }
                 }
 
                 uint32_t spins = 0u;
-                while (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) == gph) {
+                while (wh3_atomic_load_u32(&m->cur_phase, std::memory_order_acquire) == gph) {
                     if (spins < 256u) {
                         wh3_cpu_relax();
                         ++spins;
                         continue;
                     }
-                    const uint32_t claimed = __atomic_load_n(&m->ph_words[gph], __ATOMIC_RELAXED) & 0xFFFFu;
+                    const uint32_t claimed = wh3_atomic_load_u32(&m->ph_words[gph], std::memory_order_relaxed) & 0xFFFFu;
                     const uint32_t rem     = (~claimed) & all_mask;
                     if (rem == 0u) {
                         wh3_cpu_relax();
@@ -5553,12 +5704,12 @@ void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
                     }
                     const uint32_t ti  = wh3_ctz32(rem);
                     const uint32_t bit = (1u << ti);
-                    const uint32_t old = __atomic_fetch_or(&m->ph_words[gph], bit, __ATOMIC_RELAXED);
+                    const uint32_t old = wh3_atomic_fetch_or_u32(&m->ph_words[gph], bit, std::memory_order_relaxed);
                     if ((old & bit) == 0u) {
                         run_peel_ti(ti);
-                        const uint32_t prev_done = __atomic_fetch_add(&m->ph_words[gph], (1u << 16), __ATOMIC_ACQ_REL);
+                        const uint32_t prev_done = wh3_atomic_fetch_add_u32(&m->ph_words[gph], (1u << 16), std::memory_order_acq_rel);
                         if ((prev_done >> 16) + 1u == n_tasks) {
-                            __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
+                            wh3_atomic_store_u32(&m->cur_phase, gph + 1u, std::memory_order_release);
                             break;
                         }
                     }
@@ -5589,16 +5740,22 @@ void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
         if constexpr (IsRing) {
             if (n_tasks > 1u && W_act >= 57u && (wid & 7u) >= 2u) {
                 for (uint32_t sp = 0u; sp < 64u; ++sp) {
-                    if (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) != gph) break;
+                    if (wh3_atomic_load_u32(&m->cur_phase, std::memory_order_acquire) != gph) break;
                     wh3_cpu_relax();
                 }
-                if (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) != gph) continue;
+                if (wh3_atomic_load_u32(&m->cur_phase, std::memory_order_acquire) != gph) continue;
             }
         }
 
-        const uint32_t prev_next = __atomic_fetch_add(&m->ph_words[gph], 1u, __ATOMIC_RELAXED);
-        const uint32_t idx = prev_next & 0xFFFFu;
-        if (idx < n_tasks) {
+        // Drain all available tasks in this phase before spinning so sequential or concurrency-limited
+        // `parallel_for` executors NEVER deadlock waiting for unscheduled sibling callbacks (P1-3)!
+        bool advanced = false;
+        for (;;) {
+            if ((wh3_atomic_load_u32(&m->ph_words[gph], std::memory_order_relaxed) & 0xFFFFu) >= n_tasks) break;
+            const uint32_t prev_next = wh3_atomic_fetch_add_u32(&m->ph_words[gph], 1u, std::memory_order_relaxed);
+            const uint32_t idx = prev_next & 0xFFFFu;
+            if (idx >= n_tasks) break;
+
             const Wh3RxStripView rx_view = wh3_make_rx_strip_view(ctx, byte_off);
 
             if (lph == 0u) {
@@ -5675,13 +5832,15 @@ void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
                     ctx, m->strip_X, sc, m->tag16x16, my_miss, byte_off, strip_len, idx, n_tasks);
             }
 
-            const uint32_t prev_done = __atomic_fetch_add(&m->ph_words[gph], (1u << 16), __ATOMIC_ACQ_REL);
+            const uint32_t prev_done = wh3_atomic_fetch_add_u32(&m->ph_words[gph], (1u << 16), std::memory_order_acq_rel);
             if ((prev_done >> 16) + 1u == n_tasks) {
-                __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
-                continue;
+                wh3_atomic_store_u32(&m->cur_phase, gph + 1u, std::memory_order_release);
+                advanced = true;
+                break;
             }
         }
-        while (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) == gph) {
+        if (advanced) continue;
+        while (wh3_atomic_load_u32(&m->cur_phase, std::memory_order_acquire) == gph) {
             wh3_cpu_relax();
         }
     }
@@ -5942,7 +6101,7 @@ inline void wh3_emit_from_taps(
     const uint32_t m0 = (all_cnt < 64u) ? all_cnt : 64u;
     for (uint32_t i = 0; i < m0; ++i) {
         const uint8_t* p = prepared_Y + static_cast<size_t>(all_taps[i]) * S;
-        __builtin_prefetch(p, 0, 1);
+        wh3_prefetch_r(p);
         ptrs[i] = p;
     }
     enc->kernels->xor_assign_multi(out, ptrs, m0, out_bytes);
@@ -5950,7 +6109,7 @@ inline void wh3_emit_from_taps(
         const uint32_t m = (all_cnt - off < 64u) ? (all_cnt - off) : 64u;
         for (uint32_t i = 0; i < m; ++i) {
             const uint8_t* p = prepared_Y + static_cast<size_t>(all_taps[off + i]) * S;
-            __builtin_prefetch(p, 0, 1);
+            wh3_prefetch_r(p);
             ptrs[i] = p;
         }
         enc->kernels->xor_accum_multi(out, ptrs, m, out_bytes);

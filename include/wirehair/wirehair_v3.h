@@ -213,6 +213,9 @@ typedef struct WirehairV3DecoderOptions_t
        its K slots (plus max_extra_repairs slots in the arena), eliminating an
        extra K * block_bytes copy and holding live RAM <= 1.08x..1.094x! */
     void*                 external_output_buf;
+#if defined(UINTPTR_MAX) && (UINTPTR_MAX <= 0xFFFFFFFFu)
+    uint32_t              external_ptr_pad;
+#endif
     uint64_t              external_output_bytes;
     WirehairV3Exec        exec;
     uint64_t              reserved;
