@@ -259,7 +259,7 @@ bool compute_decoder_arena_layout(
     const uint32_t extra     = opts.max_extra_repairs;
     const uint32_t pool_cap  = K + extra;
     const uint32_t sys_words = (K + 63u) / 64u;
-    const uint32_t hash_cap  = wh3_bit_ceil32(pool_cap + (pool_cap >> 1) + 16u);
+    const uint32_t hash_cap  = wh3_bit_ceil32(pool_cap + (pool_cap >> 1));
 
     Wh3DecoderBase* dec = nullptr;
     if (!Wh3Arena::add_bytes_checked(total_bytes, 1u, sizeof(Wh3DecoderBase))) return false;
@@ -653,6 +653,9 @@ WirehairV3Result wirehair_v3_encoder_emit_repair_batch(
 
     const size_t ids_bytes  = static_cast<size_t>(count) * sizeof(uint32_t);
     const size_t ptrs_bytes = static_cast<size_t>(count) * sizeof(void*);
+    bool mono_inc = true;
+    bool mono_dec = true;
+    uintptr_t prev_addr = 0u;
     for (uint32_t i = 0; i < count; ++i) {
         if (repair_ids[i] < enc->K || repairs_out[i] == nullptr) return WirehairV3_InvalidInput;
         if (ranges_overlap(repairs_out[i], S, repair_ids, ids_bytes) ||
@@ -663,11 +666,23 @@ WirehairV3Result wirehair_v3_encoder_emit_repair_batch(
             ranges_overlap(repairs_out[i], S, enc->borrowed_msg, static_cast<size_t>(enc->desc.message_bytes))) {
             return WirehairV3_InvalidInput;
         }
-        for (uint32_t j = 0; j < i; ++j) {
-            if (ranges_overlap(repairs_out[i], S, repairs_out[j], S)) {
-                return WirehairV3_InvalidInput;
+        const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(repairs_out[i]);
+        if (i > 0u) {
+            if (cur_addr < prev_addr + S) mono_inc = false;
+            if (cur_addr + S > prev_addr) mono_dec = false;
+            if (!mono_inc && !mono_dec) {
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (ranges_overlap(repairs_out[i], S, repairs_out[j], S)) {
+                        return WirehairV3_InvalidInput;
+                    }
+                }
             }
         }
+        prev_addr = cur_addr;
+    }
+
+    if (enc->regime == WirehairV3Regime_R0_Cauchy) {
+        return wh3_r0_encoder_emit_repair_batch(enc, repair_ids, repairs_out, count);
     }
 
     for (uint32_t i = 0; i < count; ++i) {

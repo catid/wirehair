@@ -283,6 +283,48 @@ struct Wh3KernelTable {
     void (*r0_gf8_mul_add)(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t len) noexcept;
     void (*r0_gf16_mul_add)(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept;
     void (*r0_gf32_mul_add)(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept;
+
+    // R0 Multi-Row Register-Tiled GEMM Kernels (overwrites dst_ptrs[r][dst_off .. +len-1] directly from registers, 0 memset!):
+    void (*r0_gf8_matmul)(
+        uint8_t* const* dst_ptrs,
+        size_t dst_off,
+        const uint8_t* const* src_ptrs,
+        size_t src_off,
+        const uint8_t* coeffs_rxc,
+        uint32_t n_rows,
+        uint32_t n_cols,
+        size_t len) noexcept;
+
+    void (*r0_gf16_matmul)(
+        uint8_t* const* dst_ptrs,
+        size_t dst_off,
+        const uint8_t* const* src_ptrs,
+        size_t src_off,
+        const uint16_t* coeffs_rxc,
+        uint32_t n_rows,
+        uint32_t n_cols,
+        size_t even_len) noexcept;
+
+    void (*r0_gf32_matmul)(
+        uint8_t* const* dst_ptrs,
+        size_t dst_off,
+        const uint8_t* const* src_ptrs,
+        size_t src_off,
+        const uint32_t* coeffs_rxc,
+        uint32_t n_rows,
+        uint32_t n_cols,
+        size_t mult4_len) noexcept;
+
+    // Optional hardware GFNI merged e x K GF(2^8) Cauchy matrix builder (nullptr uses portable log-sum path):
+    void (*r0_gf8_build_merged_cauchy)(
+        uint8_t* M_merged,
+        uint8_t* C_surv,
+        uint8_t* scratch_3584b,
+        const uint32_t* x_rep,
+        const uint16_t* y_miss,
+        const uint16_t* y_surv,
+        uint32_t e,
+        uint32_t n_surv) noexcept;
 };
 
 const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept;
@@ -307,6 +349,9 @@ void wh3_scalar_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* 
 void wh3_scalar_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
 void wh3_scalar_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept;
 void wh3_scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept;
+void wh3_scalar_r0_gf8_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint8_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t len) noexcept;
+void wh3_scalar_r0_gf16_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint16_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t even_len) noexcept;
+void wh3_scalar_r0_gf32_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint32_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t mult4_len) noexcept;
 
 #if defined(__x86_64__) || defined(_M_X64)
 void wh3_avx2_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
@@ -316,6 +361,8 @@ void wh3_avx2_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size
 void wh3_avx2_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
 void wh3_avx2_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
+void wh3_avx2_r0_gf16_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint16_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t even_len) noexcept;
+void wh3_avx2_r0_gf32_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint32_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t mult4_len) noexcept;
 
 void wh3_avx512_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
 void wh3_avx512_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;

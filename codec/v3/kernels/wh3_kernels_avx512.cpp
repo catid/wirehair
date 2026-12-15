@@ -342,6 +342,117 @@ void avx512_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, si
     wh3_kernels_avx2().r0_gf32_mul_add(dst, src, coeff, mult4_len);
 }
 
+// Shared-nibble 4-row x 128B (2-ZMM = 8 accumulators + 8 LUTs + 1 mask + 4 lo/hi = 21 <= 32 ZMMs, 0 calls, 0 spills!)
+void avx512_r0_gf8_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint8_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t len) noexcept
+{
+    if (len == 0u || n_rows == 0u) return;
+    if (n_cols == 0u) {
+        for (uint32_t r = 0; r < n_rows; ++r) std::memset(dst_ptrs[r] + dst_off, 0, len);
+        return;
+    }
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    uint32_t r = 0u;
+    for (; r + 4u <= n_rows; r += 4u) {
+        uint8_t* d0 = dst_ptrs[r + 0u] + dst_off;
+        uint8_t* d1 = dst_ptrs[r + 1u] + dst_off;
+        uint8_t* d2 = dst_ptrs[r + 2u] + dst_off;
+        uint8_t* d3 = dst_ptrs[r + 3u] + dst_off;
+        const uint8_t* cr0 = coeffs_rxc + static_cast<size_t>(r + 0u) * n_cols;
+        const uint8_t* cr1 = coeffs_rxc + static_cast<size_t>(r + 1u) * n_cols;
+        const uint8_t* cr2 = coeffs_rxc + static_cast<size_t>(r + 2u) * n_cols;
+        const uint8_t* cr3 = coeffs_rxc + static_cast<size_t>(r + 3u) * n_cols;
+        size_t off = 0u;
+        for (; off + 128u <= len; off += 128u) {
+            __m512i a0_0 = _mm512_setzero_si512(), a0_1 = _mm512_setzero_si512();
+            __m512i a1_0 = _mm512_setzero_si512(), a1_1 = _mm512_setzero_si512();
+            __m512i a2_0 = _mm512_setzero_si512(), a2_1 = _mm512_setzero_si512();
+            __m512i a3_0 = _mm512_setzero_si512(), a3_1 = _mm512_setzero_si512();
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                const uint8_t c0 = cr0[c], c1 = cr1[c], c2 = cr2[c], c3 = cr3[c];
+                if ((c0 | c1 | c2 | c3) == 0u) continue;
+                uint8_t l0_lo[16], l0_hi[16], l1_lo[16], l1_hi[16];
+                uint8_t l2_lo[16], l2_hi[16], l3_lo[16], l3_hi[16];
+                gf8_build_nibble_luts(c0, l0_lo, l0_hi);
+                gf8_build_nibble_luts(c1, l1_lo, l1_hi);
+                gf8_build_nibble_luts(c2, l2_lo, l2_hi);
+                gf8_build_nibble_luts(c3, l3_lo, l3_hi);
+                const __m512i t0_lo = avx512_bcast128(l0_lo), t0_hi = avx512_bcast128(l0_hi);
+                const __m512i t1_lo = avx512_bcast128(l1_lo), t1_hi = avx512_bcast128(l1_hi);
+                const __m512i t2_lo = avx512_bcast128(l2_lo), t2_hi = avx512_bcast128(l2_hi);
+                const __m512i t3_lo = avx512_bcast128(l3_lo), t3_hi = avx512_bcast128(l3_hi);
+                const uint8_t* sp = src_ptrs[c] + src_off + off;
+                const __m512i v0  = _mm512_loadu_si512(sp +  0), v1 = _mm512_loadu_si512(sp + 64);
+                const __m512i lo0 = _mm512_and_si512(v0, mask0f), hi0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), mask0f);
+                const __m512i lo1 = _mm512_and_si512(v1, mask0f), hi1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), mask0f);
+                a0_0 = _mm512_ternarylogic_epi64(a0_0, _mm512_shuffle_epi8(t0_lo, lo0), _mm512_shuffle_epi8(t0_hi, hi0), 0x96);
+                a0_1 = _mm512_ternarylogic_epi64(a0_1, _mm512_shuffle_epi8(t0_lo, lo1), _mm512_shuffle_epi8(t0_hi, hi1), 0x96);
+                a1_0 = _mm512_ternarylogic_epi64(a1_0, _mm512_shuffle_epi8(t1_lo, lo0), _mm512_shuffle_epi8(t1_hi, hi0), 0x96);
+                a1_1 = _mm512_ternarylogic_epi64(a1_1, _mm512_shuffle_epi8(t1_lo, lo1), _mm512_shuffle_epi8(t1_hi, hi1), 0x96);
+                a2_0 = _mm512_ternarylogic_epi64(a2_0, _mm512_shuffle_epi8(t2_lo, lo0), _mm512_shuffle_epi8(t2_hi, hi0), 0x96);
+                a2_1 = _mm512_ternarylogic_epi64(a2_1, _mm512_shuffle_epi8(t2_lo, lo1), _mm512_shuffle_epi8(t2_hi, hi1), 0x96);
+                a3_0 = _mm512_ternarylogic_epi64(a3_0, _mm512_shuffle_epi8(t3_lo, lo0), _mm512_shuffle_epi8(t3_hi, hi0), 0x96);
+                a3_1 = _mm512_ternarylogic_epi64(a3_1, _mm512_shuffle_epi8(t3_lo, lo1), _mm512_shuffle_epi8(t3_hi, hi1), 0x96);
+            }
+            _mm512_storeu_si512(d0 + off + 0, a0_0); _mm512_storeu_si512(d0 + off + 64, a0_1);
+            _mm512_storeu_si512(d1 + off + 0, a1_0); _mm512_storeu_si512(d1 + off + 64, a1_1);
+            _mm512_storeu_si512(d2 + off + 0, a2_0); _mm512_storeu_si512(d2 + off + 64, a2_1);
+            _mm512_storeu_si512(d3 + off + 0, a3_0); _mm512_storeu_si512(d3 + off + 64, a3_1);
+        }
+        for (; off < len; off += 64u) {
+            const size_t rem = len - off;
+            const __mmask64 km = (rem >= 64u) ? ~0ULL : ((1ULL << rem) - 1ULL);
+            __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+            __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                const uint8_t c0 = cr0[c], c1 = cr1[c], c2 = cr2[c], c3 = cr3[c];
+                if ((c0 | c1 | c2 | c3) == 0u) continue;
+                uint8_t l0_lo[16], l0_hi[16], l1_lo[16], l1_hi[16];
+                uint8_t l2_lo[16], l2_hi[16], l3_lo[16], l3_hi[16];
+                gf8_build_nibble_luts(c0, l0_lo, l0_hi);
+                gf8_build_nibble_luts(c1, l1_lo, l1_hi);
+                gf8_build_nibble_luts(c2, l2_lo, l2_hi);
+                gf8_build_nibble_luts(c3, l3_lo, l3_hi);
+                const __m512i v  = _mm512_maskz_loadu_epi8(km, src_ptrs[c] + src_off + off);
+                const __m512i lo = _mm512_and_si512(v, mask0f), hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
+                a0 = _mm512_ternarylogic_epi64(a0, _mm512_shuffle_epi8(avx512_bcast128(l0_lo), lo), _mm512_shuffle_epi8(avx512_bcast128(l0_hi), hi), 0x96);
+                a1 = _mm512_ternarylogic_epi64(a1, _mm512_shuffle_epi8(avx512_bcast128(l1_lo), lo), _mm512_shuffle_epi8(avx512_bcast128(l1_hi), hi), 0x96);
+                a2 = _mm512_ternarylogic_epi64(a2, _mm512_shuffle_epi8(avx512_bcast128(l2_lo), lo), _mm512_shuffle_epi8(avx512_bcast128(l2_hi), hi), 0x96);
+                a3 = _mm512_ternarylogic_epi64(a3, _mm512_shuffle_epi8(avx512_bcast128(l3_lo), lo), _mm512_shuffle_epi8(avx512_bcast128(l3_hi), hi), 0x96);
+            }
+            _mm512_mask_storeu_epi8(d0 + off, km, a0);
+            _mm512_mask_storeu_epi8(d1 + off, km, a1);
+            _mm512_mask_storeu_epi8(d2 + off, km, a2);
+            _mm512_mask_storeu_epi8(d3 + off, km, a3);
+        }
+    }
+    for (; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        const uint8_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (size_t off = 0u; off < len; off += 64u) {
+            const size_t rem = len - off;
+            const __mmask64 km = (rem >= 64u) ? ~0ULL : ((1ULL << rem) - 1ULL);
+            __m512i acc = _mm512_setzero_si512();
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                if (cr[c] == 0u) continue;
+                uint8_t l_lo[16], l_hi[16];
+                gf8_build_nibble_luts(cr[c], l_lo, l_hi);
+                const __m512i v  = _mm512_maskz_loadu_epi8(km, src_ptrs[c] + src_off + off);
+                const __m512i lo = _mm512_and_si512(v, mask0f), hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
+                acc = _mm512_ternarylogic_epi64(acc, _mm512_shuffle_epi8(avx512_bcast128(l_lo), lo), _mm512_shuffle_epi8(avx512_bcast128(l_hi), hi), 0x96);
+            }
+            _mm512_mask_storeu_epi8(dst + off, km, acc);
+        }
+    }
+}
+
 constexpr Wh3KernelTable kAvx512Table = {
     "AVX512",
     WirehairV3Isa_AVX512,
@@ -354,7 +465,11 @@ constexpr Wh3KernelTable kAvx512Table = {
     avx512_gf64_matvec_lanes,
     avx512_r0_gf8_mul_add,
     avx512_r0_gf16_mul_add,
-    avx512_r0_gf32_mul_add
+    avx512_r0_gf32_mul_add,
+    avx512_r0_gf8_matmul,
+    wh3_avx2_r0_gf16_matmul,
+    wh3_avx2_r0_gf32_matmul,
+    nullptr
 };
 
 } // namespace

@@ -565,6 +565,11 @@ inline constexpr uint32_t WH3_DECODER_MAGIC = 0x57483344u; // "WH3D"
 bool wh3_r0_encoder_layout(uint32_t K, uint32_t S, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r0_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r0_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out) noexcept;
+WirehairV3Result wh3_r0_encoder_emit_repair_batch(
+    const Wh3EncoderBase* enc,
+    const uint32_t* repair_ids,
+    void* const* repairs_out,
+    uint32_t count) noexcept;
 
 bool wh3_r0_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept;
