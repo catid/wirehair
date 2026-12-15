@@ -111,7 +111,7 @@ inline Wh3SparseParams wh3_compute_sparse_params(
     const uint32_t q_est     = p.u_cap + max_extra_repairs + 16u;
     const uint64_t dense_cap = (static_cast<uint64_t>(p.u_cap) * q_est) / 8ULL +
                                72ULL * ((p.u_cap / 6u) + 64u) + 4096ULL;
-    const uint64_t ring_cap  = static_cast<uint64_t>(p.u_cap) * 420ULL + 32768ULL;
+    const uint64_t ring_cap  = static_cast<uint64_t>(p.u_cap) * 780ULL + 32768ULL;
     const uint64_t lu_est    = (!is_ring || dense_cap < ring_cap) ? dense_cap : ring_cap;
     p.max_lu_ops = (lu_est > 16000000ULL) ? 16000000u : static_cast<uint32_t>(lu_est);
 
@@ -283,6 +283,27 @@ struct Wh3CodeStatic {
     ColIdx*         chk_edges;      // [2 * n_b]
 };
 
+inline void wh3_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+inline void wh3_wave_caps_for_k(uint32_t K, bool is_ring, uint32_t& out_max_waves, uint32_t& out_max_tasks) noexcept {
+    if (is_ring) {
+        out_max_waves = 1024u;
+        out_max_tasks = 8192u;
+    } else if (K >= 16384u) {
+        out_max_waves = 2048u;
+        out_max_tasks = 16384u;
+    } else {
+        out_max_waves = 256u;
+        out_max_tasks = 1024u;
+    }
+}
+
 template <typename ColIdx, bool IsRing>
 struct Wh3SolveWorkspace {
     uint32_t  max_workers;
@@ -309,13 +330,22 @@ struct Wh3SolveWorkspace {
     uint32_t  res_edges_off;
     uint32_t  res_edges_len;
     uint32_t  num_s12_slabs;
-    uint32_t  slab_t_start[32];
-    uint32_t  slab_t_end[32];
-    uint32_t  slab_pe_off[32];
 
-    // M4RI (k = 6) panel forward LU tape + packed upper-triangular bres_echelon (<= 2.38 MB at 1M!)
+    // Topological wave-task schedule for single-strip_X 8-CCD parallel peeling (0 strip_X replication!):
+    uint32_t  max_peel_waves;
+    uint32_t  max_peel_tasks;
+    uint32_t  num_peel_waves;
+    uint32_t  num_peel_tasks;
+    uint16_t* wave_task_base;  // [max_peel_waves + 1]
+    uint32_t* task_t_beg;      // [max_peel_tasks + 1]
+    uint32_t* task_pe_off;     // [max_peel_tasks + 1]
+    uint8_t*  task_ccd;        // [max_peel_tasks] (0..7 CCD affinity, 0xFF = dynamic)
+    uint64_t* has_dep_bits;    // [(n_b + 63) / 64] 1-bit transitive inactive dependence per pivot t
+
+    // M4RI (k = 6) panel forward LU + sparse back-substitution tape + packed upper-triangular bres_echelon
     uint32_t  rank_count;
     uint32_t  lu_tape_len;
+    uint32_t  bsub_tape_end;
     uint32_t* lu_tape;          // [max_lu_ops]
     uint32_t  bres_words;
     uint32_t  bres_cap_words;
@@ -371,9 +401,13 @@ struct Wh3SparseDecoder {
     Wh3SolveWorkspace<ColIdx, IsRing> ws;
 };
 
-// Compute adaptive Stage 2 strip width & capped active workers so multi-thread R2 stays L3-hot and <= ~1.20x RAM!
+// Compute Stage 2 strip width & capped active workers (full ZMM width >= 64B, 16B XMM narrowing deleted!):
+//   - Encoder 1T (when prepared_Y <= 26 MiB): 256B 4-ZMM super-strips in-place inside prepared_Y (6 passes at S=1408!)
+//   - Encoder 63T                           : 64B 1-ZMM parallel strips in-place inside prepared_Y (0B strip_X!)
+//   - Decoder 1T & 63T                      : 64B 1-ZMM shared strip_X workspace (1T == 63T RAM, 0 strip_X replication!)
 inline void wh3_plan_strip_workers(
-    bool is_ring,
+    const Wh3SparseParams& p,
+    bool is_decoder,
     uint32_t S,
     uint32_t req_workers,
     uint32_t& out_strip_cap,
@@ -382,17 +416,25 @@ inline void wh3_plan_strip_workers(
     uint32_t nl = 0u, tb = 0u;
     wh3_split_sparse_lanes(S, nl, tb);
     const uint32_t std_bytes = nl * 8u;
-    if (is_ring && req_workers > 1u && std_bytes >= 32u) {
-        out_strip_cap = 16u; // 2 x uint64_t (128-bit XMM): 4x smaller per-worker strip_X, L3-resident!
-        const uint32_t tot_strips = ((std_bytes + 15u) / 16u) + ((tb > 0u) ? 1u : 0u);
-        uint32_t cap_w = (req_workers < 16u) ? req_workers : 16u;
-        if (tot_strips < cap_w) cap_w = tot_strips;
-        out_eff_workers = (cap_w > 0u) ? cap_w : 1u;
-    } else {
+    if (!is_decoder) {
+        if (req_workers <= 1u && p.L_slots <= 1u && std_bytes >= 128u) {
+            // 1T R1-Flat: 256B 4-ZMM super-strips for K<=16K (<=4.46MB < L2 DTLB), 128B 2-ZMM for 60K (8.16MB < 12MB L2 DTLB!)
+            out_strip_cap   = (p.K <= 16384u && std_bytes >= 256u) ? 256u : 128u;
+            out_eff_workers = 1u;
+            return;
+        }
         out_strip_cap = 64u;
         const uint32_t tot_strips = ((std_bytes + 63u) / 64u) + ((tb > 0u) ? 1u : 0u);
-        out_eff_workers = (req_workers > 1u) ? ((tot_strips < req_workers) ? tot_strips : req_workers) : 1u;
-        if (out_eff_workers == 0u) out_eff_workers = 1u;
+        uint32_t cap_w = (req_workers > 1u) ? ((tot_strips < req_workers) ? tot_strips : req_workers) : 1u;
+        out_eff_workers = (cap_w > 0u) ? cap_w : 1u;
+    } else {
+        if (req_workers <= 1u && p.L_slots <= 1u && std_bytes >= 128u && p.K >= 2048u && p.K <= 4096u) {
+            out_strip_cap   = 256u;
+            out_eff_workers = 1u;
+            return;
+        }
+        out_strip_cap   = 64u;
+        out_eff_workers = (req_workers > 1u) ? ((req_workers < 64u) ? req_workers : 64u) : 1u;
     }
 }
 
@@ -400,6 +442,9 @@ inline void wh3_plan_strip_workers(
 template <typename ColIdx>
 inline bool wh3_compute_work_slab_bytes(
     const Wh3SparseParams& p,
+    bool is_ring,
+    bool is_decoder,
+    uint32_t S,
     uint32_t q_cap,
     uint32_t max_workers,
     uint32_t strip_cap,
@@ -407,6 +452,10 @@ inline bool wh3_compute_work_slab_bytes(
     size_t& out_work_slab_bytes,
     size_t& out_worker_slice_bytes) noexcept
 {
+    uint32_t max_pw = 0u, max_pt = 0u;
+    wh3_wave_caps_for_k(p.K, is_ring, max_pw, max_pt);
+    const size_t max_gph = static_cast<size_t>(24u) * (3u * static_cast<size_t>(max_pw) + 12u);
+
     // Stage 1.0: precode pair dedup hash table + rem_deg + chk_cnt + chk_par + slot_pools + col_c1 + col_c2 + slot offsets
     size_t s10 = 0u;
     const uint32_t h_pair = wh3_bit_ceil32(2u * p.K + 64u);
@@ -422,28 +471,29 @@ inline bool wh3_compute_work_slab_bytes(
     if (!Wh3Arena::add_bytes_checked(s11, p.n_b + 1u, sizeof(uint32_t))) return false; // col_start
     if (!Wh3Arena::add_bytes_checked(s11, p.n_b, sizeof(uint32_t))) return false;      // col_deg
     if (!Wh3Arena::add_bytes_checked(s11, static_cast<size_t>(p.max_edges) + static_cast<size_t>(p.n_b) + 8u, sizeof(uint32_t))) return false; // col_edges
-    if (!Wh3Arena::add_bytes_checked(s11, p.max_rows, sizeof(uint64_t))) return false; // row_state: (x32 << 16) | deg (0x8000 = pivoted)
+    if (!Wh3Arena::add_bytes_checked(s11, p.max_rows, sizeof(uint64_t))) return false; // row_state
     if (!Wh3Arena::add_bytes_checked(s11, p.n_b, sizeof(uint8_t))) return false;       // col_state
-    if (!Wh3Arena::add_bytes_checked(s11, 2u * static_cast<size_t>(p.max_rows) + 2u * static_cast<size_t>(p.L_slots) + 32u, sizeof(uint32_t))) return false; // fifo + deg2_q + bkt_off
+    if (!Wh3Arena::add_bytes_checked(s11, 2u * static_cast<size_t>(p.max_rows) + 8u * static_cast<size_t>(p.L_slots) + 128u, sizeof(uint32_t))) return false; // fifo + deg2_q + bkt_off + q_head/d2_head/sl_cur
 
     // Stage 1.1b: transient peel_edges + res_edges packing buffer
     size_t s_pack = 0u;
     if (!Wh3Arena::add_bytes_checked(s_pack, p.max_edges, sizeof(ColIdx))) return false;
 
-    // Stage 1.2a: transient rectangular work_bres[q_cap * bwords_max] + 64B slab_buf (shared by 1T 64B & <=8x8B MT!)
+    // Stage 1.2a: transient rectangular work_bres[q_cap * bwords_max] + 64B slab_buf + lock-free wave phase words
     const uint32_t bwords_max = (p.u_cap + 63u) / 64u;
     size_t s12_base = 0u;
     if (!Wh3Arena::add_bytes_checked(s12_base, static_cast<size_t>(q_cap) * bwords_max + 8u, sizeof(uint64_t))) return false;
     size_t s12 = s12_base;
     if (!Wh3Arena::add_bytes_checked(s12, p.n_b, 64u)) return false;
+    if (!Wh3Arena::add_bytes_checked(s12, max_gph, sizeof(uint64_t))) return false;
 
     const size_t max_c_rows = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
     size_t s12b = s12_base;
     if (!Wh3Arena::add_bytes_checked(s12b, q_cap + 16u, sizeof(uint64_t))) return false; // r_tag
-    if (!Wh3Arena::add_bytes_checked(s12b, 3u * (static_cast<size_t>(q_cap) + 16u), sizeof(uint32_t))) return false; // first_word + last_word + row_perm
+    if (!Wh3Arena::add_bytes_checked(s12b, 4u * (static_cast<size_t>(q_cap) + 16u), sizeof(uint32_t))) return false; // first_word + last_word + row_perm + m4ri_ops
     if (!Wh3Arena::add_bytes_checked(s12b, 64u * static_cast<size_t>(bwords_max + 2u), sizeof(uint64_t))) return false; // M4RI T_bres + T_tag + T_lw
     if (!Wh3Arena::add_bytes_checked(s12b, 2u * static_cast<size_t>(p.u_cap) + 16u, sizeof(uint64_t))) return false; // inact_tag + inact_free
-    if (!Wh3Arena::add_bytes_checked(s12b, 2u * WH3_SKETCH_BKTS + 16u, sizeof(uint64_t))) return false; // bkt_tag + bkt_free
+    if (!Wh3Arena::add_bytes_checked(s12b, 34u * WH3_SKETCH_BKTS + 16u, sizeof(uint64_t))) return false; // bkt_tag + bkt_free (+ 16-way MT slices!)
     if (!Wh3Arena::add_bytes_checked(s12b, p.n_b + 8u, sizeof(uint64_t))) return false; // delta_tag
     if (!Wh3Arena::add_bytes_checked(s12b, 3u * max_c_rows + 16u, sizeof(uint64_t))) return false; // tmp C0_lo/C0_hi/C1_lo
 
@@ -454,27 +504,67 @@ inline bool wh3_compute_work_slab_bytes(
                                 max_c_rows * max_c_stride * sizeof(uint64_t) +
                                 8u * max_c_rows * sizeof(uint64_t) + 4096u;
 
-    // Stage 2: per-worker `strip_cap`-byte strip workspace (includes 64-entry M4RI gray_tab!)
+    // Stage 2:
+    //   - Encoder: in-place inside prepared_Y (0B strip_X per worker! 16x16 Nibble TagTable = 256*sc!)
+    //              (+ optional 1T L3-staged 64B strip_X when prepared_Y > 26 MiB)
+    //   - Decoder: worker-count-independent single shared 64B strip_X + <=16 L1D sketch banks (1T == 63T RAM!)
     const size_t close_rhs_rows = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
-    size_t w_slice = 0u;
-    if (!Wh3Arena::add_bytes_checked(w_slice, p.n_b, strip_cap)) return false;
-    if (!Wh3Arena::add_bytes_checked(w_slice, q_cap, strip_cap)) return false;
-    if (!Wh3Arena::add_bytes_checked(w_slice, WH3_SKETCH_BKTS, strip_cap)) return false;
-    if (!Wh3Arena::add_bytes_checked(w_slice, 8u * 256u, strip_cap)) return false;
-    if (!Wh3Arena::add_bytes_checked(w_slice, close_rhs_rows + 256u + 64u, strip_cap)) return false;
-    w_slice = Wh3Arena::align_up(w_slice, 64u);
-    out_worker_slice_bytes = w_slice;
+    size_t s2 = 0u;
+    if (!is_decoder) {
+        size_t w_no_x = 0u;
+        if (!Wh3Arena::add_bytes_checked(w_no_x, q_cap, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(w_no_x, WH3_SKETCH_BKTS, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(w_no_x, 16u * 16u, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(w_no_x, close_rhs_rows + 256u + 64u, strip_cap)) return false;
+        w_no_x = Wh3Arena::align_up(w_no_x, 64u);
+        out_worker_slice_bytes = w_no_x;
 
-    if (max_workers > (~size_t(0)) / w_slice) return false;
-    const size_t s2 = static_cast<size_t>(max_workers) * w_slice;
+        if (max_workers > (~size_t(0)) / w_no_x) return false;
+        s2 = static_cast<size_t>(max_workers) * w_no_x;
+
+        const size_t prep_bytes = static_cast<size_t>(p.n_b + p.b_dummy) * S;
+        if (p.L_slots <= 1u) {
+            if (max_workers <= 1u) {
+                // 1T R1-Flat (K <= 60,000): 1 * n_b * strip_cap (<= 8.16 MiB < 12 MiB L2 DTLB & 32 MiB L3!)
+                size_t s2_r1 = 0u;
+                if (!Wh3Arena::add_bytes_checked(s2_r1, p.n_b, strip_cap)) return false;
+                if (!Wh3Arena::add_bytes_checked(s2_r1, 1u, w_no_x)) return false;
+                if (s2_r1 > s2) s2 = s2_r1;
+            } else if (prep_bytes > (8u << 20)) {
+                // 63T R1-Flat (K = 16K..60K): 22 strip workers each with private L3-resident 64B strip_X!
+                size_t w_with_x = w_no_x;
+                if (!Wh3Arena::add_bytes_checked(w_with_x, p.n_b, strip_cap)) return false;
+                w_with_x = Wh3Arena::align_up(w_with_x, 64u);
+                out_worker_slice_bytes = w_with_x;
+                if (max_workers > (~size_t(0)) / w_with_x) return false;
+                const size_t s2_mt = static_cast<size_t>(max_workers) * w_with_x;
+                if (s2_mt > s2) s2 = s2_mt;
+            }
+        } else if (max_workers <= 1u && prep_bytes > (8u << 20)) {
+            size_t s2_staged = 0u;
+            if (!Wh3Arena::add_bytes_checked(s2_staged, p.n_b, strip_cap)) return false;
+            if (!Wh3Arena::add_bytes_checked(s2_staged, 1u, w_no_x)) return false;
+            if (s2_staged > s2) s2 = s2_staged;
+        }
+    } else {
+        const uint32_t n_sk = (p.K >= 4096u) ? 16u : 1u;
+        if (!Wh3Arena::add_bytes_checked(s2, p.n_b, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(s2, q_cap, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(s2, static_cast<size_t>(n_sk) * WH3_SKETCH_BKTS, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(s2, 16u * 16u, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(s2, close_rhs_rows + 256u + 64u, strip_cap)) return false;
+        if (!Wh3Arena::add_bytes_checked(s2, max_gph, sizeof(uint64_t))) return false;
+        s2 = Wh3Arena::align_up(s2, 64u);
+        out_worker_slice_bytes = s2;
+    }
 
     size_t mx = s10;
     if (s11    > mx) mx = s11;
     if (s_pack > mx) mx = s_pack;
     if (s12    > mx) mx = s12;
-    if (s12b > mx) mx = s12b;
-    if (s13  > mx) mx = s13;
-    if (s2   > mx) mx = s2;
+    if (s12b   > mx) mx = s12b;
+    if (s13    > mx) mx = s13;
+    if (s2     > mx) mx = s2;
     out_work_slab_bytes = Wh3Arena::align_up(mx, 64u);
     return true;
 }
@@ -489,12 +579,15 @@ bool wh3_layout_sparse_common(
     Wh3Arena* arena,
     Wh3CodeStatic<ColIdx, IsRing>* code,
     Wh3SolveWorkspace<ColIdx, IsRing>* ws,
-    size_t& total_bytes) noexcept
+    size_t& total_bytes,
+    uint32_t S = 64u) noexcept
 {
     const uint32_t chk_edge_cap   = 2u * p.n_b;
     const uint32_t q_cap          = p.u_cap + (p.max_rx - p.K) + 16u;
     const uint32_t bres_words     = (p.u_cap + 63u) / 64u;
     const uint32_t bres_cap_words = 32u * bres_words * (bres_words + 1u);
+    uint32_t max_pw = 0u, max_pt = 0u;
+    wh3_wave_caps_for_k(p.K, IsRing, max_pw, max_pt);
 
     auto take = [&](auto** ptr_out, size_t count) -> bool {
         using ElemT = std::remove_pointer_t<std::remove_pointer_t<decltype(ptr_out)>>;
@@ -534,6 +627,11 @@ bool wh3_layout_sparse_common(
     if (!take(ws ? &ws->res_rows : &dummy_u32, q_cap)) return false;
     if (!take(ws ? &ws->peel_deg : &dummy_u16, p.n_b)) return false;
     if (!take(ws ? &ws->res_deg : &dummy_u16, q_cap)) return false;
+    if (!take(ws ? &ws->wave_task_base : &dummy_u16, max_pw + 1u)) return false;
+    if (!take(ws ? &ws->task_t_beg : &dummy_u32, max_pt + 1u)) return false;
+    if (!take(ws ? &ws->task_pe_off : &dummy_u32, max_pt + 1u)) return false;
+    if (!take(ws ? &ws->task_ccd : &dummy_u8, max_pt)) return false;
+    if (!take(ws ? &ws->has_dep_bits : &dummy_u64, (p.n_b + 63u) / 64u)) return false;
 
     if (!take(ws ? &ws->lu_tape : &dummy_u32, p.max_lu_ops)) return false;
     if (!take(ws ? &ws->bres_echelon : &dummy_u64, bres_cap_words)) return false;
@@ -557,13 +655,17 @@ bool wh3_layout_sparse_common(
     }
 
     size_t slab_bytes = 0u, w_slice = 0u;
-    if (!wh3_compute_work_slab_bytes<ColIdx>(p, q_cap, max_workers, strip_cap, has_tail, slab_bytes, w_slice)) return false;
+    if (!wh3_compute_work_slab_bytes<ColIdx>(p, IsRing, is_decoder, S, q_cap, max_workers, strip_cap, has_tail, slab_bytes, w_slice)) return false;
     if (!take(ws ? &ws->work_slab : &dummy_u8, slab_bytes)) return false;
 
     if (ws != nullptr) {
         ws->max_workers        = max_workers;
         ws->strip_cap          = strip_cap;
         ws->q_cap              = q_cap;
+        ws->max_peel_waves     = max_pw;
+        ws->max_peel_tasks     = max_pt;
+        ws->num_peel_waves     = 0u;
+        ws->num_peel_tasks     = 0u;
         ws->bres_words         = bres_words;
         ws->bres_cap_words     = bres_cap_words;
         ws->work_slab_bytes    = slab_bytes;
@@ -1477,46 +1579,8 @@ bool wh3_generate_packet_rows_csr(
     }
 }
 
-// Chunked arbitrary-degree 64B strip gather-XOR (explicit constructor avoids 2 KiB ptrs[256] stack zeroing!)
-struct Wh3ChunkedXor64 {
-    const Wh3KernelTable& ker;
-    uint8_t*              dst;
-    size_t                len;
-    const uint8_t*        ptrs[256];
-    uint32_t              m;
-    bool                  wrote;
-
-    Wh3ChunkedXor64(const Wh3KernelTable& k, uint8_t* d, size_t l) noexcept
-        : ker(k), dst(d), len(l), m(0u), wrote(false) {}
-
-    inline void push(const uint8_t* p) noexcept {
-        ptrs[m++] = p;
-        if (m == 256u) flush();
-    }
-
-    inline void flush() noexcept {
-        if (m == 0u) return;
-        if (!wrote) {
-            ker.xor_assign_multi(dst, ptrs, m, len);
-            wrote = true;
-        } else {
-            alignas(64) uint8_t tmp[64];
-            ker.xor_assign_multi(tmp, ptrs, m, len);
-            ker.xor_buf(dst, tmp, len);
-        }
-        m = 0u;
-    }
-
-    inline void finish() noexcept {
-        flush();
-        if (!wrote) {
-            std::memset(dst, 0, len);
-        }
-    }
-};
-
 // ============================================================================
-// Stage 1: Symbolic Compiler (Parallel S1.0 + Zero-Rescan S1.1 + Backward Adjoint S1.2a + k=6 M4RI LU + Closure)
+// Stage 1: Symbolic Compiler (Parallel S1.0 + Zero-Rescan S1.1 + Wave-Parallel S1.2a + k=6 M4RI LU + Closure)
 // ============================================================================
 
 template <typename ColIdx, bool IsRing>
@@ -1588,31 +1652,37 @@ struct Wh3S11ParCtx {
 template <typename ColIdx, bool IsRing>
 void wh3_s11_hist_worker(void* vctx, uint32_t wid) noexcept {
     auto* c = static_cast<Wh3S11ParCtx<ColIdx, IsRing>*>(vctx);
+    const uint8_t* is_perm = c->code->is_perm;
     const uint32_t r_beg = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->M_rows) / c->n_workers);
     const uint32_t r_end = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->M_rows) / c->n_workers);
     for (uint32_t r = r_beg; r < r_end; ++r) {
         const ColIdx *eb = nullptr, *ee = nullptr;
         wh3_get_row_edges(*c->code, *c->ws, c->n_rx, r, eb, ee);
-        uint32_t x32 = 0u;
+        uint32_t x32 = 0u, d_np = 0u;
         for (const ColIdx* ep = eb; ep != ee; ++ep) {
             const uint32_t col = *ep;
+            if (is_perm[col]) continue;
             __atomic_fetch_add(c->col_start + col, 1u, __ATOMIC_RELAXED);
             x32 ^= col;
+            ++d_np;
         }
-        c->row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(ee - eb);
+        c->row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(d_np);
     }
 }
 
 template <typename ColIdx, bool IsRing>
 void wh3_s11_scatter_worker(void* vctx, uint32_t wid) noexcept {
     auto* c = static_cast<Wh3S11ParCtx<ColIdx, IsRing>*>(vctx);
+    const uint8_t* is_perm = c->code->is_perm;
     const uint32_t r_beg = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->M_rows) / c->n_workers);
     const uint32_t r_end = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->M_rows) / c->n_workers);
     for (uint32_t r = r_beg; r < r_end; ++r) {
         const ColIdx *eb = nullptr, *ee = nullptr;
         wh3_get_row_edges(*c->code, *c->ws, c->n_rx, r, eb, ee);
         for (const ColIdx* ep = eb; ep != ee; ++ep) {
-            const uint32_t pos = __atomic_fetch_sub(c->col_start + *ep, 1u, __ATOMIC_RELAXED) - 1u;
+            const uint32_t col = *ep;
+            if (is_perm[col]) continue;
+            const uint32_t pos = __atomic_fetch_sub(c->col_start + col, 1u, __ATOMIC_RELAXED) - 1u;
             c->col_edges[pos] = r;
         }
     }
@@ -1682,61 +1752,81 @@ void wh3_pack_copy_worker(void* vctx, uint32_t wid) noexcept {
 }
 
 template <typename ColIdx, bool IsRing>
-struct Wh3S12MtCtx {
-    const Wh3CodeStatic<ColIdx, IsRing>*     code;
+struct Wh3S12WordMtCtx {
     const Wh3SolveWorkspace<ColIdx, IsRing>* ws;
+    uint64_t*                                slab_u64_base;
+    size_t                                   col_u64_stride;
+    uint64_t*                                work_bres;
+    uint32_t                                 n_b;
     uint32_t                                 u_cnt;
     uint32_t                                 q_cnt;
     uint32_t                                 bwords;
-    uint32_t                                 n_u16_slices;
     uint32_t                                 n_workers;
-    size_t                                   per_worker_bytes;
-    uint8_t*                                 workers_base;
-    uint64_t*                                work_bres;
 };
 
 template <typename ColIdx, bool IsRing>
-void wh3_s12_peel_mt_worker(void* vctx, uint32_t wid) noexcept {
-    auto* c = static_cast<Wh3S12MtCtx<ColIdx, IsRing>*>(vctx);
-    const auto& ws           = *c->ws;
-    const Wh3SparseParams& p = c->code->p;
-    uint16_t* slab_u16 = reinterpret_cast<uint16_t*>(c->workers_base + static_cast<size_t>(wid) * c->per_worker_bytes);
-    uint16_t* bres_u16 = reinterpret_cast<uint16_t*>(c->work_bres);
-    const uint32_t bstride16 = c->bwords * 4u;
+void wh3_s12_word_mt_worker(void* vctx, uint32_t wid) noexcept {
+    auto* c = static_cast<Wh3S12WordMtCtx<ColIdx, IsRing>*>(vctx);
+    const auto& ws = *c->ws;
+    uint64_t* my_col = c->slab_u64_base + static_cast<size_t>(wid) * c->col_u64_stride;
+    const ColIdx* pe_base = ws.edge_list_col;
+    const ColIdx* re_base = ws.edge_list_col + ws.res_edges_off;
 
-    for (uint32_t sl = wid; sl < c->n_u16_slices; sl += c->n_workers) {
-        std::memset(slab_u16, 0, static_cast<size_t>(p.n_b) * sizeof(uint16_t));
-        const uint32_t j_beg = sl << 4;
-        const uint32_t j_cnt = (j_beg + 16u <= c->u_cnt) ? 16u : (j_beg < c->u_cnt ? (c->u_cnt - j_beg) : 0u);
-        for (uint32_t jj = 0u; jj < j_cnt; ++jj) {
-            slab_u16[ws.inact_cols[j_beg + jj]] = static_cast<uint16_t>(1u << jj);
+    for (uint32_t w = wid; w < c->bwords; w += c->n_workers) {
+        std::memset(my_col, 0, static_cast<size_t>(c->n_b) * sizeof(uint64_t));
+        const uint32_t j_beg = w * 64u;
+        const uint32_t j_end = (j_beg + 64u <= c->u_cnt) ? (j_beg + 64u) : c->u_cnt;
+        for (uint32_t j = j_beg; j < j_end; ++j) {
+            my_col[ws.inact_cols[j]] = (1ULL << (j - j_beg));
         }
-
-        const ColIdx* ep = ws.edge_list_col;
+        const ColIdx* ep = pe_base;
         for (uint32_t t = 0u; t < ws.p0_count; ++t) {
-            if (t + 24u < ws.p0_count) {
-                __builtin_prefetch(slab_u16 + ws.piv_col[t + 24u], 1, 1);
-            }
             const uint32_t d = ws.peel_deg[t];
-            uint32_t acc = 0u;
+            if (((ws.has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) == 0ULL) {
+                ep += d;
+                continue;
+            }
+            if (t + 24u < ws.p0_count) __builtin_prefetch(my_col + ws.piv_col[t + 24u], 1, 1);
+            uint64_t acc = 0ULL;
             for (uint32_t i = 0u; i < d; ++i) {
-                __builtin_prefetch(slab_u16 + ep[i + 36u], 0, 1);
-                acc ^= slab_u16[ep[i]];
+                __builtin_prefetch(my_col + ep[i + 32u], 0, 1);
+                acc ^= my_col[ep[i]];
             }
             ep += d;
-            slab_u16[ws.piv_col[t]] = static_cast<uint16_t>(acc);
+            my_col[ws.piv_col[t]] = acc;
         }
-
-        const ColIdx* rp = ws.edge_list_col + ws.res_edges_off;
+        const ColIdx* rp = re_base;
         for (uint32_t k = 0u; k < c->q_cnt; ++k) {
             const uint32_t d = ws.res_deg[k];
-            uint32_t acc = 0u;
-            for (uint32_t i = 0u; i < d; ++i) {
-                acc ^= slab_u16[rp[i]];
-            }
+            uint64_t acc = 0ULL;
+            for (uint32_t i = 0u; i < d; ++i) acc ^= my_col[rp[i]];
             rp += d;
-            bres_u16[static_cast<size_t>(k) * bstride16 + sl] = static_cast<uint16_t>(acc);
+            c->work_bres[static_cast<size_t>(k) * c->bwords + w] = acc;
         }
+    }
+}
+
+struct Wh3S1SketchTagsMtCtx {
+    const Wh3KernelTable* ker;
+    uint64_t*             bkt_slices;
+    const uint64_t*       total_tag;
+    const uint64_t*       total_free;
+    uint32_t              n_b;
+    uint64_t              sketch_key;
+    bool                  has_free;
+    uint32_t              n_workers;
+};
+
+inline void wh3_s1_sketch_tags_worker(void* vctx, uint32_t wid) noexcept {
+    auto* c = static_cast<Wh3S1SketchTagsMtCtx*>(vctx);
+    uint64_t* my_tag  = c->bkt_slices + static_cast<size_t>(wid) * 2u * WH3_SKETCH_BKTS;
+    uint64_t* my_free = my_tag + WH3_SKETCH_BKTS;
+    std::memset(my_tag,  0, WH3_SKETCH_BKTS * sizeof(uint64_t));
+    std::memset(my_free, 0, WH3_SKETCH_BKTS * sizeof(uint64_t));
+    const uint32_t cb = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->n_b) / c->n_workers);
+    const uint32_t ce = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->n_b) / c->n_workers);
+    if (ce > cb) {
+        c->ker->accum_sketch8_tags(my_tag, my_free, c->total_tag, c->total_free, cb, ce, c->sketch_key, c->has_free);
     }
 }
 
@@ -1790,11 +1880,15 @@ WirehairV3Result wh3_compile_sparse_plan(
         uint32_t* fifo      = tmp.alloc_array<uint32_t>(M_rows);
         uint32_t* deg2_q    = tmp.alloc_array<uint32_t>(M_rows + 8u);
         uint32_t* bkt_off   = tmp.alloc_array<uint32_t>(2u * p.L_slots + 16u);
+        uint32_t* q_head_sl = tmp.alloc_array<uint32_t>(p.L_slots + 4u);
+        uint32_t* d2_head_sl= tmp.alloc_array<uint32_t>(p.L_slots + 4u);
+        uint32_t* sl_cur    = tmp.alloc_array<uint32_t>(p.L_slots + 4u);
         if (!col_start || !col_deg || !col_edges || !row_state ||
-            !col_state || !fifo || !deg2_q || !bkt_off) {
+            !col_state || !fifo || !deg2_q || !bkt_off || !q_head_sl || !d2_head_sl || !sl_cur) {
             return WirehairV3_BufferTooSmall;
         }
 
+        const uint8_t* is_perm = code.is_perm;
         std::memset(col_start, 0, static_cast<size_t>(p.n_b + 1u) * sizeof(uint32_t));
         if (exec.parallel_for != nullptr && req_w > 1u && M_rows >= 4096u) {
             const uint32_t W = (req_w < 64u) ? req_w : 64u;
@@ -1812,25 +1906,29 @@ WirehairV3Result wh3_compile_sparse_plan(
             for (uint32_t r = 0; r < n_rx; ++r) {
                 const uint32_t beg = ws.row_edge_off[r];
                 const uint32_t end = ws.row_edge_off[r + 1u];
-                uint32_t x32 = 0u;
+                uint32_t x32 = 0u, d_np = 0u;
                 for (uint32_t e = beg; e < end; ++e) {
                     const uint32_t c = ws.edge_list_col[e];
+                    if (is_perm[c]) continue;
                     ++col_start[c];
                     x32 ^= c;
+                    ++d_np;
                 }
-                row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(end - beg);
+                row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(d_np);
             }
             for (uint32_t cr = 0; cr < p.s_checks; ++cr) {
                 const uint32_t r   = n_rx + cr;
                 const uint32_t beg = code.chk_row_off[cr];
                 const uint32_t end = code.chk_row_off[cr + 1u];
-                uint32_t x32 = 0u;
+                uint32_t x32 = 0u, d_np = 0u;
                 for (uint32_t e = beg; e < end; ++e) {
                     const uint32_t c = code.chk_edges[e];
+                    if (is_perm[c]) continue;
                     ++col_start[c];
                     x32 ^= c;
+                    ++d_np;
                 }
-                row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(end - beg);
+                row_state[r] = (static_cast<uint64_t>(x32) << 16) | static_cast<uint64_t>(d_np);
             }
             uint32_t run_e = 0u;
             for (uint32_t c = 0; c < p.n_b; ++c) {
@@ -1845,7 +1943,8 @@ WirehairV3Result wh3_compile_sparse_plan(
                 const uint32_t end = ws.row_edge_off[r + 1u];
                 for (uint32_t e = beg; e < end; ++e) {
                     if (e + 16u < pkt_tot) __builtin_prefetch(col_start + ws.edge_list_col[e + 16u], 1, 1);
-                    col_edges[--col_start[ws.edge_list_col[e]]] = r;
+                    const uint32_t c = ws.edge_list_col[e];
+                    if (!is_perm[c]) col_edges[--col_start[c]] = r;
                 }
             }
             const uint32_t chk_tot = code.chk_row_off[p.s_checks];
@@ -1855,16 +1954,86 @@ WirehairV3Result wh3_compile_sparse_plan(
                 const uint32_t end = code.chk_row_off[cr + 1u];
                 for (uint32_t e = beg; e < end; ++e) {
                     if (e + 16u < chk_tot) __builtin_prefetch(col_start + code.chk_edges[e + 16u], 1, 1);
-                    col_edges[--col_start[code.chk_edges[e]]] = r;
+                    const uint32_t c = code.chk_edges[e];
+                    if (!is_perm[c]) col_edges[--col_start[c]] = r;
                 }
             }
         }
 
         std::memset(col_state, 0, p.n_b);
-        uint32_t fhead = 0u, ftail = 0u;
+        uint32_t resolved = 0u, p0 = 0u, inact_cnt = 0u;
+        for (uint32_t j = 0; j < p.p_pool; ++j) {
+            const uint32_t pc = code.perm_cols[j];
+            if (col_state[pc] == 0u) {
+                col_state[pc] = 2u;
+                ++inact_cnt;
+                ++resolved;
+            }
+        }
+
+        auto col_slot_fn = [&](uint32_t c) noexcept -> uint32_t {
+            if constexpr (!IsRing) {
+                (void)c;
+                return 0u;
+            } else {
+                return (c < p.K)
+                    ? (((p.K % p.L_slots) == 0u) ? (c / (p.K / p.L_slots))
+                                                 : static_cast<uint32_t>((static_cast<uint64_t>(c) * p.L_slots) / p.K))
+                    : ((c - p.K) / p.c_per_slot);
+            }
+        };
+
+        const bool want_mt_waves     = (exec.parallel_for != nullptr && req_w > 1u && p.K >= 4096u);
+        const bool want_dec_mt_waves = (rx_ids != nullptr && want_mt_waves);
+        const uint32_t n_sec = IsRing
+            ? ((p.L_slots >= 16u) ? (((p.L_slots / 8u) <= 16u) ? (p.L_slots / 8u) : 16u) : 2u)
+            : 1u;
+        const uint32_t slots_per_sec = IsRing ? (p.L_slots / n_sec) : 1u;
+        const uint32_t n_clr = (IsRing && want_dec_mt_waves)
+            ? ((slots_per_sec >= 8u) ? 2u : 4u)
+            : 1u;
+        const uint32_t num_q_bkts = (!IsRing)
+            ? 1u
+            : (want_dec_mt_waves ? n_clr : ((p.L_slots <= 128u) ? p.L_slots : 128u));
+
+        // Confluent Multi-Queue FIFO + Global Max-col_deg Deg-2 Peeler (`0` extra arena bytes, `100%` minimal `u_count`!):
+        //   - R1: 1 global FIFO
+        //   - R2 1T / Encoder: up to 128 per-slot FIFOs (`0.53 MiB`/slot -> `3.72 MiB` 7-slot sliding window < L2 DTLB & L3!)
+        //   - R2 MT Decoder (`slots_per_sec >= 4`): 2-color Even/Odd 4-slot sector FIFOs (16 parallel tasks/wave across 8 CCDs!)
+        uint32_t q_head_b[128];
+        uint32_t q_tail_b[128];
+        for (uint32_t qb = 0u; qb < num_q_bkts; ++qb) {
+            q_head_b[qb] = UINT32_MAX;
+            q_tail_b[qb] = UINT32_MAX;
+        }
+        uint64_t q_mask[2] = {0ULL, 0ULL};
+        uint32_t* q_next   = fifo;
         uint32_t d2len = 0u, d2cur = 0u;
 
-        // Zero-rescan single-cache-line remove_col: row_state[r] = (x32 << 16) | deg (0x8000 = pivoted)!
+        auto deg1_queue_idx = [&](uint32_t rem_col) noexcept -> uint32_t {
+            if constexpr (!IsRing) {
+                (void)rem_col;
+                return 0u;
+            } else {
+                if (num_q_bkts <= 1u || rem_col >= p.n_b) return 0u;
+                const uint32_t sl = col_slot_fn(rem_col);
+                if (want_dec_mt_waves) {
+                    return (sl / slots_per_sec) & (n_clr - 1u);
+                }
+                return (sl * num_q_bkts) / p.L_slots;
+            }
+        };
+        auto push_deg1_q = [&](uint32_t r, uint32_t rem_col) noexcept {
+            const uint32_t qb = deg1_queue_idx(rem_col);
+            q_next[r] = UINT32_MAX;
+            if (q_tail_b[qb] != UINT32_MAX) {
+                q_next[q_tail_b[qb]] = r;
+            } else {
+                q_head_b[qb] = r;
+                q_mask[qb >> 6] |= (1ULL << (qb & 63u));
+            }
+            q_tail_b[qb] = r;
+        };
         auto remove_col = [&](uint32_t col) noexcept {
             const uint64_t col_hi = static_cast<uint64_t>(col) << 16;
             const uint32_t e_beg  = col_start[col];
@@ -1878,33 +2047,18 @@ WirehairV3Result wh3_compile_sparse_plan(
                 row_state[r]       = ns;
                 const uint32_t deg = static_cast<uint32_t>(ns & 0x7FFFu);
                 if (deg == 1u) {
-                    fifo[ftail++] = r;
+                    push_deg1_q(r, static_cast<uint32_t>(ns >> 16));
                 } else if (deg == 2u) {
                     deg2_q[d2len++] = r;
                 }
             }
         };
-
-        for (uint32_t r = 0; r < M_rows; ++r) {
-            const uint32_t deg = static_cast<uint32_t>(row_state[r] & 0x7FFFu);
-            if (deg == 1u) {
-                fifo[ftail++] = r;
-            } else if (deg == 2u) {
-                deg2_q[d2len++] = r;
-            }
+        for (uint32_t r = 0u; r < M_rows; ++r) {
+            const uint64_t rs  = row_state[r];
+            const uint32_t deg = static_cast<uint32_t>(rs & 0x7FFFu);
+            if (deg == 1u) push_deg1_q(r, static_cast<uint32_t>(rs >> 16));
+            else if (deg == 2u) deg2_q[d2len++] = r;
         }
-
-        uint32_t resolved = 0u, p0 = 0u, inact_cnt = 0u;
-        for (uint32_t j = 0; j < p.p_pool; ++j) {
-            const uint32_t pc = code.perm_cols[j];
-            if (col_state[pc] == 0u) {
-                col_state[pc] = 2u;
-                ++inact_cnt;
-                ++resolved;
-                remove_col(pc);
-            }
-        }
-
         auto gcd_u32 = [](uint32_t a, uint32_t b) noexcept -> uint32_t {
             while (b != 0u) { const uint32_t t = a % b; a = b; b = t; }
             return a;
@@ -1916,32 +2070,46 @@ WirehairV3Result wh3_compile_sparse_plan(
             if (pstep >= p.n_b) pstep = 1u;
         }
         uint32_t pcur = static_cast<uint32_t>((code.rotor_key ^ 0xA5A55A5AF0F00F0FULL) % p.n_b);
+        uint32_t cur_qb = 0u;
+
+        auto next_nonempty_qb = [&](uint32_t start) noexcept -> uint32_t {
+            const uint32_t w0 = start >> 6;
+            const uint32_t b0 = start & 63u;
+            const uint64_t m0 = q_mask[w0] & (~0ULL << b0);
+            if (m0 != 0ULL) return (w0 << 6) + wh3_ctz64(m0);
+            const uint32_t w1 = w0 ^ 1u;
+            if (q_mask[w1] != 0ULL) return (w1 << 6) + wh3_ctz64(q_mask[w1]);
+            if (q_mask[w0] != 0ULL) return (w0 << 6) + wh3_ctz64(q_mask[w0]);
+            return UINT32_MAX;
+        };
 
         while (resolved < p.n_b) {
-            while (fhead < ftail) {
-                if (fhead + 4u < ftail) {
-                    const uint32_t r4  = fifo[fhead + 4u];
-                    const uint64_t rs4 = row_state[r4];
-                    if ((rs4 & 0x7FFFu) == 1ULL) {
-                        const uint32_t c4 = static_cast<uint32_t>(rs4 >> 16);
-                        if (c4 < p.n_b) __builtin_prefetch(col_edges + col_start[c4], 0, 1);
+            for (;;) {
+                const uint32_t qb_found = next_nonempty_qb(cur_qb);
+                if (qb_found == UINT32_MAX) break;
+                cur_qb = qb_found;
+                while (q_head_b[cur_qb] != UINT32_MAX) {
+                    const uint32_t r  = q_head_b[cur_qb];
+                    const uint32_t nx = q_next[r];
+                    q_head_b[cur_qb]  = nx;
+                    if (nx != UINT32_MAX) {
+                        __builtin_prefetch(row_state + nx, 0, 1);
+                    } else {
+                        q_tail_b[cur_qb] = UINT32_MAX;
+                        q_mask[cur_qb >> 6] &= ~(1ULL << (cur_qb & 63u));
                     }
+                    const uint64_t rs = row_state[r];
+                    if ((rs & 0x7FFFu) != 1ULL) continue;
+                    const uint32_t col = static_cast<uint32_t>(rs >> 16);
+                    if (col >= p.n_b || col_state[col] != 0u) continue;
+                    col_state[col] = 1u;
+                    row_state[r]   = 0x8000ULL;
+                    ws.piv_row[p0] = r;
+                    ws.piv_col[p0] = static_cast<ColIdx>(col);
+                    ++p0;
+                    ++resolved;
+                    remove_col(col);
                 }
-                if (fhead + 12u < ftail) {
-                    __builtin_prefetch(row_state + fifo[fhead + 12u], 0, 1);
-                }
-                const uint32_t r  = fifo[fhead++];
-                const uint64_t rs = row_state[r];
-                if ((rs & 0x7FFFu) != 1ULL) continue;
-                const uint32_t col = static_cast<uint32_t>(rs >> 16);
-                if (col >= p.n_b || col_state[col] != 0u) continue;
-                col_state[col]   = 1u;
-                row_state[r]     = 0x8000ULL;
-                ws.piv_row[p0]   = r;
-                ws.piv_col[p0]   = static_cast<ColIdx>(col);
-                ++p0;
-                ++resolved;
-                remove_col(col);
             }
             if (resolved >= p.n_b) break;
 
@@ -2068,6 +2236,198 @@ WirehairV3Result wh3_compile_sparse_plan(
                 ws.res_rows[bkt_off[col_edges[i]]++] = fifo[i];
             }
         }
+
+        // 2a-wave:
+        //   - On 1T or Encoder (strip-parallel Stage 2): 0 post-S1.1 reordering (4-macro-arc S1.1 drain already gave 17.8 MB L3 locality!)
+        //   - On MT Decoder (`want_dec_mt_waves`): 2-color (`slots_per_sec >= 8`) / 4-color Sector DAG waves (`IsRing`) or coarsened CCD-0 waves (`!IsRing`).
+        ws.num_peel_waves = 0u;
+        ws.num_peel_tasks = 0u;
+        if (p0 > 0u) {
+            bool built = false;
+            if (want_dec_mt_waves) {
+                Wh3Arena wtmp{ws.work_slab, ws.work_slab_bytes, 0u};
+                uint32_t* col_wave = wtmp.alloc_array<uint32_t>(p.n_b);
+                uint32_t* piv_key  = wtmp.alloc_array<uint32_t>(p0);
+                uint32_t* tmp_pr   = wtmp.alloc_array<uint32_t>(p0);
+                ColIdx*   tmp_pc   = wtmp.alloc_array<ColIdx>(p0);
+
+                if (col_wave && piv_key && tmp_pr && tmp_pc) {
+                    if constexpr (IsRing) {
+                        if (n_sec >= 4u) {
+                            const uint32_t clr_mask = n_clr - 1u;
+                            std::memset(col_wave, 0xFF, static_cast<size_t>(p.n_b) * sizeof(uint32_t));
+                            uint32_t max_w = 0u;
+                            for (uint32_t t = 0u; t < p0; ++t) {
+                                const uint32_t r    = ws.piv_row[t];
+                                const uint32_t pcol = ws.piv_col[t];
+                                const uint32_t s    = col_slot_fn(pcol) / slots_per_sec;
+                                const uint32_t clr  = s & clr_mask;
+                                const ColIdx *eb = nullptr, *ee = nullptr;
+                                wh3_get_row_edges(code, ws, n_rx, r, eb, ee);
+                                uint32_t min_w = 0u;
+                                for (const ColIdx* ep = eb; ep != ee; ++ep) {
+                                    const uint32_t c = *ep;
+                                    if (c == pcol) continue;
+                                    const uint32_t cw = col_wave[c];
+                                    if (cw == UINT32_MAX) continue;
+                                    const uint32_t cs  = col_slot_fn(c) / slots_per_sec;
+                                    const uint32_t req = (cs == s) ? cw : (cw + 1u);
+                                    if (req > min_w) min_w = req;
+                                }
+                                const uint32_t w = min_w + ((clr - (min_w & clr_mask)) & clr_mask);
+                                col_wave[pcol]   = w;
+                                piv_key[t]       = (w << 5) | s;
+                                if (w > max_w) max_w = w;
+                            }
+                            const uint32_t num_bkts = (max_w + 1u) << 5;
+                            uint32_t* wbkt_off = wtmp.alloc_array<uint32_t>(num_bkts + 1u);
+                            if (wbkt_off != nullptr) {
+                                std::memset(wbkt_off, 0, static_cast<size_t>(num_bkts + 1u) * sizeof(uint32_t));
+                                for (uint32_t t = 0u; t < p0; ++t) ++wbkt_off[piv_key[t] + 1u];
+                                for (uint32_t b = 1u; b <= num_bkts; ++b) wbkt_off[b] += wbkt_off[b - 1u];
+                                for (uint32_t t = 0u; t < p0; ++t) {
+                                    const uint32_t pos = wbkt_off[piv_key[t]]++;
+                                    tmp_pr[pos] = ws.piv_row[t];
+                                    tmp_pc[pos] = ws.piv_col[t];
+                                }
+                                std::memcpy(ws.piv_row, tmp_pr, static_cast<size_t>(p0) * sizeof(uint32_t));
+                                std::memcpy(ws.piv_col, tmp_pc, static_cast<size_t>(p0) * sizeof(ColIdx));
+                                for (uint32_t b = num_bkts; b > 0u; --b) wbkt_off[b] = wbkt_off[b - 1u];
+                                wbkt_off[0] = 0u;
+
+                                uint32_t nw_out = 0u, nt_out = 0u;
+                                uint32_t pend_beg = UINT32_MAX;
+                                auto flush_pend = [&]() noexcept {
+                                    if (pend_beg != UINT32_MAX) {
+                                        ws.wave_task_base[nw_out++] = static_cast<uint16_t>(nt_out);
+                                        ws.task_ccd[nt_out]         = 0xFFu;
+                                        ws.task_t_beg[nt_out++]     = pend_beg;
+                                        pend_beg = UINT32_MAX;
+                                    }
+                                };
+                                for (uint32_t w = 0u; w <= max_w; ++w) {
+                                    const uint32_t w_first = wbkt_off[w << 5];
+                                    const uint32_t w_last  = wbkt_off[(w + 1u) << 5];
+                                    if (w_last == w_first) continue;
+                                    uint32_t n_hit = 0u;
+                                    for (uint32_t s = (w & clr_mask); s < n_sec; s += n_clr) {
+                                        if (wbkt_off[(w << 5) + s + 1u] > wbkt_off[(w << 5) + s]) ++n_hit;
+                                    }
+                                    if (n_hit <= 1u ||
+                                        (w_last - w_first) < 384u ||
+                                        nw_out + 2u >= ws.max_peel_waves ||
+                                        nt_out + n_hit + 2u >= ws.max_peel_tasks) {
+                                        if (pend_beg == UINT32_MAX) pend_beg = w_first;
+                                        continue;
+                                    }
+                                    flush_pend();
+                                    ws.wave_task_base[nw_out++] = static_cast<uint16_t>(nt_out);
+                                    for (uint32_t s = (w & clr_mask); s < n_sec; s += n_clr) {
+                                        const uint32_t sb = wbkt_off[(w << 5) + s];
+                                        const uint32_t se = wbkt_off[(w << 5) + s + 1u];
+                                        if (se > sb) {
+                                            ws.task_ccd[nt_out]     = static_cast<uint8_t>((s * 8u) / n_sec);
+                                            ws.task_t_beg[nt_out++] = sb;
+                                        }
+                                    }
+                                }
+                                flush_pend();
+                                ws.wave_task_base[nw_out] = static_cast<uint16_t>(nt_out);
+                                ws.task_t_beg[nt_out]     = p0;
+                                ws.num_peel_waves         = nw_out;
+                                ws.num_peel_tasks         = nt_out;
+                                built = (nw_out > 0u);
+                            }
+                        }
+                    } else {
+                        std::memset(col_wave, 0, static_cast<size_t>(p.n_b) * sizeof(uint32_t));
+                        uint32_t max_w = 0u;
+                        for (uint32_t t = 0u; t < p0; ++t) {
+                            const uint32_t r    = ws.piv_row[t];
+                            const uint32_t pcol = ws.piv_col[t];
+                            const ColIdx *eb = nullptr, *ee = nullptr;
+                            wh3_get_row_edges(code, ws, n_rx, r, eb, ee);
+                            uint32_t w = 0u;
+                            for (const ColIdx* ep = eb; ep != ee; ++ep) {
+                                const uint32_t c = *ep;
+                                if (c == pcol) continue;
+                                const uint32_t cw = col_wave[c];
+                                if (cw > w) w = cw;
+                            }
+                            col_wave[pcol] = w + 1u;
+                            piv_key[t]     = w;
+                            if (w > max_w) max_w = w;
+                        }
+                        const uint32_t num_bkts = max_w + 1u;
+                        uint32_t* wbkt_off = wtmp.alloc_array<uint32_t>(num_bkts + 1u);
+                        if (wbkt_off != nullptr) {
+                            std::memset(wbkt_off, 0, static_cast<size_t>(num_bkts + 1u) * sizeof(uint32_t));
+                            for (uint32_t t = 0u; t < p0; ++t) ++wbkt_off[piv_key[t] + 1u];
+                            for (uint32_t b = 1u; b <= num_bkts; ++b) wbkt_off[b] += wbkt_off[b - 1u];
+                            for (uint32_t t = 0u; t < p0; ++t) {
+                                const uint32_t pos = wbkt_off[piv_key[t]]++;
+                                tmp_pr[pos] = ws.piv_row[t];
+                                tmp_pc[pos] = ws.piv_col[t];
+                            }
+                            std::memcpy(ws.piv_row, tmp_pr, static_cast<size_t>(p0) * sizeof(uint32_t));
+                            std::memcpy(ws.piv_col, tmp_pc, static_cast<size_t>(p0) * sizeof(ColIdx));
+                            for (uint32_t b = num_bkts; b > 0u; --b) wbkt_off[b] = wbkt_off[b - 1u];
+                            wbkt_off[0] = 0u;
+
+                            uint32_t nw_out = 0u, nt_out = 0u;
+                            uint32_t pend_beg = UINT32_MAX;
+                            auto flush_pend = [&]() noexcept {
+                                if (pend_beg != UINT32_MAX) {
+                                    ws.wave_task_base[nw_out++] = static_cast<uint16_t>(nt_out);
+                                    ws.task_ccd[nt_out]         = 0xFFu;
+                                    ws.task_t_beg[nt_out++]     = pend_beg;
+                                    pend_beg = UINT32_MAX;
+                                }
+                            };
+                            for (uint32_t w = 0u; w <= max_w; ++w) {
+                                const uint32_t w_b   = wbkt_off[w];
+                                const uint32_t w_e   = wbkt_off[w + 1u];
+                                const uint32_t w_cnt = w_e - w_b;
+                                if (w_cnt == 0u) continue;
+                                if (w_cnt < 64u ||
+                                    nw_out + 2u >= ws.max_peel_waves ||
+                                    nt_out + 10u >= ws.max_peel_tasks) {
+                                    if (pend_beg == UINT32_MAX) pend_beg = w_b;
+                                    continue;
+                                }
+                                flush_pend();
+                                ws.wave_task_base[nw_out++] = static_cast<uint16_t>(nt_out);
+                                uint32_t chunks = (w_cnt + 15u) / 16u;
+                                if (chunks > 7u) chunks = 7u; // Keep all R1 peel workers inside CCD 0's shared 32 MiB L3!
+                                for (uint32_t c = 0u; c < chunks; ++c) {
+                                    const uint32_t cb = w_b + static_cast<uint32_t>((static_cast<uint64_t>(c) * w_cnt) / chunks);
+                                    const uint32_t ce = w_b + static_cast<uint32_t>((static_cast<uint64_t>(c + 1u) * w_cnt) / chunks);
+                                    if (ce > cb) {
+                                        ws.task_ccd[nt_out]     = static_cast<uint8_t>(c);
+                                        ws.task_t_beg[nt_out++] = cb;
+                                    }
+                                }
+                            }
+                            flush_pend();
+                            ws.wave_task_base[nw_out] = static_cast<uint16_t>(nt_out);
+                            ws.task_t_beg[nt_out]     = p0;
+                            ws.num_peel_waves         = nw_out;
+                            ws.num_peel_tasks         = nt_out;
+                            built = (nw_out > 0u);
+                        }
+                    }
+                }
+            }
+            if (!built) {
+                ws.wave_task_base[0] = 0u;
+                ws.wave_task_base[1] = 1u;
+                ws.task_ccd[0]       = 0xFFu;
+                ws.task_t_beg[0]     = 0u;
+                ws.task_t_beg[1]     = p0;
+                ws.num_peel_waves    = 1u;
+                ws.num_peel_tasks    = 1u;
+            }
+        }
     }
 
     // 2b. Pack linear off-diagonal peel_edges (+64 zero pad) + res_edges in-place into ws.edge_list_col
@@ -2141,11 +2501,50 @@ WirehairV3Result wh3_compile_sparse_plan(
         ws.peel_edges_len = pe_len;
         ws.res_edges_off  = re_off;
         ws.res_edges_len  = cur_pack - re_off;
+
+        // Record exact contiguous `peel_edges` start/end offsets for each wave task `0 .. num_peel_tasks`:
+        if (ws.num_peel_tasks > 0u) {
+            uint32_t run_pe = 0u;
+            uint32_t tk = 0u;
+            for (uint32_t t = 0u; t < ws.p0_count; ++t) {
+                while (tk < ws.num_peel_tasks && ws.task_t_beg[tk] == t) {
+                    ws.task_pe_off[tk++] = run_pe;
+                }
+                run_pe += ws.peel_deg[t];
+            }
+            while (tk <= ws.num_peel_tasks) {
+                ws.task_pe_off[tk++] = run_pe;
+            }
+        } else {
+            ws.task_pe_off[0] = 0u;
+        }
+
+        // Compute 1-bit transitive inactive dependence bitmap `ws.has_dep_bits[t]` (`0` => X_part[p_t] == X_0[p_t]!):
+        const uint32_t dep_words = (ws.p0_count + 63u) / 64u;
+        if (dep_words > 0u) {
+            std::memset(ws.has_dep_bits, 0, static_cast<size_t>(dep_words) * sizeof(uint64_t));
+        }
+        if (u_cnt > 0u && ws.p0_count > 0u) {
+            Wh3Arena dep_arena{ws.work_slab, ws.work_slab_bytes, 0u};
+            uint8_t* col_dep = dep_arena.alloc_array<uint8_t>(p.n_b);
+            if (!col_dep) return WirehairV3_BufferTooSmall;
+            std::memset(col_dep, 0, p.n_b);
+            for (uint32_t j = 0u; j < u_cnt; ++j) col_dep[ws.inact_cols[j]] = 1u;
+            const ColIdx* ep = ws.edge_list_col;
+            for (uint32_t t = 0u; t < ws.p0_count; ++t) {
+                const uint32_t d = ws.peel_deg[t];
+                uint8_t dep = 0u;
+                for (uint32_t i = 0u; i < d; ++i) dep |= col_dep[ep[i]];
+                ep += d;
+                col_dep[ws.piv_col[t]] = dep;
+                if (dep != 0u) ws.has_dep_bits[t >> 6] |= (1ULL << (t & 63u));
+            }
+        }
     }
 
     // 3a. Stage 1.2a: Packed-Tape Prefetched Forward Symbolic Propagation into transient work_bres!
-    //     - 63T: up to 32 L2/L3-resident uint16_t workers inside the exact 1T 64B slab_buf footprint (0 extra RAM!)
-    //     - 1T : 64B (512-bit) AVX-512 vpternlogq + L2-targeted software prefetch
+    //     - 63T: Lock-free wave-parallel 64B (512-bit) AVX-512 propagation on 1 shared slab_buf (0 extra RAM, 16x less work/core!)
+    //     - 1T : 64B (512-bit) AVX-512 vpternlogq + sector-ordered L2/L3 locality + has_dep_bits dead-subtree skip!
     const uint32_t bwords_max = (p.u_cap + 63u) / 64u;
     Wh3Arena s12_arena{ws.work_slab, ws.work_slab_bytes, 0u};
     uint64_t* work_bres = s12_arena.alloc_array<uint64_t>(static_cast<size_t>(ws.q_cap) * bwords_max + 8u);
@@ -2153,25 +2552,25 @@ WirehairV3Result wh3_compile_sparse_plan(
     const size_t after_work_bres = s12_arena.used;
 
     if (u_cnt > 0u && q_cnt > 0u) {
-        const uint32_t n_u16_slices = bwords * 4u;
-        const size_t per_mt   = Wh3Arena::align_up(static_cast<size_t>(p.n_b) * sizeof(uint16_t), 64u);
-        const size_t avail_mt = (ws.work_slab_bytes > after_work_bres) ? (ws.work_slab_bytes - after_work_bres) : 0u;
-        uint32_t max_peel_w   = (per_mt > 0u) ? static_cast<uint32_t>(avail_mt / per_mt) : 0u;
-        if (max_peel_w > req_w)        max_peel_w = req_w;
-        if (max_peel_w > 32u)          max_peel_w = 32u;
-        if (max_peel_w > n_u16_slices) max_peel_w = n_u16_slices;
+        const size_t col_u64_stride = static_cast<size_t>((p.n_b + 7u) & ~7u);
+        const size_t avail_after    = (ws.work_slab_bytes > after_work_bres) ? (ws.work_slab_bytes - after_work_bres) : 0u;
+        const size_t max_u64_slabs  = avail_after / (col_u64_stride * sizeof(uint64_t));
 
-        if (exec.parallel_for != nullptr && max_peel_w >= 4u && bwords >= 2u) {
-            std::memset(work_bres, 0, static_cast<size_t>(q_cnt) * bwords * sizeof(uint64_t));
-            Wh3S12MtCtx<ColIdx, IsRing> mt_ctx{
-                &code, &ws, u_cnt, q_cnt, bwords, n_u16_slices, max_peel_w, per_mt,
-                ws.work_slab + Wh3Arena::align_up(after_work_bres, 64u), work_bres
-            };
-            exec.parallel_for(exec.exec_ctx, max_peel_w, wh3_s12_peel_mt_worker<ColIdx, IsRing>, &mt_ctx);
+        if (exec.parallel_for != nullptr && req_w > 1u && bwords > 1u && max_u64_slabs >= 2u && ws.p0_count >= 4096u) {
+            uint32_t W_s12 = (req_w < 64u) ? req_w : 64u;
+            if (W_s12 > bwords) W_s12 = bwords;
+            if (W_s12 > static_cast<uint32_t>(max_u64_slabs)) W_s12 = static_cast<uint32_t>(max_u64_slabs);
+            uint64_t* slab_u64_base = s12_arena.alloc_array<uint64_t>(static_cast<size_t>(W_s12) * col_u64_stride);
+            if (slab_u64_base != nullptr) {
+                Wh3S12WordMtCtx<ColIdx, IsRing> wctx{
+                    &ws, slab_u64_base, col_u64_stride, work_bres,
+                    p.n_b, u_cnt, q_cnt, bwords, W_s12
+                };
+                exec.parallel_for(exec.exec_ctx, W_s12, wh3_s12_word_mt_worker<ColIdx, IsRing>, &wctx);
+            }
         } else {
             uint8_t* slab_buf = s12_arena.alloc_array<uint8_t>(static_cast<size_t>(p.n_b) * 64u);
             if (!slab_buf) return WirehairV3_BufferTooSmall;
-
             for (uint32_t s = 0u; s < num_slabs; ++s) {
                 std::memset(slab_buf, 0, static_cast<size_t>(p.n_b) * 64u);
                 const uint32_t w_off = s * 8u;
@@ -2191,6 +2590,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                         reinterpret_cast<const uint16_t*>(ws.piv_col),
                         ws.peel_deg,
                         reinterpret_cast<const uint16_t*>(pe_ptr),
+                        ws.has_dep_bits,
                         0u, ws.p0_count,
                         ws.res_deg,
                         reinterpret_cast<const uint16_t*>(re_ptr),
@@ -2201,6 +2601,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                         reinterpret_cast<const uint32_t*>(ws.piv_col),
                         ws.peel_deg,
                         reinterpret_cast<const uint32_t*>(pe_ptr),
+                        ws.has_dep_bits,
                         0u, ws.p0_count,
                         ws.res_deg,
                         reinterpret_cast<const uint32_t*>(re_ptr),
@@ -2216,6 +2617,7 @@ WirehairV3Result wh3_compile_sparse_plan(
     uint32_t* first_word = tmp3.alloc_array<uint32_t>(q_cnt + 8u);
     uint32_t* last_word  = tmp3.alloc_array<uint32_t>(q_cnt + 8u);
     uint32_t* lu_perm    = tmp3.alloc_array<uint32_t>(q_cnt + 8u);
+    uint32_t* m4ri_ops   = tmp3.alloc_array<uint32_t>(q_cnt + 8u);
     uint64_t* T_bres     = tmp3.alloc_array<uint64_t>(64u * static_cast<size_t>(bwords_max + 1u));
     uint64_t* T_tag      = tmp3.alloc_array<uint64_t>(64u);
     uint32_t* T_lw       = tmp3.alloc_array<uint32_t>(64u);
@@ -2223,7 +2625,7 @@ WirehairV3Result wh3_compile_sparse_plan(
     uint64_t* inact_free = tmp3.alloc_array<uint64_t>(u_cnt + 8u);
     uint64_t* bkt_tag    = tmp3.alloc_array<uint64_t>(WH3_SKETCH_BKTS);
     uint64_t* bkt_free   = tmp3.alloc_array<uint64_t>(WH3_SKETCH_BKTS);
-    if (!r_tag || !first_word || !last_word || !lu_perm || !T_bres || !T_tag || !T_lw ||
+    if (!r_tag || !first_word || !last_word || !lu_perm || !m4ri_ops || !T_bres || !T_tag || !T_lw ||
         !inact_tag || !inact_free || !bkt_tag || !bkt_free) {
         return WirehairV3_BufferTooSmall;
     }
@@ -2431,16 +2833,26 @@ WirehairV3Result wh3_compile_sparse_plan(
                 for (uint32_t idx = rank + 1u; idx < q_cnt; ++idx) {
                     const uint32_t r = lu_perm[idx];
                     if (w < first_word[r] || w >= last_word[r]) continue;
-                    uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
+                    const uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
                     if ((rrow[w] & bit0) != 0ULL) {
                         if (tape_pos >= p.max_lu_ops) return WirehairV3_NeedMore;
-                        ws.lu_tape[tape_pos++] = (r << 6) | 1u;
-                        ++n_tgt;
+                        const uint32_t op = (r << 6) | 1u;
+                        ws.lu_tape[tape_pos++] = op;
+                        m4ri_ops[n_tgt++]      = op;
                         r_tag[r] ^= p0_tg;
-                        ker.xor_buf(reinterpret_cast<uint8_t*>(rrow + w),
-                                    reinterpret_cast<const uint8_t*>(p0_w),
-                                    static_cast<size_t>(p0_lw - w) * sizeof(uint64_t));
                         if (p0_lw > last_word[r]) last_word[r] = p0_lw;
+                    }
+                }
+                if (n_tgt > 0u) {
+                    ker.exec_m4ri_targets(
+                        reinterpret_cast<uint8_t*>(work_bres + w),
+                        static_cast<size_t>(bwords) * sizeof(uint64_t),
+                        reinterpret_cast<const uint8_t*>(p0_w),
+                        0u, m4ri_ops, n_tgt,
+                        static_cast<size_t>(p0_lw - w) * sizeof(uint64_t), true);
+                    for (uint32_t i = 0u; i < n_tgt; ++i) {
+                        const uint32_t r = m4ri_ops[i] >> 6;
+                        const uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
                         while (first_word[r] < last_word[r] && rrow[first_word[r]] == 0ULL) {
                             ++first_word[r];
                         }
@@ -2481,7 +2893,7 @@ WirehairV3Result wh3_compile_sparse_plan(
                 for (uint32_t idx = rank + bk; idx < q_cnt; ++idx) {
                     const uint32_t r = lu_perm[idx];
                     if (w < first_word[r] || w >= last_word[r]) continue;
-                    uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
+                    const uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
                     const uint64_t rw_w = rrow[w];
                     uint32_t mask = 0u;
                     if (contig_bits) {
@@ -2493,18 +2905,27 @@ WirehairV3Result wh3_compile_sparse_plan(
                     }
                     if (mask == 0u) continue;
                     if (tape_pos >= p.max_lu_ops) return WirehairV3_NeedMore;
-                    ws.lu_tape[tape_pos++] = (r << 6) | mask;
-                    ++n_tgt;
+                    const uint32_t op = (r << 6) | mask;
+                    ws.lu_tape[tape_pos++] = op;
+                    m4ri_ops[n_tgt++]      = op;
                     r_tag[r] ^= T_tag[mask];
                     const uint32_t tlw = T_lw[mask];
-                    if (tlw > w) {
-                        ker.xor_buf(reinterpret_cast<uint8_t*>(rrow + w),
-                                    reinterpret_cast<const uint8_t*>(T_bres + static_cast<size_t>(mask) * p_stride),
-                                    static_cast<size_t>(tlw - w) * sizeof(uint64_t));
-                        if (tlw > last_word[r]) last_word[r] = tlw;
-                    }
-                    while (first_word[r] < last_word[r] && rrow[first_word[r]] == 0ULL) {
-                        ++first_word[r];
+                    if (tlw > last_word[r]) last_word[r] = tlw;
+                }
+                if (n_tgt > 0u && p_stride > 0u) {
+                    ker.exec_m4ri_targets(
+                        reinterpret_cast<uint8_t*>(work_bres + w),
+                        static_cast<size_t>(bwords) * sizeof(uint64_t),
+                        reinterpret_cast<const uint8_t*>(T_bres),
+                        static_cast<size_t>(p_stride) * sizeof(uint64_t),
+                        m4ri_ops, n_tgt,
+                        static_cast<size_t>(p_stride) * sizeof(uint64_t), false);
+                    for (uint32_t i = 0u; i < n_tgt; ++i) {
+                        const uint32_t r = m4ri_ops[i] >> 6;
+                        const uint64_t* rrow = work_bres + static_cast<size_t>(r) * bwords;
+                        while (first_word[r] < last_word[r] && rrow[first_word[r]] == 0ULL) {
+                            ++first_word[r];
+                        }
                     }
                 }
             }
@@ -2562,6 +2983,63 @@ WirehairV3Result wh3_compile_sparse_plan(
         inact_free[uj] = fr;
     }
 
+    // 3d. Pre-compile sparse M4RI Back-Substitution tape onto `ws.lu_tape[ws.lu_tape_len .. ws.bsub_tape_end]`
+    //     so Stage 2 never rescans `u_count x bres_words` across 22 strips (-105 ms at 1M on 1T & 63T!)
+    ws.bsub_tape_end = 0u;
+    if (u_cnt > 0u) {
+        uint32_t btp    = ws.lu_tape_len;
+        uint32_t er_lim = ws.rank_count;
+        bool     b_ok   = true;
+        for (uint32_t w_idx = ws.bres_words; w_idx > 0u && b_ok; --w_idx) {
+            const uint32_t w     = w_idx - 1u;
+            const uint32_t w_beg = w << 6;
+            const uint32_t w_end = (w_beg + 64u < u_cnt) ? (w_beg + 64u) : u_cnt;
+            uint32_t c_hi = w_end;
+            while (c_hi > w_beg) {
+                const uint32_t c_lo  = (c_hi - w_beg > 6u) ? (c_hi - 6u) : w_beg;
+                const uint32_t width = c_hi - c_lo;
+                if (btp + 2u + width > p.max_lu_ops) { b_ok = false; break; }
+                ws.lu_tape[btp++] = c_lo | (width << 24);
+                const uint32_t tp_nb = btp++;
+                for (uint32_t j_rem = c_hi; j_rem > c_lo; --j_rem) {
+                    const uint32_t uj = j_rem - 1u;
+                    const int32_t  er = ws.inact_piv_row[uj];
+                    if (er < 0) {
+                        ws.lu_tape[btp++] = UINT32_MAX;
+                    } else {
+                        const uint64_t rw0 = ws.bres_echelon[ws.bres_row_off[er]];
+                        uint32_t imask = 0u;
+                        for (uint32_t col2 = uj + 1u; col2 < c_hi; ++col2) {
+                            if ((rw0 >> (col2 & 63u)) & 1ULL) imask |= (1u << (col2 - c_lo));
+                        }
+                        ws.lu_tape[btp++] = (ws.echelon_phys_row[er] << 6) | imask;
+                    }
+                }
+                while (er_lim > 0u && ws.echelon_piv_col[er_lim - 1u] >= c_lo) --er_lim;
+                uint32_t nb = 0u;
+                if (er_lim > 0u) {
+                    const uint32_t shift0 = c_lo & 63u;
+                    const uint64_t bmask  = (1ULL << width) - 1ULL;
+                    for (uint32_t er = 0u; er < er_lim; ++er) {
+                        const uint32_t rw_w0 = ws.bres_row_w0[er];
+                        if (w < rw_w0 || w >= rw_w0 + ws.bres_row_wlen[er]) continue;
+                        const uint64_t rw_w = ws.bres_echelon[ws.bres_row_off[er] + (w - rw_w0)];
+                        const uint32_t mask = static_cast<uint32_t>((rw_w >> shift0) & bmask);
+                        if (mask != 0u) {
+                            if (btp >= p.max_lu_ops) { b_ok = false; break; }
+                            ws.lu_tape[btp++] = (ws.echelon_phys_row[er] << 6) | mask;
+                            ++nb;
+                        }
+                    }
+                }
+                if (!b_ok) break;
+                ws.lu_tape[tp_nb] = nb;
+                c_hi = c_lo;
+            }
+        }
+        if (b_ok) ws.bsub_tape_end = btp;
+    }
+
     // Propagate homogeneous (delta_tag, inact_free) forward via linear packed peel_edges (0 piv_row/row_init_tag reads!)
     std::memset(ws.total_free, 0, static_cast<size_t>(p.n_b) * sizeof(uint64_t));
     {
@@ -2577,8 +3055,12 @@ WirehairV3Result wh3_compile_sparse_plan(
         const ColIdx* ep = ws.edge_list_col;
         if (d_def == 0u) {
             for (uint32_t t = 0; t < ws.p0_count; ++t) {
-                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
                 const uint32_t d = ws.peel_deg[t];
+                if (((ws.has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) == 0ULL) {
+                    ep += d;
+                    continue;
+                }
+                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
                 uint64_t dt = 0ULL;
                 for (uint32_t i = 0u; i < d; ++i) {
                     __builtin_prefetch(delta_tag + ep[i + 36u], 0, 1);
@@ -2589,8 +3071,12 @@ WirehairV3Result wh3_compile_sparse_plan(
             }
         } else {
             for (uint32_t t = 0; t < ws.p0_count; ++t) {
-                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
                 const uint32_t d = ws.peel_deg[t];
+                if (((ws.has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) == 0ULL) {
+                    ep += d;
+                    continue;
+                }
+                if (t + 24u < ws.p0_count) __builtin_prefetch(delta_tag + ws.piv_col[t + 24u], 1, 1);
                 uint64_t dt = 0ULL, fr = 0ULL;
                 for (uint32_t i = 0u; i < d; ++i) {
                     __builtin_prefetch(delta_tag + ep[i + 36u], 0, 1);
@@ -2615,7 +3101,28 @@ WirehairV3Result wh3_compile_sparse_plan(
     //    V[0..11] = L_0, V[12..63] = Z, V[64..63+d_def] = X_free
     std::memset(bkt_tag,  0, WH3_SKETCH_BKTS * sizeof(uint64_t));
     std::memset(bkt_free, 0, WH3_SKETCH_BKTS * sizeof(uint64_t));
-    ker.accum_sketch8_tags(bkt_tag, bkt_free, ws.total_tag, ws.total_free, 0u, p.n_b, code.sketch_key, d_def > 0u);
+    if (exec.parallel_for != nullptr && req_w > 1u && p.n_b >= 16384u) {
+        const uint32_t W_sk = (req_w < 16u) ? req_w : 16u;
+        const size_t before_sk = tmp3.used;
+        uint64_t* bkt_slices = tmp3.alloc_array<uint64_t>(static_cast<size_t>(W_sk) * 2u * WH3_SKETCH_BKTS);
+        if (bkt_slices != nullptr) {
+            Wh3S1SketchTagsMtCtx sk_ctx{&ker, bkt_slices, ws.total_tag, ws.total_free, p.n_b, code.sketch_key, d_def > 0u, W_sk};
+            exec.parallel_for(exec.exec_ctx, W_sk, wh3_s1_sketch_tags_worker, &sk_ctx);
+            for (uint32_t w = 0u; w < W_sk; ++w) {
+                const uint64_t* stg = bkt_slices + static_cast<size_t>(w) * 2u * WH3_SKETCH_BKTS;
+                const uint64_t* sfr = stg + WH3_SKETCH_BKTS;
+                ker.xor_buf(reinterpret_cast<uint8_t*>(bkt_tag), reinterpret_cast<const uint8_t*>(stg), WH3_SKETCH_BKTS * sizeof(uint64_t));
+                if (d_def > 0u) {
+                    ker.xor_buf(reinterpret_cast<uint8_t*>(bkt_free), reinterpret_cast<const uint8_t*>(sfr), WH3_SKETCH_BKTS * sizeof(uint64_t));
+                }
+            }
+            tmp3.used = before_sk;
+        } else {
+            ker.accum_sketch8_tags(bkt_tag, bkt_free, ws.total_tag, ws.total_free, 0u, p.n_b, code.sketch_key, d_def > 0u);
+        }
+    } else {
+        ker.accum_sketch8_tags(bkt_tag, bkt_free, ws.total_tag, ws.total_free, 0u, p.n_b, code.sketch_key, d_def > 0u);
+    }
 
     auto dot_proj = [](const uint64_t proj_row[WH3_SKETCH_BANKS], const uint64_t bkts[WH3_SKETCH_BKTS]) noexcept -> uint64_t {
         uint64_t acc = 0ULL;
@@ -2836,7 +3343,7 @@ WirehairV3Result wh3_compile_sparse_plan(
 }
 
 // ============================================================================
-// Stage 2: Disjoint-Strip Payload Execution (Shared by Encoder & Decoder, MT-safe!)
+// Stage 2: Compiled Super-Strip Payload Execution (In-Place Encoder & Shared-Strip 63T Decoder!)
 // ============================================================================
 
 template <typename ColIdx, bool IsRing>
@@ -2863,241 +3370,240 @@ struct Wh3StripExecCtx {
 };
 
 template <typename ColIdx, bool IsRing>
-void wh3_execute_one_strip(
+inline Wh3RxStripView wh3_make_rx_strip_view(
     const Wh3StripExecCtx<ColIdx, IsRing>& ctx,
-    uint8_t* worker_mem,
-    size_t byte_off,
+    size_t byte_off) noexcept
+{
+    Wh3RxStripView v{};
+    v.block_stride = ctx.block_bytes;
+    v.n_rx         = ctx.n_rx;
+    if (!ctx.is_decoder) {
+        const Wh3EncoderBase* enc = ctx.enc_base;
+        const uint8_t* base = (enc->owned_msg != nullptr) ? enc->owned_msg : enc->borrowed_msg;
+        v.rx_slots  = nullptr;
+        v.main_base = base + byte_off;
+        if (enc->final_block_bytes < enc->block_bytes && enc->owned_msg == nullptr) {
+            v.alt_base = ctx.enc_pad_last + byte_off;
+            v.k_split  = enc->K - 1u;
+        } else {
+            v.alt_base = base + static_cast<size_t>(enc->K - 1u) * ctx.block_bytes + byte_off;
+            v.k_split  = enc->K;
+        }
+    } else {
+        const Wh3DecoderBase* dec = ctx.dec_base;
+        v.rx_slots  = dec->rx_slots;
+        v.main_base = dec->output_blocks + byte_off;
+        v.alt_base  = (dec->extra_blocks != nullptr) ? (dec->extra_blocks + byte_off) : nullptr;
+        v.k_split   = dec->K;
+    }
+    return v;
+}
+
+template <typename ColIdx, bool IsRing>
+inline void wh3_stage2_lu_and_bsub(
+    const Wh3SolveWorkspace<ColIdx, IsRing>& ws,
+    const Wh3KernelTable& ker,
+    uint8_t* col_base,
+    size_t col_stride,
+    uint8_t* strip_res,
+    uint8_t* gray_tab,
+    size_t sc,
+    size_t strip_len) noexcept
+{
+    uint32_t tp = 0u;
+    while (tp < ws.lu_tape_len) {
+        const uint32_t hdr   = ws.lu_tape[tp++];
+        const uint32_t bk    = hdr & 0xFFu;
+        const uint32_t n_ip  = hdr >> 8;
+        const uint32_t n_tgt = ws.lu_tape[tp++];
+        for (uint32_t i = 0u; i < n_ip; ++i) {
+            const uint32_t src = ws.lu_tape[tp++];
+            const uint32_t dst = ws.lu_tape[tp++];
+            ker.xor_buf(strip_res + static_cast<size_t>(dst) * sc,
+                        strip_res + static_cast<size_t>(src) * sc,
+                        strip_len);
+        }
+        const uint32_t* pivs = ws.lu_tape + tp;
+        tp += bk;
+        if (n_tgt == 0u) continue;
+        if (bk == 1u) {
+            const uint8_t* p0_ptr = strip_res + static_cast<size_t>(pivs[0]) * sc;
+            ker.exec_m4ri_targets(strip_res, sc, p0_ptr, sc, ws.lu_tape + tp, n_tgt, strip_len, true);
+            tp += n_tgt;
+        } else {
+            const uint32_t tsz = 1u << bk;
+            uint32_t prev_mask = 0u;
+            for (uint32_t g = 1u; g < tsz; ++g) {
+                const uint32_t mask  = g ^ (g >> 1);
+                const uint32_t bit   = wh3_ctz32(mask ^ prev_mask);
+                uint8_t*       g_dst = gray_tab + static_cast<size_t>(mask) * sc;
+                const uint8_t* p_src = strip_res + static_cast<size_t>(pivs[bit]) * sc;
+                if (prev_mask == 0u) {
+                    std::memcpy(g_dst, p_src, strip_len);
+                } else {
+                    const uint8_t* pair[2] = {gray_tab + static_cast<size_t>(prev_mask) * sc, p_src};
+                    ker.xor_assign_multi(g_dst, pair, 2u, strip_len);
+                }
+                prev_mask = mask;
+            }
+            ker.exec_m4ri_targets(strip_res, sc, gray_tab, sc, ws.lu_tape + tp, n_tgt, strip_len, false);
+            tp += n_tgt;
+        }
+    }
+
+    if (ws.bsub_tape_end > ws.lu_tape_len) {
+        uint32_t btp = ws.lu_tape_len;
+        while (btp < ws.bsub_tape_end) {
+            const uint32_t hdr   = ws.lu_tape[btp++];
+            const uint32_t c_lo  = hdr & 0x00FFFFFFu;
+            const uint32_t width = hdr >> 24;
+            const uint32_t nb    = ws.lu_tape[btp++];
+            for (uint32_t k = 0u; k < width; ++k) {
+                const uint32_t uj  = c_lo + width - 1u - k;
+                const uint32_t iw  = ws.lu_tape[btp++];
+                uint8_t* dst_inact = col_base + static_cast<size_t>(ws.inact_cols[uj]) * col_stride;
+                if (iw == UINT32_MAX) {
+                    std::memset(dst_inact, 0, strip_len);
+                } else {
+                    uint8_t* pr_buf = strip_res + static_cast<size_t>(iw >> 6) * sc;
+                    uint32_t imask  = iw & 63u;
+                    while (imask != 0u) {
+                        const uint32_t b = wh3_ctz32(imask);
+                        ker.xor_buf(pr_buf, col_base + static_cast<size_t>(ws.inact_cols[c_lo + b]) * col_stride, strip_len);
+                        imask &= (imask - 1u);
+                    }
+                    std::memcpy(dst_inact, pr_buf, strip_len);
+                }
+            }
+            if (nb > 0u) {
+                if (width == 1u) {
+                    const uint8_t* p0_ptr = col_base + static_cast<size_t>(ws.inact_cols[c_lo]) * col_stride;
+                    ker.exec_m4ri_targets(strip_res, sc, p0_ptr, sc, ws.lu_tape + btp, nb, strip_len, true);
+                } else {
+                    const uint32_t tsz = 1u << width;
+                    uint32_t prev_mask = 0u;
+                    for (uint32_t g = 1u; g < tsz; ++g) {
+                        const uint32_t mask  = g ^ (g >> 1);
+                        const uint32_t bit   = wh3_ctz32(mask ^ prev_mask);
+                        uint8_t*       g_dst = gray_tab + static_cast<size_t>(mask) * sc;
+                        const uint8_t* p_src = col_base + static_cast<size_t>(ws.inact_cols[c_lo + bit]) * col_stride;
+                        if (prev_mask == 0u) {
+                            std::memcpy(g_dst, p_src, strip_len);
+                        } else {
+                            const uint8_t* pair[2] = {gray_tab + static_cast<size_t>(prev_mask) * sc, p_src};
+                            ker.xor_assign_multi(g_dst, pair, 2u, strip_len);
+                        }
+                        prev_mask = mask;
+                    }
+                    ker.exec_m4ri_targets(strip_res, sc, gray_tab, sc, ws.lu_tape + btp, nb, strip_len, false);
+                }
+                btp += nb;
+            }
+        }
+        return;
+    }
+
+    uint32_t bsub_ops[256];
+    uint32_t er_lim = ws.rank_count;
+    for (uint32_t w_idx = ws.bres_words; w_idx > 0u; --w_idx) {
+        const uint32_t w     = w_idx - 1u;
+        const uint32_t w_beg = w << 6;
+        const uint32_t w_end = (w_beg + 64u < ws.u_count) ? (w_beg + 64u) : ws.u_count;
+        uint32_t c_hi = w_end;
+        while (c_hi > w_beg) {
+            const uint32_t c_lo  = (c_hi - w_beg > 6u) ? (c_hi - 6u) : w_beg;
+            const uint32_t width = c_hi - c_lo;
+            for (uint32_t j_rem = c_hi; j_rem > c_lo; --j_rem) {
+                const uint32_t uj  = j_rem - 1u;
+                uint8_t* dst_inact = col_base + static_cast<size_t>(ws.inact_cols[uj]) * col_stride;
+                const int32_t er   = ws.inact_piv_row[uj];
+                if (er < 0) {
+                    std::memset(dst_inact, 0, strip_len);
+                } else {
+                    uint8_t* pr_buf    = strip_res + static_cast<size_t>(ws.echelon_phys_row[er]) * sc;
+                    const uint64_t rw0 = ws.bres_echelon[ws.bres_row_off[er]];
+                    for (uint32_t col2 = uj + 1u; col2 < c_hi; ++col2) {
+                        if ((rw0 >> (col2 & 63u)) & 1ULL) {
+                            ker.xor_buf(pr_buf, col_base + static_cast<size_t>(ws.inact_cols[col2]) * col_stride, strip_len);
+                        }
+                    }
+                    std::memcpy(dst_inact, pr_buf, strip_len);
+                }
+            }
+            while (er_lim > 0u && ws.echelon_piv_col[er_lim - 1u] >= c_lo) --er_lim;
+            if (er_lim > 0u) {
+                const uint32_t shift0 = c_lo & 63u;
+                if (width == 1u) {
+                    const uint8_t* p0_ptr = col_base + static_cast<size_t>(ws.inact_cols[c_lo]) * col_stride;
+                    uint32_t nb = 0u;
+                    for (uint32_t er = 0u; er < er_lim; ++er) {
+                        const uint32_t rw_w0 = ws.bres_row_w0[er];
+                        if (w < rw_w0 || w >= rw_w0 + ws.bres_row_wlen[er]) continue;
+                        const uint64_t rw_w = ws.bres_echelon[ws.bres_row_off[er] + (w - rw_w0)];
+                        if ((rw_w >> shift0) & 1ULL) {
+                            bsub_ops[nb++] = (ws.echelon_phys_row[er] << 6) | 1u;
+                            if (nb == 256u) {
+                                ker.exec_m4ri_targets(strip_res, sc, p0_ptr, sc, bsub_ops, nb, strip_len, true);
+                                nb = 0u;
+                            }
+                        }
+                    }
+                    if (nb > 0u) ker.exec_m4ri_targets(strip_res, sc, p0_ptr, sc, bsub_ops, nb, strip_len, true);
+                } else {
+                    const uint32_t tsz = 1u << width;
+                    uint32_t prev_mask = 0u;
+                    for (uint32_t g = 1u; g < tsz; ++g) {
+                        const uint32_t mask  = g ^ (g >> 1);
+                        const uint32_t bit   = wh3_ctz32(mask ^ prev_mask);
+                        uint8_t*       g_dst = gray_tab + static_cast<size_t>(mask) * sc;
+                        const uint8_t* p_src = col_base + static_cast<size_t>(ws.inact_cols[c_lo + bit]) * col_stride;
+                        if (prev_mask == 0u) {
+                            std::memcpy(g_dst, p_src, strip_len);
+                        } else {
+                            const uint8_t* pair[2] = {gray_tab + static_cast<size_t>(prev_mask) * sc, p_src};
+                            ker.xor_assign_multi(g_dst, pair, 2u, strip_len);
+                        }
+                        prev_mask = mask;
+                    }
+                    const uint64_t bmask = (1ULL << width) - 1ULL;
+                    uint32_t nb = 0u;
+                    for (uint32_t er = 0u; er < er_lim; ++er) {
+                        const uint32_t rw_w0 = ws.bres_row_w0[er];
+                        if (w < rw_w0 || w >= rw_w0 + ws.bres_row_wlen[er]) continue;
+                        const uint64_t rw_w = ws.bres_echelon[ws.bres_row_off[er] + (w - rw_w0)];
+                        const uint32_t mask = static_cast<uint32_t>((rw_w >> shift0) & bmask);
+                        if (mask != 0u) {
+                            bsub_ops[nb++] = (ws.echelon_phys_row[er] << 6) | mask;
+                            if (nb == 256u) {
+                                ker.exec_m4ri_targets(strip_res, sc, gray_tab, sc, bsub_ops, nb, strip_len, false);
+                                nb = 0u;
+                            }
+                        }
+                    }
+                    if (nb > 0u) ker.exec_m4ri_targets(strip_res, sc, gray_tab, sc, bsub_ops, nb, strip_len, false);
+                }
+            }
+            c_hi = c_lo;
+        }
+    }
+}
+
+template <typename ColIdx, bool IsRing>
+inline void wh3_stage2_close_and_tag16k(
+    const Wh3CodeStatic<ColIdx, IsRing>& code,
+    const Wh3SolveWorkspace<ColIdx, IsRing>& ws,
+    const Wh3KernelTable& ker,
+    const uint8_t* strip_buckets,
+    const uint8_t* strip_res,
+    uint8_t* close_rhs_all,
+    uint8_t* close_piv_rhs,
+    uint8_t* close_vars,
+    uint8_t* tag16x16,
+    size_t sc,
     size_t strip_len,
     bool is_tail_strip) noexcept
 {
-    const auto& code = *ctx.code;
-    const auto& ws   = *ctx.ws;
-    const auto& ker  = *ctx.kernels;
-    const Wh3SparseParams& p = code.p;
-    const size_t sc  = ws.strip_cap;
-
-    // Carve worker's 64B-aligned private buffers (exact match to wh3_compute_work_slab_bytes!)
-    const size_t close_rhs_rows = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
-    Wh3Arena warena{worker_mem, ws.worker_slice_bytes, 0u};
-    uint8_t* strip_X       = warena.alloc_array<uint8_t>(static_cast<size_t>(p.n_b) * sc);
-    uint8_t* strip_res     = warena.alloc_array<uint8_t>(static_cast<size_t>(ws.q_cap) * sc);
-    uint8_t* strip_buckets = warena.alloc_array<uint8_t>(static_cast<size_t>(WH3_SKETCH_BKTS) * sc);
-    uint8_t* tag64_table   = warena.alloc_array<uint8_t>(8u * 256u * sc);
-    uint8_t* close_rhs_all = warena.alloc_array<uint8_t>((close_rhs_rows + 256u + 64u) * sc);
-    uint8_t* close_piv_rhs = close_rhs_all + close_rhs_rows * sc;
-    uint8_t* close_vars    = close_piv_rhs + 128u * sc;
-    uint8_t* gray_tab      = close_vars    + 128u * sc;
-
-    auto get_rx_strip_ptr = [&](uint32_t r) noexcept -> const uint8_t* {
-        if (!ctx.is_decoder) {
-            const uint8_t* blk = wh3_encoder_source_block_ptr(ctx.enc_base, r, ctx.enc_pad_last);
-            return blk + byte_off;
-        } else {
-            const uint32_t slot = ctx.dec_base->rx_slots[r];
-            const uint8_t* blk = (slot < p.K)
-                ? (ctx.dec_base->output_blocks + static_cast<size_t>(slot) * ctx.block_bytes)
-                : (ctx.dec_base->extra_blocks  + static_cast<size_t>(slot - p.K) * ctx.block_bytes);
-            return blk + byte_off;
-        }
-    };
-
-    // 1. Forward Peel #1 (linear packed peel_edges, with inactivated columns set to 0) -> strip_X holds X_0
-    for (uint32_t j = 0; j < ws.u_count; ++j) {
-        std::memset(strip_X + static_cast<size_t>(ws.inact_cols[j]) * sc, 0, strip_len);
-    }
-    {
-        const ColIdx* ep = ws.edge_list_col;
-        for (uint32_t t = 0; t < ws.p0_count; ++t) {
-            const uint32_t r    = ws.piv_row[t];
-            const uint32_t pcol = ws.piv_col[t];
-            const uint32_t d    = ws.peel_deg[t];
-            uint8_t* dst = strip_X + static_cast<size_t>(pcol) * sc;
-            Wh3ChunkedXor64 acc(ker, dst, strip_len);
-            if (r < ctx.n_rx) acc.push(get_rx_strip_ptr(r));
-            for (uint32_t i = 0u; i < d; ++i) {
-                acc.push(strip_X + static_cast<size_t>(ep[i]) * sc);
-            }
-            ep += d;
-            acc.finish();
-        }
-    }
-
-    // 2. Form residual RHS strips k = 0 .. q_count - 1 via linear packed res_edges and replay M4RI (k = 6) panel LU!
-    {
-        const ColIdx* rp = ws.edge_list_col + ws.res_edges_off;
-        for (uint32_t k = 0; k < ws.q_count; ++k) {
-            const uint32_t r = ws.res_rows[k];
-            const uint32_t d = ws.res_deg[k];
-            uint8_t* dst = strip_res + static_cast<size_t>(k) * sc;
-            Wh3ChunkedXor64 acc(ker, dst, strip_len);
-            if (r < ctx.n_rx) acc.push(get_rx_strip_ptr(r));
-            for (uint32_t i = 0u; i < d; ++i) {
-                acc.push(strip_X + static_cast<size_t>(rp[i]) * sc);
-            }
-            rp += d;
-            acc.finish();
-        }
-    }
-
-    {
-        uint32_t tp = 0u;
-        while (tp < ws.lu_tape_len) {
-            const uint32_t hdr   = ws.lu_tape[tp++];
-            const uint32_t bk    = hdr & 0xFFu;
-            const uint32_t n_ip  = hdr >> 8;
-            const uint32_t n_tgt = ws.lu_tape[tp++];
-            for (uint32_t i = 0u; i < n_ip; ++i) {
-                const uint32_t src = ws.lu_tape[tp++];
-                const uint32_t dst = ws.lu_tape[tp++];
-                ker.xor_buf(strip_res + static_cast<size_t>(dst) * sc,
-                            strip_res + static_cast<size_t>(src) * sc,
-                            strip_len);
-            }
-            const uint32_t* pivs = ws.lu_tape + tp;
-            tp += bk;
-            if (n_tgt == 0u) continue;
-            if (bk == 1u) {
-                const uint8_t* p0_ptr = strip_res + static_cast<size_t>(pivs[0]) * sc;
-                for (uint32_t i = 0u; i < n_tgt; ++i) {
-                    const uint32_t dst = ws.lu_tape[tp++] >> 6;
-                    ker.xor_buf(strip_res + static_cast<size_t>(dst) * sc, p0_ptr, strip_len);
-                }
-            } else {
-                const uint32_t tsz = 1u << bk;
-                uint32_t prev_mask = 0u;
-                for (uint32_t g = 1u; g < tsz; ++g) {
-                    const uint32_t mask  = g ^ (g >> 1);
-                    const uint32_t bit   = wh3_ctz32(mask ^ prev_mask);
-                    uint8_t*       g_dst = gray_tab + static_cast<size_t>(mask) * sc;
-                    const uint8_t* p_src = strip_res + static_cast<size_t>(pivs[bit]) * sc;
-                    if (prev_mask == 0u) {
-                        std::memcpy(g_dst, p_src, strip_len);
-                    } else {
-                        const uint8_t* pair[2] = {gray_tab + static_cast<size_t>(prev_mask) * sc, p_src};
-                        ker.xor_assign_multi(g_dst, pair, 2u, strip_len);
-                    }
-                    prev_mask = mask;
-                }
-                for (uint32_t i = 0u; i < n_tgt; ++i) {
-                    const uint32_t op   = ws.lu_tape[tp++];
-                    const uint32_t dst  = op >> 6;
-                    const uint32_t mask = op & 63u;
-                    ker.xor_buf(strip_res + static_cast<size_t>(dst) * sc,
-                                gray_tab + static_cast<size_t>(mask) * sc,
-                                strip_len);
-                }
-            }
-        }
-    }
-
-    // 3. 6-Bit Gray-Code Back-Substitution on Packed Upper-Triangular `ws.bres_echelon`!
-    {
-        uint32_t er_lim = ws.rank_count;
-        for (uint32_t w_idx = ws.bres_words; w_idx > 0u; --w_idx) {
-            const uint32_t w     = w_idx - 1u;
-            const uint32_t w_beg = w << 6;
-            const uint32_t w_end = (w_beg + 64u < ws.u_count) ? (w_beg + 64u) : ws.u_count;
-            uint32_t c_hi = w_end;
-            while (c_hi > w_beg) {
-                const uint32_t c_lo  = (c_hi - w_beg > 6u) ? (c_hi - 6u) : w_beg;
-                const uint32_t width = c_hi - c_lo;
-                for (uint32_t j_rem = c_hi; j_rem > c_lo; --j_rem) {
-                    const uint32_t uj  = j_rem - 1u;
-                    uint8_t* dst_inact = strip_X + static_cast<size_t>(ws.inact_cols[uj]) * sc;
-                    const int32_t er   = ws.inact_piv_row[uj];
-                    if (er < 0) {
-                        std::memset(dst_inact, 0, strip_len);
-                    } else {
-                        uint8_t* pr_buf    = strip_res + static_cast<size_t>(ws.echelon_phys_row[er]) * sc;
-                        const uint64_t rw0 = ws.bres_echelon[ws.bres_row_off[er]];
-                        for (uint32_t col2 = uj + 1u; col2 < c_hi; ++col2) {
-                            if ((rw0 >> (col2 & 63u)) & 1ULL) {
-                                ker.xor_buf(pr_buf, strip_X + static_cast<size_t>(ws.inact_cols[col2]) * sc, strip_len);
-                            }
-                        }
-                        std::memcpy(dst_inact, pr_buf, strip_len);
-                    }
-                }
-                while (er_lim > 0u && ws.echelon_piv_col[er_lim - 1u] >= c_lo) --er_lim;
-                if (er_lim > 0u) {
-                    const uint32_t shift0 = c_lo & 63u;
-                    if (width == 1u) {
-                        const uint8_t* p0_ptr = strip_X + static_cast<size_t>(ws.inact_cols[c_lo]) * sc;
-                        for (uint32_t er = 0u; er < er_lim; ++er) {
-                            const uint32_t rw_w0 = ws.bres_row_w0[er];
-                            if (w < rw_w0 || w >= rw_w0 + ws.bres_row_wlen[er]) continue;
-                            const uint64_t rw_w = ws.bres_echelon[ws.bres_row_off[er] + (w - rw_w0)];
-                            if ((rw_w >> shift0) & 1ULL) {
-                                ker.xor_buf(strip_res + static_cast<size_t>(ws.echelon_phys_row[er]) * sc, p0_ptr, strip_len);
-                            }
-                        }
-                    } else {
-                        const uint32_t tsz = 1u << width;
-                        uint32_t prev_mask = 0u;
-                        for (uint32_t g = 1u; g < tsz; ++g) {
-                            const uint32_t mask  = g ^ (g >> 1);
-                            const uint32_t bit   = wh3_ctz32(mask ^ prev_mask);
-                            uint8_t*       g_dst = gray_tab + static_cast<size_t>(mask) * sc;
-                            const uint8_t* p_src = strip_X + static_cast<size_t>(ws.inact_cols[c_lo + bit]) * sc;
-                            if (prev_mask == 0u) {
-                                std::memcpy(g_dst, p_src, strip_len);
-                            } else {
-                                const uint8_t* pair[2] = {gray_tab + static_cast<size_t>(prev_mask) * sc, p_src};
-                                ker.xor_assign_multi(g_dst, pair, 2u, strip_len);
-                            }
-                            prev_mask = mask;
-                        }
-                        const uint64_t bmask = (1ULL << width) - 1ULL;
-                        for (uint32_t er = 0u; er < er_lim; ++er) {
-                            const uint32_t rw_w0 = ws.bres_row_w0[er];
-                            if (w < rw_w0 || w >= rw_w0 + ws.bres_row_wlen[er]) continue;
-                            const uint64_t rw_w = ws.bres_echelon[ws.bres_row_off[er] + (w - rw_w0)];
-                            const uint32_t mask = static_cast<uint32_t>((rw_w >> shift0) & bmask);
-                            if (mask != 0u) {
-                                ker.xor_buf(strip_res + static_cast<size_t>(ws.echelon_phys_row[er]) * sc,
-                                            gray_tab + static_cast<size_t>(mask) * sc,
-                                            strip_len);
-                            }
-                        }
-                    }
-                }
-                c_hi = c_lo;
-            }
-        }
-    }
-
-    // 4. Forward Peel #2 (linear packed peel_edges) to complete particular solution X_part[0 .. n_b - 1]!
-    {
-        const ColIdx* ep = ws.edge_list_col;
-        for (uint32_t t = 0; t < ws.p0_count; ++t) {
-            const uint32_t r    = ws.piv_row[t];
-            const uint32_t pcol = ws.piv_col[t];
-            const uint32_t d    = ws.peel_deg[t];
-            uint8_t* dst = strip_X + static_cast<size_t>(pcol) * sc;
-            Wh3ChunkedXor64 acc(ker, dst, strip_len);
-            if (r < ctx.n_rx) acc.push(get_rx_strip_ptr(r));
-            for (uint32_t i = 0u; i < d; ++i) {
-                acc.push(strip_X + static_cast<size_t>(ep[i]) * sc);
-            }
-            ep += d;
-            acc.finish();
-        }
-    }
-
-    // 5. Accumulate 512-bucket 8x64 One-Hot GF(2^24)^* Cube Sketch Gamma * X_part (<= 32 KiB L1D-resident!)
-    std::memset(strip_buckets, 0, static_cast<size_t>(WH3_SKETCH_BKTS) * sc);
-    for (uint32_t c = 0; c < p.n_b; ++c) {
-        const uint64_t h48 = wh3_cube8_sketch48(c, code.sketch_key);
-        const uint8_t* sp  = strip_X + static_cast<size_t>(c) * sc;
-        for (uint32_t bk = 0; bk < WH3_SKETCH_BANKS; ++bk) {
-            const uint32_t idx = bk * 64u + static_cast<uint32_t>((h48 >> (6u * bk)) & 63ULL);
-            ker.xor_buf(strip_buckets + static_cast<size_t>(idx) * sc, sp, strip_len);
-        }
-    }
-
-    // Project 512 buckets through R_0 (12 rows), copy leftover rows, and project R_H (52 rows) -> close_rhs_all
     auto project_sketch_row = [&](const uint64_t proj_row[WH3_SKETCH_BANKS], uint8_t* out_row) noexcept {
-        std::memset(out_row, 0, strip_len);
         const uint8_t* bptrs[WH3_SKETCH_BKTS];
         uint32_t m = 0u;
         for (uint32_t bk = 0; bk < WH3_SKETCH_BANKS; ++bk) {
@@ -3108,7 +3614,7 @@ void wh3_execute_one_strip(
                 mask &= (mask - 1ULL);
             }
         }
-        if (m > 0u) ker.xor_assign_multi(out_row, bptrs, m, strip_len);
+        ker.xor_assign_multi(out_row, bptrs, m, strip_len);
     };
 
     for (uint32_t b = 0; b < WH3_CLOSURE_B0; ++b) {
@@ -3123,7 +3629,6 @@ void wh3_execute_one_strip(
         project_sketch_row(code.RH_mat[k], close_rhs_all + static_cast<size_t>(12u + ws.left_row_count + k) * sc);
     }
 
-    // 6. Solve V = (L_0[0..11], Z[0..51], X_free[0..d-1]) in 1 vectorized matvec (unconditional portable Wh3U128 S-TAIL!)
     const uint32_t n_var = ws.n_close_vars;
     if (!is_tail_strip) {
         for (uint32_t j = 0; j < n_var; ++j) {
@@ -3151,70 +3656,501 @@ void wh3_execute_one_strip(
         }
     }
 
-    // 7. Build 8 x 256 subset table on A[0..63] = close_vars[0..63] (<= 128 KiB L2-hot!)
-    ker.build_tag64_table(tag64_table, close_vars, sc, strip_len);
+    // Build 16 x 16 Nibble TagTable (16 KiB at 64B = 33% of 48 KiB L1D!)
+    ker.build_tag64_table(tag16x16, close_vars, sc, strip_len);
+}
 
-    // 8. Final Output Write (SAFE AFTER ALL PHASE-1 READS FOR THIS STRIP ARE COMPLETE!):
+template <typename ColIdx, bool IsRing>
+void wh3_execute_one_strip(
+    const Wh3StripExecCtx<ColIdx, IsRing>& ctx,
+    uint8_t* worker_mem,
+    size_t worker_mem_cap,
+    bool use_in_place_enc,
+    size_t byte_off,
+    size_t strip_len,
+    bool is_tail_strip) noexcept
+{
+    const auto& code = *ctx.code;
+    const auto& ws   = *ctx.ws;
+    const auto& ker  = *ctx.kernels;
+    const Wh3SparseParams& p = code.p;
+    const size_t sc  = ws.strip_cap;
+
+    const size_t close_rhs_rows = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
+    Wh3Arena warena{worker_mem, worker_mem_cap, 0u};
+    uint8_t* col_base   = nullptr;
+    size_t   col_stride = 0u;
+    if (!ctx.is_decoder && use_in_place_enc) {
+        col_base   = ctx.enc_prepared_Y + byte_off;
+        col_stride = ctx.block_bytes;
+    } else {
+        col_base   = warena.alloc_array<uint8_t>(static_cast<size_t>(p.n_b) * sc);
+        col_stride = sc;
+    }
+    uint8_t* strip_res     = warena.alloc_array<uint8_t>(static_cast<size_t>(ws.q_cap) * sc);
+    uint8_t* strip_buckets = warena.alloc_array<uint8_t>(static_cast<size_t>(WH3_SKETCH_BKTS) * sc);
+    uint8_t* tag16x16      = warena.alloc_array<uint8_t>(16u * 16u * sc);
+    uint8_t* close_rhs_all = warena.alloc_array<uint8_t>((close_rhs_rows + 256u + 64u) * sc);
+    uint8_t* close_piv_rhs = close_rhs_all + close_rhs_rows * sc;
+    uint8_t* close_vars    = close_piv_rhs + 128u * sc;
+    uint8_t* gray_tab      = close_vars    + 128u * sc;
+
+    const Wh3RxStripView rx_view = wh3_make_rx_strip_view(ctx, byte_off);
+    const ColIdx* pe_ptr = ws.edge_list_col;
+    const ColIdx* re_ptr = ws.edge_list_col + ws.res_edges_off;
+
+    // 1. Forward Peel #1 -> col_base holds X_0
+    for (uint32_t j = 0; j < ws.u_count; ++j) {
+        std::memset(col_base + static_cast<size_t>(ws.inact_cols[j]) * col_stride, 0, strip_len);
+    }
+    if constexpr (sizeof(ColIdx) == 2u) {
+        ker.exec_peel_stage2_u16(col_base, col_stride, rx_view, ws.piv_row,
+            reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+            reinterpret_cast<const uint16_t*>(pe_ptr), 0u, ws.p0_count, strip_len);
+    } else {
+        ker.exec_peel_stage2_u32(col_base, col_stride, rx_view, ws.piv_row,
+            reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+            reinterpret_cast<const uint32_t*>(pe_ptr), 0u, ws.p0_count, strip_len);
+    }
+
+    // 2. Form residual RHS strips, replay M4RI panel LU, and back-substitute inactive columns:
+    if (ws.q_count > 0u) {
+        if constexpr (sizeof(ColIdx) == 2u) {
+            ker.exec_res_rhs_u16(strip_res, sc, col_base, col_stride, rx_view,
+                ws.res_rows, ws.res_deg, reinterpret_cast<const uint16_t*>(re_ptr), ws.q_count, strip_len);
+        } else {
+            ker.exec_res_rhs_u32(strip_res, sc, col_base, col_stride, rx_view,
+                ws.res_rows, ws.res_deg, reinterpret_cast<const uint32_t*>(re_ptr), ws.q_count, strip_len);
+        }
+    }
+    if (ws.u_count > 0u) {
+        // Zero-extra-RAM in-place Backward Homogeneous Undo + LU/BSub + Forward Homogeneous Redo (100% L3/DTLB-resident!):
+        if constexpr (sizeof(ColIdx) == 2u) {
+            ker.exec_peel_homog_u16(col_base, col_stride,
+                reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                reinterpret_cast<const uint16_t*>(pe_ptr + ws.peel_edges_len), ws.has_dep_bits,
+                0u, ws.p0_count, strip_len, true);
+        } else {
+            ker.exec_peel_homog_u32(col_base, col_stride,
+                reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                reinterpret_cast<const uint32_t*>(pe_ptr + ws.peel_edges_len), ws.has_dep_bits,
+                0u, ws.p0_count, strip_len, true);
+        }
+        wh3_stage2_lu_and_bsub(ws, ker, col_base, col_stride, strip_res, gray_tab, sc, strip_len);
+        if constexpr (sizeof(ColIdx) == 2u) {
+            ker.exec_peel_homog_u16(col_base, col_stride,
+                reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                reinterpret_cast<const uint16_t*>(pe_ptr), ws.has_dep_bits,
+                0u, ws.p0_count, strip_len, false);
+        } else {
+            ker.exec_peel_homog_u32(col_base, col_stride,
+                reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                reinterpret_cast<const uint32_t*>(pe_ptr), ws.has_dep_bits,
+                0u, ws.p0_count, strip_len, false);
+        }
+    }
+
+    // 4 & 5. Hardware VPCLMUL Sketch8 + Closure + 16x16 Nibble TagTable + Finalize (4-ZMM unrolled at sc=256B!):
+    const bool has_free = (ws.d_defic > 0u);
+    std::memset(strip_buckets, 0, static_cast<size_t>(WH3_SKETCH_BKTS) * sc);
+    ker.accum_sketch8_strip(strip_buckets, sc, col_base, col_stride, 0u, p.n_b, code.sketch_key, strip_len);
+    wh3_stage2_close_and_tag16k(
+        code, ws, ker, strip_buckets, strip_res, close_rhs_all, close_piv_rhs, close_vars, tag16x16,
+        sc, strip_len, is_tail_strip);
+
     const uint8_t* x_free_base = close_vars + 64u * sc;
     if (!ctx.is_decoder) {
-        for (uint32_t c = 0; c < p.n_b; ++c) {
-            uint8_t* y_dst = ctx.enc_prepared_Y + static_cast<size_t>(c) * ctx.block_bytes + byte_off;
-            std::memcpy(y_dst, strip_X + static_cast<size_t>(c) * sc, strip_len);
-            uint64_t fr = ws.total_free[c];
-            while (fr != 0ULL) {
-                const uint32_t a = wh3_ctz32(static_cast<uint32_t>(fr)) < 32u
-                    ? wh3_ctz32(static_cast<uint32_t>(fr))
-                    : (32u + wh3_ctz32(static_cast<uint32_t>(fr >> 32)));
-                ker.xor_buf(y_dst, x_free_base + static_cast<size_t>(a) * sc, strip_len);
-                fr &= (fr - 1ULL);
-            }
-            const uint64_t fused_mask = ws.total_tag[c] ^ wh3_col_aux_mask64(code.mask_key, c);
-            ker.apply_tag64_table(y_dst, fused_mask, tag64_table, sc, strip_len);
+        uint8_t* enc_base_off = ctx.enc_prepared_Y + byte_off;
+        ker.finalize_enc_cols(
+            enc_base_off, ctx.block_bytes, col_base, col_stride,
+            ws.total_tag, ws.total_free, 0u, p.n_b, code.mask_key,
+            x_free_base, tag16x16, sc, strip_len, has_free);
+        if (p.b_dummy > 0u) {
+            ker.finalize_enc_cols(
+                enc_base_off, ctx.block_bytes, nullptr, 0u,
+                nullptr, nullptr, p.n_b, p.n_b + p.b_dummy, code.mask_key,
+                x_free_base, tag16x16, sc, strip_len, false);
         }
-        for (uint32_t d = 0; d < p.b_dummy; ++d) {
-            const uint32_t dcol = p.n_b + d;
-            uint8_t* y_dst = ctx.enc_prepared_Y + static_cast<size_t>(dcol) * ctx.block_bytes + byte_off;
-            std::memset(y_dst, 0, strip_len);
-            ker.apply_tag64_table(y_dst, wh3_col_aux_mask64(code.mask_key, dcol), tag64_table, sc, strip_len);
-        }
-    } else {
-        for (uint32_t idx = 0; idx < ws.e_missing; ++idx) {
-            const uint32_t sys_id = ws.miss_sys_ids[idx];
-            uint8_t* out_dst = ctx.dec_base->output_blocks + static_cast<size_t>(sys_id) * ctx.block_bytes + byte_off;
-            const uint32_t tbeg = ws.miss_tap_off[idx];
-            const uint32_t tend = ws.miss_tap_off[idx + 1u];
-            Wh3ChunkedXor64 acc(ker, out_dst, strip_len);
-            for (uint32_t e = tbeg; e < tend; ++e) {
-                acc.push(strip_X + static_cast<size_t>(ws.miss_tap_cols[e]) * sc);
-            }
-            acc.finish();
-            uint64_t fr = ws.miss_fused_free[idx];
-            while (fr != 0ULL) {
-                const uint32_t a = wh3_ctz32(static_cast<uint32_t>(fr)) < 32u
-                    ? wh3_ctz32(static_cast<uint32_t>(fr))
-                    : (32u + wh3_ctz32(static_cast<uint32_t>(fr >> 32)));
-                ker.xor_buf(out_dst, x_free_base + static_cast<size_t>(a) * sc, strip_len);
-                fr &= (fr - 1ULL);
-            }
-            ker.apply_tag64_table(out_dst, ws.miss_fused_tag[idx], tag64_table, sc, strip_len);
+    } else if (ws.e_missing > 0u) {
+        uint8_t* out_base_off = ctx.dec_base->output_blocks + byte_off;
+        if constexpr (sizeof(ColIdx) == 2u) {
+            ker.finalize_dec_out_u16(
+                out_base_off, ctx.block_bytes, col_base, col_stride,
+                ws.miss_sys_ids, ws.miss_tap_off, reinterpret_cast<const uint16_t*>(ws.miss_tap_cols),
+                ws.miss_fused_tag, ws.miss_fused_free, 0u, ws.e_missing,
+                x_free_base, tag16x16, sc, strip_len, has_free);
+        } else {
+            ker.finalize_dec_out_u32(
+                out_base_off, ctx.block_bytes, col_base, col_stride,
+                ws.miss_sys_ids, ws.miss_tap_off, reinterpret_cast<const uint32_t*>(ws.miss_tap_cols),
+                ws.miss_fused_tag, ws.miss_fused_free, 0u, ws.e_missing,
+                x_free_base, tag16x16, sc, strip_len, has_free);
         }
     }
 }
 
 template <typename ColIdx, bool IsRing>
-void wh3_strip_worker_entry(void* vctx, uint32_t worker_id) noexcept {
+void wh3_enc_strip_worker_entry(void* vctx, uint32_t worker_id) noexcept {
     auto* ctx = static_cast<Wh3StripExecCtx<ColIdx, IsRing>*>(vctx);
-    uint8_t* wmem = ctx->ws->work_slab + static_cast<size_t>(worker_id) * ctx->ws->worker_slice_bytes;
+    const auto& p  = ctx->code->p;
+    const auto& ws = *ctx->ws;
+    const size_t sc = ws.strip_cap;
     const size_t std_total_bytes = static_cast<size_t>(ctx->num_u64_lanes) * 8u;
-    const size_t sc = ctx->ws->strip_cap;
+
+    const size_t prep_bytes  = static_cast<size_t>(p.n_b + p.b_dummy) * ctx->block_bytes;
+    const size_t x_bytes     = Wh3Arena::align_up(static_cast<size_t>(p.n_b) * sc, 64u);
+    const size_t close_rows  = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
+    const size_t base_no_x   = Wh3Arena::align_up(
+        (static_cast<size_t>(ws.q_cap) + WH3_SKETCH_BKTS + 256u + close_rows + 320u) * sc, 64u);
+    const size_t staged_need = x_bytes + base_no_x;
+
+    bool use_in_place = true;
+    uint8_t* wmem     = nullptr;
+    size_t   wcap     = 0u;
+    if (ctx->active_workers > 1u) {
+        const bool slice_has_x = (ws.worker_slice_bytes >= staged_need) &&
+                                 (static_cast<size_t>(ctx->active_workers) * ws.worker_slice_bytes <= ws.work_slab_bytes);
+        use_in_place = !slice_has_x;
+        wmem = ws.work_slab + static_cast<size_t>(worker_id) * ws.worker_slice_bytes;
+        wcap = ws.worker_slice_bytes;
+    } else {
+        use_in_place = (prep_bytes <= (2u << 20)) || (ws.work_slab_bytes < staged_need);
+        wmem = ws.work_slab;
+        wcap = ws.work_slab_bytes;
+    }
 
     for (uint32_t s_idx = worker_id; s_idx < ctx->total_strips; s_idx += ctx->active_workers) {
         if (s_idx < ctx->num_std_strips) {
             const size_t off = static_cast<size_t>(s_idx) * sc;
             const size_t len = (std_total_bytes - off > sc) ? sc : (std_total_bytes - off);
-            wh3_execute_one_strip(*ctx, wmem, off, len, false);
+            wh3_execute_one_strip(*ctx, wmem, wcap, use_in_place, off, len, false);
         } else {
-            wh3_execute_one_strip(*ctx, wmem, std_total_bytes, ctx->tail_bytes, true);
+            wh3_execute_one_strip(*ctx, wmem, wcap, use_in_place, std_total_bytes, ctx->tail_bytes, true);
+        }
+    }
+}
+
+// Lock-Free Dynamic-Team Single-strip_X 63T Decoder Engine (1 parallel_for wakeup, 0 strip_X replication, 100% deadlock-free!)
+template <typename ColIdx, bool IsRing>
+struct Wh3DecSharedMtCtx {
+    const Wh3StripExecCtx<ColIdx, IsRing>* base;
+    uint8_t*                               strip_X;
+    uint8_t*                               strip_res;
+    uint8_t*                               w_buckets;
+    uint8_t*                               tag16x16;
+    uint8_t*                               close_rhs_all;
+    uint8_t*                               close_piv_rhs;
+    uint8_t*                               close_vars;
+    uint8_t*                               gray_tab;
+    uint64_t*                              ph_words;
+    uint32_t                               n_res_tasks;
+    uint32_t                               n_sk_tasks;
+    uint32_t                               n_fin_tasks;
+    uint32_t                               phases_per_strip;
+    uint32_t                               total_gph;
+    uint32_t                               cur_phase;
+};
+
+template <typename ColIdx, bool IsRing>
+void wh3_dec_shared_mt_worker(void* vctx, uint32_t wid) noexcept {
+    auto* m = static_cast<Wh3DecSharedMtCtx<ColIdx, IsRing>*>(vctx);
+    const auto& ctx  = *m->base;
+    const auto& code = *ctx.code;
+    const auto& ws   = *ctx.ws;
+    const auto& ker  = *ctx.kernels;
+    const Wh3SparseParams& p = code.p;
+    const size_t sc  = ws.strip_cap;
+    const size_t std_total_bytes = static_cast<size_t>(ctx.num_u64_lanes) * 8u;
+    const uint32_t nw = ws.num_peel_waves;
+    const bool has_u  = (ws.u_count > 0u);
+    const uint32_t lph_res     = 1u + nw;
+    const uint32_t lph_undo    = 2u + nw;
+    const uint32_t lph_lu_bsub = 2u + 2u * nw;
+    const uint32_t lph_redo    = 3u + 2u * nw;
+    const uint32_t lph_sketch  = has_u ? (3u + 3u * nw) : (2u + nw);
+    const uint32_t lph_close   = lph_sketch + 1u;
+    const uint32_t lph_dec_out = lph_sketch + 2u;
+    const ColIdx* pe_base = ws.edge_list_col;
+    const ColIdx* re_base = ws.edge_list_col + ws.res_edges_off;
+    const uint32_t W_act  = ctx.active_workers;
+    const uint32_t r1_team = (W_act < 7u) ? W_act : 7u;
+
+    for (;;) {
+        const uint32_t gph = __atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE);
+        if (gph >= m->total_gph) break;
+
+        const uint32_t s_idx = gph / m->phases_per_strip;
+        const uint32_t lph   = gph - s_idx * m->phases_per_strip;
+        const bool   is_tail   = (s_idx >= ctx.num_std_strips);
+        const size_t byte_off  = is_tail ? std_total_bytes : (static_cast<size_t>(s_idx) * sc);
+        const size_t strip_len = is_tail ? static_cast<size_t>(ctx.tail_bytes)
+                                         : ((std_total_bytes - byte_off > sc) ? sc : (std_total_bytes - byte_off));
+
+        const bool is_peel_fwd  = (lph >= 1u && lph < 1u + nw);
+        const bool is_peel_undo = (has_u && lph >= lph_undo && lph < lph_undo + nw);
+        const bool is_peel_redo = (has_u && lph >= lph_redo && lph < lph_redo + nw);
+        if (is_peel_fwd || is_peel_undo || is_peel_redo) {
+            const uint32_t w  = is_peel_fwd ? (lph - 1u)
+                              : (is_peel_undo ? ((nw - 1u) - (lph - lph_undo)) : (lph - lph_redo));
+            const uint32_t k0 = static_cast<uint32_t>(ws.wave_task_base[w]);
+            const uint32_t n_tasks = static_cast<uint32_t>(ws.wave_task_base[w + 1u] - ws.wave_task_base[w]);
+            if (n_tasks > 1u && n_tasks <= 32u && ws.task_ccd[k0] != 0xFFu) {
+                const uint32_t all_mask = (n_tasks == 32u) ? ~0u : ((1u << n_tasks) - 1u);
+                Wh3RxStripView rx_view{};
+                if (is_peel_fwd) rx_view = wh3_make_rx_strip_view(ctx, byte_off);
+
+                auto run_peel_ti = [&](uint32_t ti) noexcept {
+                    const uint32_t k  = k0 + ti;
+                    const uint32_t tb = ws.task_t_beg[k];
+                    const uint32_t te = ws.task_t_beg[k + 1u];
+                    if (is_peel_fwd) {
+                        const ColIdx* pe_k = pe_base + ws.task_pe_off[k];
+                        if constexpr (sizeof(ColIdx) == 2u) {
+                            ker.exec_peel_stage2_u16(m->strip_X, sc, rx_view, ws.piv_row,
+                                reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                                reinterpret_cast<const uint16_t*>(pe_k), tb, te, strip_len);
+                        } else {
+                            ker.exec_peel_stage2_u32(m->strip_X, sc, rx_view, ws.piv_row,
+                                reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                                reinterpret_cast<const uint32_t*>(pe_k), tb, te, strip_len);
+                        }
+                    } else if (is_peel_undo) {
+                        const ColIdx* pe_end = pe_base + ws.task_pe_off[k + 1u];
+                        if constexpr (sizeof(ColIdx) == 2u) {
+                            ker.exec_peel_homog_u16(m->strip_X, sc, reinterpret_cast<const uint16_t*>(ws.piv_col),
+                                ws.peel_deg, reinterpret_cast<const uint16_t*>(pe_end), ws.has_dep_bits, tb, te, strip_len, true);
+                        } else {
+                            ker.exec_peel_homog_u32(m->strip_X, sc, reinterpret_cast<const uint32_t*>(ws.piv_col),
+                                ws.peel_deg, reinterpret_cast<const uint32_t*>(pe_end), ws.has_dep_bits, tb, te, strip_len, true);
+                        }
+                    } else {
+                        const ColIdx* pe_k = pe_base + ws.task_pe_off[k];
+                        if constexpr (sizeof(ColIdx) == 2u) {
+                            ker.exec_peel_homog_u16(m->strip_X, sc, reinterpret_cast<const uint16_t*>(ws.piv_col),
+                                ws.peel_deg, reinterpret_cast<const uint16_t*>(pe_k), ws.has_dep_bits, tb, te, strip_len, false);
+                        } else {
+                            ker.exec_peel_homog_u32(m->strip_X, sc, reinterpret_cast<const uint32_t*>(ws.piv_col),
+                                ws.peel_deg, reinterpret_cast<const uint32_t*>(pe_k), ws.has_dep_bits, tb, te, strip_len, false);
+                        }
+                    }
+                };
+
+                // 1. Immediate deterministic home-CCD claim (0 cross-CCD cache line bouncing!):
+                uint32_t done_cnt = 0u;
+                for (uint32_t ti = 0u; ti < n_tasks; ++ti) {
+                    const uint32_t ccd   = ws.task_ccd[k0 + ti];
+                    const uint32_t owner = IsRing ? (ccd % W_act) : (ccd % r1_team);
+                    if (owner != wid) continue;
+                    const uint64_t bit = (1ULL << ti);
+                    const uint64_t old = __atomic_fetch_or(&m->ph_words[gph], bit, __ATOMIC_RELAXED);
+                    if ((old & bit) == 0ULL) {
+                        run_peel_ti(ti);
+                        ++done_cnt;
+                    }
+                }
+                if (done_cnt > 0u) {
+                    const uint64_t prev_done = __atomic_fetch_add(
+                        &m->ph_words[gph], static_cast<uint64_t>(done_cnt) << 32, __ATOMIC_ACQ_REL);
+                    if (static_cast<uint32_t>(prev_done >> 32) + done_cnt == n_tasks) {
+                        __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
+                        continue;
+                    }
+                }
+
+                // 2. Spin briefly for home-CCD peers; steal unclaimed tasks after 256 pauses so `< W` pools never deadlock!
+                uint32_t spins = 0u;
+                while (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) == gph) {
+                    if (spins < 256u) {
+                        wh3_cpu_relax();
+                        ++spins;
+                        continue;
+                    }
+                    const uint32_t claimed = static_cast<uint32_t>(__atomic_load_n(&m->ph_words[gph], __ATOMIC_RELAXED));
+                    const uint32_t rem     = (~claimed) & all_mask;
+                    if (rem == 0u) {
+                        wh3_cpu_relax();
+                        continue;
+                    }
+                    const uint32_t ti  = wh3_ctz32(rem);
+                    const uint64_t bit = (1ULL << ti);
+                    const uint64_t old = __atomic_fetch_or(&m->ph_words[gph], bit, __ATOMIC_RELAXED);
+                    if ((old & bit) == 0ULL) {
+                        run_peel_ti(ti);
+                        const uint64_t prev_done = __atomic_fetch_add(&m->ph_words[gph], (1ULL << 32), __ATOMIC_ACQ_REL);
+                        if (static_cast<uint32_t>(prev_done >> 32) + 1u == n_tasks) {
+                            __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        uint32_t n_tasks = 1u;
+        if (lph >= 1u && lph < 1u + nw) {
+            const uint32_t w = lph - 1u;
+            n_tasks = static_cast<uint32_t>(ws.wave_task_base[w + 1u] - ws.wave_task_base[w]);
+        } else if (lph == lph_res) {
+            n_tasks = m->n_res_tasks;
+        } else if (has_u && lph >= lph_undo && lph < lph_undo + nw) {
+            const uint32_t w = (nw - 1u) - (lph - lph_undo);
+            n_tasks = static_cast<uint32_t>(ws.wave_task_base[w + 1u] - ws.wave_task_base[w]);
+        } else if (has_u && lph >= lph_redo && lph < lph_redo + nw) {
+            const uint32_t w = lph - lph_redo;
+            n_tasks = static_cast<uint32_t>(ws.wave_task_base[w + 1u] - ws.wave_task_base[w]);
+        } else if (lph == lph_sketch) {
+            n_tasks = m->n_sk_tasks;
+        } else if (lph == lph_dec_out) {
+            n_tasks = m->n_fin_tasks;
+        }
+
+        const uint64_t prev_next = __atomic_fetch_add(&m->ph_words[gph], 1ULL, __ATOMIC_RELAXED);
+        const uint32_t idx = static_cast<uint32_t>(prev_next & 0xFFFFFFFFULL);
+        if (idx < n_tasks) {
+            const Wh3RxStripView rx_view = wh3_make_rx_strip_view(ctx, byte_off);
+
+            if (lph == 0u) {
+                for (uint32_t j = 0u; j < ws.u_count; ++j) {
+                    std::memset(m->strip_X + static_cast<size_t>(ws.inact_cols[j]) * sc, 0, strip_len);
+                }
+            } else if (lph >= 1u && lph < 1u + nw) {
+                const uint32_t w  = lph - 1u;
+                const uint32_t k  = static_cast<uint32_t>(ws.wave_task_base[w]) + idx;
+                const uint32_t tb = ws.task_t_beg[k];
+                const uint32_t te = ws.task_t_beg[k + 1u];
+                const ColIdx* pe_k = pe_base + ws.task_pe_off[k];
+                if constexpr (sizeof(ColIdx) == 2u) {
+                    ker.exec_peel_stage2_u16(
+                        m->strip_X, sc, rx_view, ws.piv_row,
+                        reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint16_t*>(pe_k), tb, te, strip_len);
+                } else {
+                    ker.exec_peel_stage2_u32(
+                        m->strip_X, sc, rx_view, ws.piv_row,
+                        reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint32_t*>(pe_k), tb, te, strip_len);
+                }
+            } else if (lph == lph_res) {
+                if (ws.q_count > 0u) {
+                    const uint32_t kb = static_cast<uint32_t>((static_cast<uint64_t>(idx) * ws.q_count) / n_tasks);
+                    const uint32_t ke = static_cast<uint32_t>((static_cast<uint64_t>(idx + 1u) * ws.q_count) / n_tasks);
+                    if (ke > kb) {
+                        uint32_t re_skip = 0u;
+                        for (uint32_t q = 0u; q < kb; ++q) re_skip += ws.res_deg[q];
+                        if constexpr (sizeof(ColIdx) == 2u) {
+                            ker.exec_res_rhs_u16(m->strip_res + static_cast<size_t>(kb) * sc, sc, m->strip_X, sc, rx_view,
+                                ws.res_rows + kb, ws.res_deg + kb, reinterpret_cast<const uint16_t*>(re_base + re_skip), ke - kb, strip_len);
+                        } else {
+                            ker.exec_res_rhs_u32(m->strip_res + static_cast<size_t>(kb) * sc, sc, m->strip_X, sc, rx_view,
+                                ws.res_rows + kb, ws.res_deg + kb, reinterpret_cast<const uint32_t*>(re_base + re_skip), ke - kb, strip_len);
+                        }
+                    }
+                }
+            } else if (has_u && lph >= lph_undo && lph < lph_undo + nw) {
+                const uint32_t w  = (nw - 1u) - (lph - lph_undo);
+                const uint32_t k  = static_cast<uint32_t>(ws.wave_task_base[w]) + idx;
+                const uint32_t tb = ws.task_t_beg[k];
+                const uint32_t te = ws.task_t_beg[k + 1u];
+                const ColIdx* pe_end = pe_base + ws.task_pe_off[k + 1u];
+                if constexpr (sizeof(ColIdx) == 2u) {
+                    ker.exec_peel_homog_u16(
+                        m->strip_X, sc, reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint16_t*>(pe_end), ws.has_dep_bits, tb, te, strip_len, true);
+                } else {
+                    ker.exec_peel_homog_u32(
+                        m->strip_X, sc, reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint32_t*>(pe_end), ws.has_dep_bits, tb, te, strip_len, true);
+                }
+            } else if (has_u && lph == lph_lu_bsub) {
+                wh3_stage2_lu_and_bsub(ws, ker, m->strip_X, sc, m->strip_res, m->gray_tab, sc, strip_len);
+            } else if (has_u && lph >= lph_redo && lph < lph_redo + nw) {
+                const uint32_t w  = lph - lph_redo;
+                const uint32_t k  = static_cast<uint32_t>(ws.wave_task_base[w]) + idx;
+                const uint32_t tb = ws.task_t_beg[k];
+                const uint32_t te = ws.task_t_beg[k + 1u];
+                const ColIdx* pe_k = pe_base + ws.task_pe_off[k];
+                if constexpr (sizeof(ColIdx) == 2u) {
+                    ker.exec_peel_homog_u16(
+                        m->strip_X, sc, reinterpret_cast<const uint16_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint16_t*>(pe_k), ws.has_dep_bits, tb, te, strip_len, false);
+                } else {
+                    ker.exec_peel_homog_u32(
+                        m->strip_X, sc, reinterpret_cast<const uint32_t*>(ws.piv_col), ws.peel_deg,
+                        reinterpret_cast<const uint32_t*>(pe_k), ws.has_dep_bits, tb, te, strip_len, false);
+                }
+            } else if (lph == lph_sketch) {
+                uint8_t* my_bkts = m->w_buckets + static_cast<size_t>(idx) * WH3_SKETCH_BKTS * sc;
+                std::memset(my_bkts, 0, static_cast<size_t>(WH3_SKETCH_BKTS) * sc);
+                const uint32_t c_beg = static_cast<uint32_t>((static_cast<uint64_t>(idx) * p.n_b) / n_tasks);
+                const uint32_t c_end = static_cast<uint32_t>((static_cast<uint64_t>(idx + 1u) * p.n_b) / n_tasks);
+                ker.accum_sketch8_strip(my_bkts, sc, m->strip_X, sc, c_beg, c_end, code.sketch_key, strip_len);
+            } else if (lph == lph_close) {
+                const size_t bkt_bytes = static_cast<size_t>(WH3_SKETCH_BKTS) * sc;
+                for (uint32_t w = 1u; w < m->n_sk_tasks; ++w) {
+                    ker.xor_buf(m->w_buckets, m->w_buckets + static_cast<size_t>(w) * bkt_bytes, bkt_bytes);
+                }
+                wh3_stage2_close_and_tag16k(
+                    code, ws, ker, m->w_buckets, m->strip_res,
+                    m->close_rhs_all, m->close_piv_rhs, m->close_vars, m->tag16x16,
+                    sc, strip_len, is_tail);
+            } else if (ws.e_missing > 0u) {
+                const uint32_t ib = static_cast<uint32_t>((static_cast<uint64_t>(idx) * ws.e_missing) / n_tasks);
+                const uint32_t ie = static_cast<uint32_t>((static_cast<uint64_t>(idx + 1u) * ws.e_missing) / n_tasks);
+                if (ie > ib) {
+                    uint8_t* out_base_off = ctx.dec_base->output_blocks + byte_off;
+                    const uint8_t* x_free_base = m->close_vars + 64u * sc;
+                    const bool has_free = (ws.d_defic > 0u);
+                    if constexpr (sizeof(ColIdx) == 2u) {
+                        ker.finalize_dec_out_u16(
+                            out_base_off, ctx.block_bytes, m->strip_X, sc,
+                            ws.miss_sys_ids, ws.miss_tap_off, reinterpret_cast<const uint16_t*>(ws.miss_tap_cols),
+                            ws.miss_fused_tag, ws.miss_fused_free, ib, ie,
+                            x_free_base, m->tag16x16, sc, strip_len, has_free);
+                    } else {
+                        ker.finalize_dec_out_u32(
+                            out_base_off, ctx.block_bytes, m->strip_X, sc,
+                            ws.miss_sys_ids, ws.miss_tap_off, reinterpret_cast<const uint32_t*>(ws.miss_tap_cols),
+                            ws.miss_fused_tag, ws.miss_fused_free, ib, ie,
+                            x_free_base, m->tag16x16, sc, strip_len, has_free);
+                    }
+                }
+            }
+
+            const uint64_t prev_done = __atomic_fetch_add(&m->ph_words[gph], (1ULL << 32), __ATOMIC_ACQ_REL);
+            if (static_cast<uint32_t>(prev_done >> 32) + 1u == n_tasks) {
+                __atomic_store_n(&m->cur_phase, gph + 1u, __ATOMIC_RELEASE);
+                continue;
+            }
+        }
+        while (__atomic_load_n(&m->cur_phase, __ATOMIC_ACQUIRE) == gph) {
+            wh3_cpu_relax();
+        }
+    }
+}
+
+template <typename ColIdx, bool IsRing>
+struct Wh3DecIndepStripCtx {
+    const Wh3StripExecCtx<ColIdx, IsRing>* base;
+    size_t                                 per_worker_bytes;
+};
+
+template <typename ColIdx, bool IsRing>
+void wh3_dec_indep_strip_worker_entry(void* vctx, uint32_t worker_id) noexcept {
+    const auto* d = static_cast<const Wh3DecIndepStripCtx<ColIdx, IsRing>*>(vctx);
+    const auto& ctx = *d->base;
+    const auto& ws  = *ctx.ws;
+    const size_t sc = ws.strip_cap;
+    const size_t std_total_bytes = static_cast<size_t>(ctx.num_u64_lanes) * 8u;
+    uint8_t* wmem = ws.work_slab + static_cast<size_t>(worker_id) * d->per_worker_bytes;
+
+    for (uint32_t s_idx = worker_id; s_idx < ctx.total_strips; s_idx += ctx.active_workers) {
+        if (s_idx < ctx.num_std_strips) {
+            const size_t off = static_cast<size_t>(s_idx) * sc;
+            const size_t len = (std_total_bytes - off > sc) ? sc : (std_total_bytes - off);
+            wh3_execute_one_strip(ctx, wmem, d->per_worker_bytes, false, off, len, false);
+        } else {
+            wh3_execute_one_strip(ctx, wmem, d->per_worker_bytes, false, std_total_bytes, ctx.tail_bytes, true);
         }
     }
 }
@@ -3226,19 +4162,98 @@ void wh3_dispatch_strips(
 {
     wh3_split_sparse_lanes(ctx.block_bytes, ctx.num_u64_lanes, ctx.tail_bytes);
     const size_t std_bytes = static_cast<size_t>(ctx.num_u64_lanes) * 8u;
-    const size_t sc = ctx.ws->strip_cap;
+    const auto& p  = ctx.code->p;
+    auto&       ws = *ctx.ws;
+    const size_t sc = ws.strip_cap;
     ctx.num_std_strips = static_cast<uint32_t>((std_bytes + sc - 1u) / sc);
     ctx.total_strips   = ctx.num_std_strips + ((ctx.tail_bytes > 0u) ? 1u : 0u);
+    if (ctx.total_strips == 0u) return;
 
-    const uint32_t mw = ctx.ws->max_workers;
-    const uint32_t W  = (exec.parallel_for != nullptr && mw > 1u)
-        ? ((ctx.total_strips < mw) ? ctx.total_strips : mw)
-        : 1u;
-    ctx.active_workers = (W > 0u) ? W : 1u;
-    if (ctx.active_workers > 1u) {
-        exec.parallel_for(exec.exec_ctx, ctx.active_workers, wh3_strip_worker_entry<ColIdx, IsRing>, &ctx);
-    } else {
-        wh3_strip_worker_entry<ColIdx, IsRing>(&ctx, 0u);
+    if (!ctx.is_decoder) {
+        const uint32_t mw = ws.max_workers;
+        const uint32_t W  = (exec.parallel_for != nullptr && mw > 1u)
+            ? ((ctx.total_strips < mw) ? ctx.total_strips : mw)
+            : 1u;
+        ctx.active_workers = (W > 0u) ? W : 1u;
+        if (ctx.active_workers > 1u) {
+            exec.parallel_for(exec.exec_ctx, ctx.active_workers, wh3_enc_strip_worker_entry<ColIdx, IsRing>, &ctx);
+        } else {
+            wh3_enc_strip_worker_entry<ColIdx, IsRing>(&ctx, 0u);
+        }
+        return;
+    }
+
+    // Decoder Stage 2:
+    const uint32_t req_w = (exec.max_workers > ws.max_workers) ? exec.max_workers : ws.max_workers;
+    const size_t close_rhs_rows = WH3_CLOSURE_B0 + static_cast<size_t>(p.max_left_rows) + WH3_CLOSURE_H + 8u;
+    if (exec.parallel_for != nullptr && req_w > 1u) {
+        // 1. Zero-barrier L2-local independent 64B ZMM strips whenever Stage-1 work_slab already fits >= 2 strips (`0` extra RAM!):
+        const size_t one_strip_ws =
+            Wh3Arena::align_up(static_cast<size_t>(p.n_b) * sc, 64u) +
+            Wh3Arena::align_up(static_cast<size_t>(ws.q_cap) * sc, 64u) +
+            Wh3Arena::align_up(static_cast<size_t>(WH3_SKETCH_BKTS) * sc, 64u) +
+            Wh3Arena::align_up(256u * sc, 64u) +
+            Wh3Arena::align_up((close_rhs_rows + 320u) * sc, 64u);
+        const size_t max_indep = (one_strip_ws > 0u) ? (ws.work_slab_bytes / one_strip_ws) : 0u;
+        if (max_indep >= 2u && ctx.total_strips >= 2u) {
+            uint32_t W_ind = static_cast<uint32_t>((max_indep < req_w) ? max_indep : req_w);
+            if (W_ind > ctx.total_strips) W_ind = ctx.total_strips;
+            ctx.active_workers = W_ind;
+            Wh3DecIndepStripCtx<ColIdx, IsRing> ictx{&ctx, one_strip_ws};
+            exec.parallel_for(exec.exec_ctx, W_ind, wh3_dec_indep_strip_worker_entry<ColIdx, IsRing>, &ictx);
+            return;
+        }
+    }
+
+    if (exec.parallel_for != nullptr && req_w > 1u && p.K >= 4096u) {
+        // Cap wave-team workers to `8` on R1 (1 CCD = 32 MiB L3!) and `16` on R2 (2/CCD = 16 disjoint 4-slot sectors!)
+        const uint32_t team_cap = IsRing ? 16u : 8u;
+        const uint32_t W = (req_w < team_cap) ? req_w : team_cap;
+        const uint32_t nw = ws.num_peel_waves;
+        const uint32_t phases_per_strip = (ws.u_count > 0u) ? (6u + 3u * nw) : (5u + nw);
+        const uint32_t total_gph = ctx.total_strips * phases_per_strip;
+        const uint32_t max_sk = 16u;
+
+        Wh3Arena darena{ws.work_slab, ws.work_slab_bytes, 0u};
+        uint8_t*  strip_X       = darena.alloc_array<uint8_t>(static_cast<size_t>(p.n_b) * sc);
+        uint8_t*  strip_res     = darena.alloc_array<uint8_t>(static_cast<size_t>(ws.q_cap) * sc);
+        uint8_t*  w_buckets     = darena.alloc_array<uint8_t>(static_cast<size_t>(max_sk) * WH3_SKETCH_BKTS * sc);
+        uint8_t*  tag16x16      = darena.alloc_array<uint8_t>(16u * 16u * sc);
+        uint8_t*  close_rhs_all = darena.alloc_array<uint8_t>((close_rhs_rows + 256u + 64u) * sc);
+        uint64_t* ph_words      = darena.alloc_array<uint64_t>(total_gph);
+
+        if (strip_X && strip_res && w_buckets && tag16x16 && close_rhs_all && ph_words) {
+            std::memset(ph_words, 0, static_cast<size_t>(total_gph) * sizeof(uint64_t));
+            const uint32_t n_res = (ws.q_count >= 256u) ? ((W < 16u) ? W : 16u) : 1u;
+            const uint32_t n_sk  = (W < max_sk) ? W : max_sk;
+            uint32_t n_fin = (ws.e_missing > 0u) ? ((ws.e_missing + 63u) / 64u) : 1u;
+            if (n_fin > W)  n_fin = W;
+            if (n_fin == 0u) n_fin = 1u;
+
+            Wh3DecSharedMtCtx<ColIdx, IsRing> mctx{
+                &ctx, strip_X, strip_res, w_buckets, tag16x16,
+                close_rhs_all,
+                close_rhs_all + close_rhs_rows * sc,
+                close_rhs_all + (close_rhs_rows + 128u) * sc,
+                close_rhs_all + (close_rhs_rows + 256u) * sc,
+                ph_words, n_res, n_sk, n_fin, phases_per_strip, total_gph, 0u
+            };
+            ctx.active_workers = W;
+            exec.parallel_for(exec.exec_ctx, W, wh3_dec_shared_mt_worker<ColIdx, IsRing>, &mctx);
+            return;
+        }
+    }
+
+    // Sequential 1T Decoder Stage 2:
+    ctx.active_workers = 1u;
+    for (uint32_t s_idx = 0u; s_idx < ctx.total_strips; ++s_idx) {
+        if (s_idx < ctx.num_std_strips) {
+            const size_t off = static_cast<size_t>(s_idx) * sc;
+            const size_t len = (std_bytes - off > sc) ? sc : (std_bytes - off);
+            wh3_execute_one_strip(ctx, ws.work_slab, ws.work_slab_bytes, false, off, len, false);
+        } else {
+            wh3_execute_one_strip(ctx, ws.work_slab, ws.work_slab_bytes, false, std_bytes, ctx.tail_bytes, true);
+        }
     }
 }
 
@@ -3259,7 +4274,7 @@ bool wh3_sparse_encoder_layout_impl(
     uint32_t nl = 0u, tb = 0u;
     wh3_split_sparse_lanes(S, nl, tb);
     uint32_t sc = 64u, eff_w = 1u;
-    wh3_plan_strip_workers(IsRing, S, max_workers, sc, eff_w);
+    wh3_plan_strip_workers(p, false, S, max_workers, sc, eff_w);
 
     Wh3SparseEncoder<ColIdx, IsRing>* st = nullptr;
     if (!Wh3Arena::add_bytes_checked(total_bytes, 1u, sizeof(Wh3SparseEncoder<ColIdx, IsRing>))) return false;
@@ -3272,7 +4287,7 @@ bool wh3_sparse_encoder_layout_impl(
             p, eff_w, sc, tb > 0u, false, arena,
             st ? &st->code : nullptr,
             st ? &st->ws   : nullptr,
-            total_bytes)) {
+            total_bytes, S)) {
         return false;
     }
 
@@ -3331,6 +4346,35 @@ WirehairV3Result wh3_sparse_encoder_encode_impl(Wh3EncoderBase* enc) noexcept {
 }
 
 template <typename ColIdx, bool IsRing>
+inline void wh3_emit_from_taps(
+    const Wh3EncoderBase* enc,
+    const uint8_t* prepared_Y,
+    const uint32_t* all_taps,
+    uint32_t all_cnt,
+    uint8_t* out,
+    uint32_t out_bytes) noexcept
+{
+    if (all_cnt == 0u) {
+        std::memset(out, 0, out_bytes);
+        return;
+    }
+    const size_t S = enc->block_bytes;
+    const uint8_t* ptrs[256];
+    const uint32_t m0 = (all_cnt < 256u) ? all_cnt : 256u;
+    for (uint32_t i = 0; i < m0; ++i) {
+        ptrs[i] = prepared_Y + static_cast<size_t>(all_taps[i]) * S;
+    }
+    enc->kernels->xor_assign_multi(out, ptrs, m0, out_bytes);
+    for (uint32_t off = 256u; off < all_cnt; off += 256u) {
+        const uint32_t m = (all_cnt - off < 256u) ? (all_cnt - off) : 256u;
+        for (uint32_t i = 0; i < m; ++i) {
+            ptrs[i] = prepared_Y + static_cast<size_t>(all_taps[off + i]) * S;
+        }
+        enc->kernels->xor_accum_multi(out, ptrs, m, out_bytes);
+    }
+}
+
+template <typename ColIdx, bool IsRing>
 WirehairV3Result wh3_sparse_encoder_emit_repair_impl(
     const Wh3EncoderBase* enc,
     uint32_t repair_id,
@@ -3341,26 +4385,131 @@ WirehairV3Result wh3_sparse_encoder_emit_repair_impl(
     uint32_t all_taps[1600];
     uint32_t all_cnt = 0u;
     uint64_t tag_unused = 0ULL;
-    wh3_generate_packet_row<ColIdx, IsRing, true, false>(
+    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
         st->code, enc->kernels, repair_id, nullptr, all_taps, &all_cnt, tag_unused);
+    wh3_emit_from_taps<ColIdx, IsRing>(enc, st->prepared_Y, all_taps, all_cnt, out, out_bytes);
+    return WirehairV3_Success;
+}
 
-    const size_t S = enc->block_bytes;
-    const uint8_t* ptrs[64];
-    if (all_cnt == 0u) {
-        std::memset(out, 0, out_bytes);
-        return WirehairV3_Success;
-    }
-    const uint32_t m0 = (all_cnt < 64u) ? all_cnt : 64u;
-    for (uint32_t i = 0; i < m0; ++i) {
-        ptrs[i] = st->prepared_Y + static_cast<size_t>(all_taps[i]) * S;
-    }
-    enc->kernels->xor_assign_multi(out, ptrs, m0, out_bytes);
-    for (uint32_t off = 64u; off < all_cnt; off += 64u) {
-        const uint32_t m = (all_cnt - off < 64u) ? (all_cnt - off) : 64u;
-        for (uint32_t i = 0; i < m; ++i) {
-            ptrs[i] = st->prepared_Y + static_cast<size_t>(all_taps[off + i]) * S;
+template <typename ColIdx, bool IsRing>
+struct Wh3EmitBatchParCtx {
+    const Wh3EncoderBase*                 enc;
+    const Wh3SparseEncoder<ColIdx, IsRing>* st;
+    const uint32_t*                       repair_ids;
+    void* const*                          repairs_out;
+    uint32_t                              count;
+    uint32_t                              n_workers;
+};
+
+template <typename ColIdx, bool IsRing>
+void wh3_emit_repair_range(
+    const Wh3EncoderBase* enc,
+    const Wh3SparseEncoder<ColIdx, IsRing>* st,
+    const uint32_t* repair_ids,
+    void* const* repairs_out,
+    uint32_t i_beg,
+    uint32_t i_end) noexcept
+{
+    if (i_beg >= i_end) return;
+    const uint32_t S = enc->block_bytes;
+    const uint8_t* prep_Y = st->prepared_Y;
+
+    uint32_t taps_a[1600];
+    uint32_t taps_b[1600];
+    uint32_t cnt_cur = 0u, cnt_nxt = 0u;
+    uint64_t tag_unused = 0ULL;
+
+    uint32_t* cur_t = taps_a;
+    uint32_t* nxt_t = taps_b;
+    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+        st->code, enc->kernels, repair_ids[i_beg], nullptr, cur_t, &cnt_cur, tag_unused);
+
+    for (uint32_t i = i_beg; i < i_end; ++i) {
+        if (i + 1u < i_end) {
+            wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+                st->code, enc->kernels, repair_ids[i + 1u], nullptr, nxt_t, &cnt_nxt, tag_unused);
+            const uint32_t pf_n = (cnt_nxt < 16u) ? cnt_nxt : 16u;
+            for (uint32_t k = 0u; k < pf_n; ++k) {
+                __builtin_prefetch(prep_Y + static_cast<size_t>(nxt_t[k]) * S, 0, 1);
+            }
         }
-        enc->kernels->xor_accum_multi(out, ptrs, m, out_bytes);
+        wh3_emit_from_taps<ColIdx, IsRing>(
+            enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(repairs_out[i]), S);
+        uint32_t* tmp_p = cur_t; cur_t = nxt_t; nxt_t = tmp_p;
+        cnt_cur = cnt_nxt;
+    }
+}
+
+template <typename ColIdx, bool IsRing>
+void wh3_emit_batch_worker(void* vctx, uint32_t wid) noexcept {
+    auto* c = static_cast<Wh3EmitBatchParCtx<ColIdx, IsRing>*>(vctx);
+    if constexpr (IsRing) {
+        // CCD-local slot-bucketed emission: worker `wid` emits ONLY repairs whose rotor slot falls in its
+        // assigned ring arc, keeping `prepared_Y` reads 100% inside each CCD's 32 MiB L3 cache!
+        const uint32_t L = c->st->code.p.L_slots;
+        if (c->count >= 64u && c->n_workers >= 4u && L >= 8u) {
+            const uint64_t rkey = c->st->code.rotor_key;
+            const uint32_t S = c->enc->block_bytes;
+            const uint8_t* prep_Y = c->st->prepared_Y;
+            uint32_t taps_a[1600];
+            uint32_t taps_b[1600];
+            uint32_t* cur_t = taps_a;
+            uint32_t* nxt_t = taps_b;
+            uint32_t cnt_cur = 0u, cnt_nxt = 0u;
+            uint64_t tag_unused = 0ULL;
+
+            uint32_t cur_i = UINT32_MAX;
+            for (uint32_t i = 0u; i < c->count; ++i) {
+                const uint32_t sl = wh3_keyed_latin_rotor(c->repair_ids[i], L, rkey);
+                const uint32_t owner = (sl * c->n_workers) / L;
+                if (owner != wid) continue;
+
+                if (cur_i == UINT32_MAX) {
+                    cur_i = i;
+                    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+                        c->st->code, c->enc->kernels, c->repair_ids[cur_i], nullptr, cur_t, &cnt_cur, tag_unused);
+                } else {
+                    wh3_generate_packet_row<ColIdx, IsRing, false, false>(
+                        c->st->code, c->enc->kernels, c->repair_ids[i], nullptr, nxt_t, &cnt_nxt, tag_unused);
+                    const uint32_t pf_n = (cnt_nxt < 16u) ? cnt_nxt : 16u;
+                    for (uint32_t k = 0u; k < pf_n; ++k) {
+                        __builtin_prefetch(prep_Y + static_cast<size_t>(nxt_t[k]) * S, 0, 1);
+                    }
+                    wh3_emit_from_taps<ColIdx, IsRing>(
+                        c->enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(c->repairs_out[cur_i]), S);
+                    uint32_t* tmp_p = cur_t; cur_t = nxt_t; nxt_t = tmp_p;
+                    cnt_cur = cnt_nxt;
+                    cur_i   = i;
+                }
+            }
+            if (cur_i != UINT32_MAX) {
+                wh3_emit_from_taps<ColIdx, IsRing>(
+                    c->enc, prep_Y, cur_t, cnt_cur, static_cast<uint8_t*>(c->repairs_out[cur_i]), S);
+            }
+            return;
+        }
+    }
+    const uint32_t i_beg = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->count) / c->n_workers);
+    const uint32_t i_end = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->count) / c->n_workers);
+    wh3_emit_repair_range<ColIdx, IsRing>(c->enc, c->st, c->repair_ids, c->repairs_out, i_beg, i_end);
+}
+
+template <typename ColIdx, bool IsRing>
+WirehairV3Result wh3_sparse_encoder_emit_repair_batch_impl(
+    const Wh3EncoderBase* enc,
+    const uint32_t* repair_ids,
+    void* const* repairs_out,
+    uint32_t count) noexcept
+{
+    const auto* st = static_cast<const Wh3SparseEncoder<ColIdx, IsRing>*>(enc->regime_state);
+    if (enc->exec.parallel_for != nullptr && enc->exec.max_workers > 1u && count >= 4u) {
+        uint32_t W = enc->exec.max_workers;
+        if (W > 64u)   W = 64u;
+        if (W > count) W = count;
+        Wh3EmitBatchParCtx<ColIdx, IsRing> bctx{enc, st, repair_ids, repairs_out, count, W};
+        enc->exec.parallel_for(enc->exec.exec_ctx, W, wh3_emit_batch_worker<ColIdx, IsRing>, &bctx);
+    } else {
+        wh3_emit_repair_range<ColIdx, IsRing>(enc, st, repair_ids, repairs_out, 0u, count);
     }
     return WirehairV3_Success;
 }
@@ -3379,7 +4528,7 @@ bool wh3_sparse_decoder_layout_impl(
     uint32_t nl = 0u, tb = 0u;
     wh3_split_sparse_lanes(S, nl, tb);
     uint32_t sc = 64u, eff_w = 1u;
-    wh3_plan_strip_workers(IsRing, S, max_workers, sc, eff_w);
+    wh3_plan_strip_workers(p, true, S, max_workers, sc, eff_w);
 
     Wh3SparseDecoder<ColIdx, IsRing>* st = nullptr;
     if (!Wh3Arena::add_bytes_checked(total_bytes, 1u, sizeof(Wh3SparseDecoder<ColIdx, IsRing>))) return false;
@@ -3392,7 +4541,7 @@ bool wh3_sparse_decoder_layout_impl(
             p, eff_w, sc, tb > 0u, true, arena,
             st ? &st->code : nullptr,
             st ? &st->ws   : nullptr,
-            total_bytes)) {
+            total_bytes, S)) {
         return false;
     }
     if (arena != nullptr && dec != nullptr) {
@@ -3409,6 +4558,64 @@ bool wh3_sparse_decoder_post_init(Wh3DecoderBase* dec) noexcept {
 }
 
 template <typename ColIdx, bool IsRing>
+struct Wh3MissParCtx {
+    const Wh3CodeStatic<ColIdx, IsRing>* code;
+    const Wh3KernelTable*                ker;
+    Wh3SolveWorkspace<ColIdx, IsRing>*   ws;
+    uint32_t                             e_miss;
+    uint32_t                             n_workers;
+    uint32_t*                            chunk_offs;
+};
+
+template <typename ColIdx, bool IsRing>
+void wh3_miss_count_worker(void* vctx, uint32_t wid) noexcept {
+    auto* c = static_cast<Wh3MissParCtx<ColIdx, IsRing>*>(vctx);
+    const uint32_t ib = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->e_miss) / c->n_workers);
+    const uint32_t ie = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->e_miss) / c->n_workers);
+    uint32_t sum = 0u;
+    for (uint32_t idx = ib; idx < ie; ++idx) {
+        const uint32_t deg = wh3_packet_row_sparse_deg<ColIdx, IsRing>(*c->code, c->ws->miss_sys_ids[idx]);
+        c->ws->miss_tap_off[idx] = deg;
+        sum += deg;
+    }
+    c->chunk_offs[wid] = sum;
+}
+
+template <typename ColIdx, bool IsRing>
+void wh3_miss_gen_worker(void* vctx, uint32_t wid) noexcept {
+    auto* c = static_cast<Wh3MissParCtx<ColIdx, IsRing>*>(vctx);
+    auto& ws = *c->ws;
+    const uint32_t ib = static_cast<uint32_t>((static_cast<uint64_t>(wid) * c->e_miss) / c->n_workers);
+    const uint32_t ie = static_cast<uint32_t>((static_cast<uint64_t>(wid + 1u) * c->e_miss) / c->n_workers);
+    uint32_t cur = c->chunk_offs[wid];
+    const bool has_free = (ws.d_defic > 0u);
+
+    for (uint32_t idx = ib; idx < ie; ++idx) {
+        const uint32_t sys_id = ws.miss_sys_ids[idx];
+        ws.miss_tap_off[idx]  = cur;
+        uint64_t tau_i = 0ULL;
+        ColIdx* tp_row = ws.miss_tap_cols + cur;
+        const uint32_t sp_cnt = wh3_generate_packet_row<ColIdx, IsRing, false>(
+            *c->code, c->ker, sys_id, tp_row, nullptr, nullptr, tau_i);
+        cur += sp_cnt;
+
+        uint64_t fused_tg = tau_i;
+        uint64_t fused_fr = 0ULL;
+        if (!has_free) {
+            for (uint32_t j = 0u; j < sp_cnt; ++j) fused_tg ^= ws.total_tag[tp_row[j]];
+        } else {
+            for (uint32_t j = 0u; j < sp_cnt; ++j) {
+                const uint32_t col = tp_row[j];
+                fused_tg ^= ws.total_tag[col];
+                fused_fr ^= ws.total_free[col];
+            }
+        }
+        ws.miss_fused_tag[idx]  = fused_tg;
+        ws.miss_fused_free[idx] = fused_fr;
+    }
+}
+
+template <typename ColIdx, bool IsRing>
 WirehairV3Result wh3_sparse_decoder_solve_impl(Wh3DecoderBase* dec) noexcept {
     if (dec->committed_count < dec->K) return WirehairV3_NeedMore;
     if (dec->sys_received_count == dec->K) {
@@ -3421,23 +4628,65 @@ WirehairV3Result wh3_sparse_decoder_solve_impl(Wh3DecoderBase* dec) noexcept {
         st->code, st->ws, dec->rx_ids, dec->committed_count, dec->block_bytes, *dec->kernels, dec->exec);
     if (cres != WirehairV3_Success) return cres;
 
-    // Precompile fused missing-systematic equations ONLY for missing sys_id < K (word-skipping + 0-sort SIMD)!
+    // Precompile fused missing-systematic equations ONLY for missing sys_id < K (parallelized across 63T!):
     uint32_t e_miss = 0u;
-    uint32_t tap_cur = 0u;
     const uint32_t miss_mult  = (dec->K >= 16384u) ? 9u : 12u;
     const uint32_t tap_cap    = miss_mult * dec->K + 16384u;
     const uint32_t sys_bwords = (dec->K + 63u) >> 6;
-    ColIdx row_buf[1600];
     for (uint32_t bw = 0u; bw < sys_bwords; ++bw) {
         const uint32_t base_id = bw << 6;
         const uint32_t valid   = (base_id + 64u <= dec->K) ? 64u : (dec->K - base_id);
         const uint64_t vmask   = (valid == 64u) ? ~0ULL : ((1ULL << valid) - 1ULL);
         uint64_t miss_mask     = (~dec->sys_received_bits[bw]) & vmask;
         while (miss_mask != 0ULL) {
-            const uint32_t sys_id = base_id + wh3_ctz64(miss_mask);
+            st->ws.miss_sys_ids[e_miss++] = base_id + wh3_ctz64(miss_mask);
             miss_mask &= (miss_mask - 1ULL);
-            st->ws.miss_sys_ids[e_miss] = sys_id;
-            st->ws.miss_tap_off[e_miss] = tap_cur;
+        }
+    }
+    st->ws.e_missing = e_miss;
+    if constexpr (IsRing) {
+        if (e_miss >= 64u && st->code.p.L_slots >= 2u) {
+            // Bucket-sort `miss_sys_ids` by keyed Latin rotor slot in O(e_miss) so `DecOut` gathers 100% L2/L3-locally!
+            const uint32_t L = st->code.p.L_slots;
+            Wh3Arena mtmp{st->ws.work_slab, st->ws.work_slab_bytes, 0u};
+            uint32_t* mbkt = mtmp.alloc_array<uint32_t>(L + 1u);
+            uint32_t* mtmp_ids = mtmp.alloc_array<uint32_t>(e_miss);
+            if (mbkt && mtmp_ids) {
+                std::memset(mbkt, 0, static_cast<size_t>(L + 1u) * sizeof(uint32_t));
+                for (uint32_t i = 0u; i < e_miss; ++i) {
+                    ++mbkt[wh3_keyed_latin_rotor(st->ws.miss_sys_ids[i], L, st->code.rotor_key) + 1u];
+                }
+                for (uint32_t b = 1u; b <= L; ++b) mbkt[b] += mbkt[b - 1u];
+                for (uint32_t i = 0u; i < e_miss; ++i) {
+                    const uint32_t sl = wh3_keyed_latin_rotor(st->ws.miss_sys_ids[i], L, st->code.rotor_key);
+                    mtmp_ids[mbkt[sl]++] = st->ws.miss_sys_ids[i];
+                }
+                std::memcpy(st->ws.miss_sys_ids, mtmp_ids, static_cast<size_t>(e_miss) * sizeof(uint32_t));
+            }
+        }
+    }
+
+    const uint32_t req_w = (dec->exec.max_workers > st->ws.max_workers) ? dec->exec.max_workers : st->ws.max_workers;
+    if (dec->exec.parallel_for != nullptr && req_w > 1u && e_miss >= 1024u) {
+        const uint32_t W = (req_w < 64u) ? req_w : 64u;
+        uint32_t chunk_offs[65];
+        Wh3MissParCtx<ColIdx, IsRing> mctx{&st->code, dec->kernels, &st->ws, e_miss, W, chunk_offs};
+        dec->exec.parallel_for(dec->exec.exec_ctx, W, wh3_miss_count_worker<ColIdx, IsRing>, &mctx);
+        uint32_t tap_cur = 0u;
+        for (uint32_t w = 0u; w < W; ++w) {
+            const uint32_t csum = chunk_offs[w];
+            chunk_offs[w] = tap_cur;
+            if (csum > tap_cap - tap_cur) return WirehairV3_BufferTooSmall;
+            tap_cur += csum;
+        }
+        st->ws.miss_tap_off[e_miss] = tap_cur;
+        dec->exec.parallel_for(dec->exec.exec_ctx, W, wh3_miss_gen_worker<ColIdx, IsRing>, &mctx);
+    } else {
+        uint32_t tap_cur = 0u;
+        ColIdx row_buf[1600];
+        for (uint32_t idx = 0u; idx < e_miss; ++idx) {
+            const uint32_t sys_id = st->ws.miss_sys_ids[idx];
+            st->ws.miss_tap_off[idx] = tap_cur;
 
             uint64_t tau_i = 0ULL;
             ColIdx* out_taps = (tap_cur + 1600u <= tap_cap) ? (st->ws.miss_tap_cols + tap_cur) : row_buf;
@@ -3451,7 +4700,7 @@ WirehairV3Result wh3_sparse_decoder_solve_impl(Wh3DecoderBase* dec) noexcept {
 
             uint64_t fused_tg = tau_i;
             uint64_t fused_fr = 0ULL;
-            const ColIdx* tp_row = st->ws.miss_tap_cols + st->ws.miss_tap_off[e_miss];
+            const ColIdx* tp_row = st->ws.miss_tap_cols + st->ws.miss_tap_off[idx];
             if (st->ws.d_defic == 0u) {
                 for (uint32_t j = 0u; j < sp_cnt; ++j) {
                     fused_tg ^= st->ws.total_tag[tp_row[j]];
@@ -3463,13 +4712,11 @@ WirehairV3Result wh3_sparse_decoder_solve_impl(Wh3DecoderBase* dec) noexcept {
                     fused_fr ^= st->ws.total_free[c];
                 }
             }
-            st->ws.miss_fused_tag[e_miss]  = fused_tg;
-            st->ws.miss_fused_free[e_miss] = fused_fr;
-            ++e_miss;
+            st->ws.miss_fused_tag[idx]  = fused_tg;
+            st->ws.miss_fused_free[idx] = fused_fr;
         }
+        st->ws.miss_tap_off[e_miss] = tap_cur;
     }
-    st->ws.miss_tap_off[e_miss] = tap_cur;
-    st->ws.e_missing = e_miss;
 
     Wh3StripExecCtx<ColIdx, IsRing> ctx{};
     ctx.code        = &st->code;

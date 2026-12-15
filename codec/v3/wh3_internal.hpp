@@ -596,6 +596,7 @@ WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept;
 bool wh3_r1_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r1_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r1_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
+WirehairV3Result wh3_r1_encoder_emit_repair_batch(const Wh3EncoderBase* enc, const uint32_t* repair_ids, void* const* repairs_out, uint32_t count) noexcept;
 
 bool wh3_r1_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r1_decoder_solve(Wh3DecoderBase* dec) noexcept;
@@ -604,6 +605,7 @@ WirehairV3Result wh3_r1_decoder_solve(Wh3DecoderBase* dec) noexcept;
 bool wh3_r2_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r2_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r2_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
+WirehairV3Result wh3_r2_encoder_emit_repair_batch(const Wh3EncoderBase* enc, const uint32_t* repair_ids, void* const* repairs_out, uint32_t count) noexcept;
 
 bool wh3_r2_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r2_decoder_solve(Wh3DecoderBase* dec) noexcept;

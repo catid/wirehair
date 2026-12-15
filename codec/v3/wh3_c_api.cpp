@@ -684,13 +684,10 @@ WirehairV3Result wirehair_v3_encoder_emit_repair_batch(
     if (enc->regime == WirehairV3Regime_R0_Cauchy) {
         return wh3_r0_encoder_emit_repair_batch(enc, repair_ids, repairs_out, count);
     }
-
-    for (uint32_t i = 0; i < count; ++i) {
-        const WirehairV3Result r = wirehair_v3_encoder_emit_repair(
-            encoder, repair_ids[i], repairs_out[i], each_output_capacity, nullptr);
-        if (r != WirehairV3_Success) return r;
+    if (enc->regime == WirehairV3Regime_R1_Flat) {
+        return wh3_r1_encoder_emit_repair_batch(enc, repair_ids, repairs_out, count);
     }
-    return WirehairV3_Success;
+    return wh3_r2_encoder_emit_repair_batch(enc, repair_ids, repairs_out, count);
 }
 
 WirehairV3Result wirehair_v3_decoder_requirements(
