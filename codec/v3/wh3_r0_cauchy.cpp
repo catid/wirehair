@@ -477,21 +477,16 @@ void r0_small_e_strip_worker(void* vctx, uint32_t worker_id) noexcept {
 bool wh3_r0_encoder_layout(
     uint32_t /*K*/,
     uint32_t S,
-    Wh3Arena* arena,
-    Wh3EncoderBase* enc,
-    size_t& total_bytes) noexcept
+    Wh3LayoutPlanner& plan,
+    Wh3EncoderBase* enc) noexcept
 {
     R0EncoderState* st = nullptr;
-    if (!Wh3Arena::add_bytes_checked(total_bytes, 1u, sizeof(R0EncoderState))) return false;
-    if (arena != nullptr) {
-        st = arena->alloc_array<R0EncoderState>(1u);
-        if (!st) return false;
-    }
-    if (!Wh3Arena::add_bytes_checked(total_bytes, S, 1u)) return false;
-    if (arena != nullptr) {
-        st->pad_last = arena->alloc_array<uint8_t>(S);
-        if (!st->pad_last) return false;
-        enc->regime_state = st;
+    if (!plan.alloc(&st, 1u, WH3_PH_ALL)) return false;
+    uint8_t* pad = nullptr;
+    if (!plan.alloc(&pad, S, WH3_PH_ALL)) return false;
+    if (st != nullptr) {
+        st->pad_last = pad;
+        if (enc != nullptr) enc->regime_state = st;
     }
     return true;
 }
@@ -623,27 +618,20 @@ bool wh3_r0_decoder_layout(
     uint32_t /*S*/,
     uint32_t /*max_extra*/,
     uint32_t /*max_workers*/,
-    Wh3Arena* arena,
-    Wh3DecoderBase* dec,
-    size_t& total_bytes) noexcept
+    Wh3LayoutPlanner& plan,
+    Wh3DecoderBase* dec) noexcept
 {
-    // Worker-count-independent field-sized R0 arena (`1T == 63T`, <= 33.2 KiB / 1.369x at K=64, S=1408!):
+    // Worker-count-independent field-sized R0 arena (`1T == 63T`, <= 32 KiB / 1.355x at K=64, S=1408!):
     R0DecoderState* st = nullptr;
-    if (!Wh3Arena::add_bytes_checked(total_bytes, 1u, sizeof(R0DecoderState))) return false;
-    if (arena != nullptr) {
-        st = arena->alloc_array<R0DecoderState>(1u);
-        if (!st) return false;
-    }
+    if (!plan.alloc(&st, 1u, WH3_PH_P1 | WH3_PH_S2)) return false;
 
-    // Pack all 9 per-column metadata arrays contiguously in decreasing alignment order (8B -> 4B -> 2B):
     const size_t meta_bytes = Wh3Arena::align_up(
         2u * static_cast<size_t>(K) * sizeof(void*) +
         3u * static_cast<size_t>(K) * sizeof(uint32_t) +
         4u * static_cast<size_t>(K) * sizeof(uint16_t), 64u);
-    if (!Wh3Arena::add_bytes_checked(total_bytes, meta_bytes, 1u)) return false;
-    if (arena != nullptr) {
-        auto* mp = arena->alloc_array<uint8_t>(meta_bytes);
-        if (!mp) return false;
+    uint8_t* mp = nullptr;
+    if (!plan.alloc(&mp, meta_bytes, WH3_PH_S2)) return false;
+    if (st != nullptr && mp != nullptr) {
         size_t cur = 0u;
         st->all_src_ptrs  = reinterpret_cast<const uint8_t**>(mp + cur); cur += static_cast<size_t>(K) * sizeof(void*);
         st->miss_dst_ptrs = reinterpret_cast<uint8_t**>(mp + cur);       cur += static_cast<size_t>(K) * sizeof(void*);
@@ -656,20 +644,17 @@ bool wh3_r0_decoder_layout(
         st->rep_slots     = reinterpret_cast<uint16_t*>(mp + cur);
     }
 
-    // Compact merged Cauchy matrix & S-TAIL scratch:
-    //   - Holds full untiled GF8 `M_merged[e*K] + C_surv[e*n_surv]` (5,120 B at K=64 -> 6,144 B cap!)
-    //   - Also >= `3 * K * sizeof(Wh3U128)` (3,072 B at K=64; 13,776 B at K=287) for rank-1 S-TAIL!
     const size_t kk = static_cast<size_t>(K) * K;
     size_t mat_bytes = kk + (kk >> 2) + 1024u;
     const size_t min_tail_bytes = 3u * static_cast<size_t>(K) * sizeof(Wh3U128);
     if (mat_bytes < min_tail_bytes) mat_bytes = min_tail_bytes;
     mat_bytes = Wh3Arena::align_up(mat_bytes, 64u);
 
-    if (!Wh3Arena::add_bytes_checked(total_bytes, mat_bytes, 1u)) return false;
-    if (arena != nullptr) {
-        st->mat_scratch       = arena->alloc_array<uint8_t>(mat_bytes);
+    uint8_t* ms = nullptr;
+    if (!plan.alloc(&ms, mat_bytes, WH3_PH_S2)) return false;
+    if (st != nullptr) {
+        st->mat_scratch       = ms;
         st->mat_scratch_bytes = mat_bytes;
-        if (!st->mat_scratch) return false;
         if (dec != nullptr) dec->regime_state = st;
     }
     return true;
@@ -698,11 +683,12 @@ WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept {
     }
     if (dec->displaced_count > 0u) {
         for (uint32_t r = 0; r < dec->committed_count; ++r) {
-            const uint32_t pid = dec->rx_ids[r];
-            if (pid < K && dec->rx_slots[r] != pid) {
+            const uint32_t pid   = dec->rx_ids[r];
+            const uint32_t rslot = dec->get_rx_slot(r);
+            if (pid < K && rslot != pid) {
                 for (uint32_t s = 0; s < n_surv; ++s) {
                     if (st->surv_ids[s] == pid) {
-                        st->surv_slots[s] = static_cast<uint16_t>(dec->rx_slots[r]);
+                        st->surv_slots[s] = static_cast<uint16_t>(rslot);
                         break;
                     }
                 }
@@ -716,7 +702,7 @@ WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept {
         const uint32_t pid = dec->rx_ids[r];
         if (pid >= K) {
             st->rep_ids[n_rep]   = pid;
-            st->rep_slots[n_rep] = static_cast<uint16_t>(dec->rx_slots[r]);
+            st->rep_slots[n_rep] = static_cast<uint16_t>(dec->get_rx_slot(r));
             if (pid > max_lbl) max_lbl = pid;
             ++n_rep;
         }

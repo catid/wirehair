@@ -71,15 +71,8 @@ struct PersistentPool {
         cpu_set_t avail;
         CPU_ZERO(&avail);
         if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
-            // Interleave physical cores across 8-core CCDs (0, 8, 16, ..., 56, 1, 9, ...) so 8..22-worker
-            // teams get full 8-CCD L3 capacity (8 x 32 MiB = 256 MiB) and full memory-channel bandwidth:
-            for (int lane = 0; lane < 8; ++lane) {
-                for (int ccd = 0; ccd < 8; ++ccd) {
-                    const int c = ccd * 8 + lane;
-                    if (c < CPU_SETSIZE && CPU_ISSET(c, &avail)) pin_cpus.push_back(c);
-                }
-            }
-            for (int c = 64; c < CPU_SETSIZE; ++c) {
+            // Pin physical cores in natural hardware CCD order (0..7 = CCD 0, 8..15 = CCD 1, ...) before SMT:
+            for (int c = 0; c < CPU_SETSIZE; ++c) {
                 if (CPU_ISSET(c, &avail)) pin_cpus.push_back(c);
             }
         }

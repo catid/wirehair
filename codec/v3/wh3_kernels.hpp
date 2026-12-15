@@ -384,7 +384,8 @@ inline constexpr uint64_t wh3_cube8_sketch48(uint32_t col, uint64_t sketch_key) 
 
 // Zero-allocation strided received-packet strip view (unified across Encoder & Decoder, 0 B scratch!)
 struct Wh3RxStripView {
-    const uint32_t* rx_slots;     // nullptr on Encoder, dec->rx_slots on Decoder
+    const uint32_t* rx_slots;     // nullptr on Encoder or 16-bit pool, dec->rx_slots32 on R2 Decoder
+    const uint16_t* rx_slots16;   // non-null when pool_cap < 65535 (R0 & R1 Decoder)
     const uint8_t*  main_base;    // already offset by +byte_off
     const uint8_t*  alt_base;     // already offset by +byte_off (last block on Encoder, extra_blocks on Decoder)
     size_t          block_stride; // block_bytes (S)
@@ -392,6 +393,12 @@ struct Wh3RxStripView {
     uint32_t        n_rx;
 
     inline const uint8_t* ptr(uint32_t r) const noexcept {
+        if (rx_slots16 != nullptr) {
+            const uint32_t slot = rx_slots16[r];
+            return (slot < k_split)
+                ? (main_base + static_cast<size_t>(slot) * block_stride)
+                : (alt_base  + static_cast<size_t>(slot - k_split) * block_stride);
+        }
         if (rx_slots == nullptr) {
             return (r < k_split) ? (main_base + static_cast<size_t>(r) * block_stride) : alt_base;
         }
