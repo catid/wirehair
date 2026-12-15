@@ -50,31 +50,37 @@ void scalar_xor_assign_multi(
         std::memcpy(dst, srcs[0], len);
         return;
     }
-    const uint8_t* s0 = srcs[0];
-    const uint8_t* s1 = srcs[1];
     size_t i = 0;
-    if (count == 5u) {
-        const uint8_t* s2 = srcs[2];
-        const uint8_t* s3 = srcs[3];
-        const uint8_t* s4 = srcs[4];
-        for (; i + 8 <= len; i += 8) {
-            uint64_t v = (load_u64(s0 + i) ^ load_u64(s1 + i)) ^
-                         (load_u64(s2 + i) ^ load_u64(s3 + i)) ^ load_u64(s4 + i);
-            store_u64(dst + i, v);
+    for (; i + 32 <= len; i += 32) {
+        uint64_t a0 = load_u64(srcs[0] + i +  0);
+        uint64_t a1 = load_u64(srcs[0] + i +  8);
+        uint64_t a2 = load_u64(srcs[0] + i + 16);
+        uint64_t a3 = load_u64(srcs[0] + i + 24);
+        for (uint32_t k = 1u; k < count; ++k) {
+            const uint8_t* sk = srcs[k] + i;
+            a0 ^= load_u64(sk +  0);
+            a1 ^= load_u64(sk +  8);
+            a2 ^= load_u64(sk + 16);
+            a3 ^= load_u64(sk + 24);
         }
-        for (; i < len; ++i) {
-            dst[i] = static_cast<uint8_t>((s0[i] ^ s1[i]) ^ (s2[i] ^ s3[i]) ^ s4[i]);
-        }
-        return;
+        store_u64(dst + i +  0, a0);
+        store_u64(dst + i +  8, a1);
+        store_u64(dst + i + 16, a2);
+        store_u64(dst + i + 24, a3);
     }
     for (; i + 8 <= len; i += 8) {
-        store_u64(dst + i, load_u64(s0 + i) ^ load_u64(s1 + i));
+        uint64_t a0 = load_u64(srcs[0] + i);
+        for (uint32_t k = 1u; k < count; ++k) {
+            a0 ^= load_u64(srcs[k] + i);
+        }
+        store_u64(dst + i, a0);
     }
     for (; i < len; ++i) {
-        dst[i] = static_cast<uint8_t>(s0[i] ^ s1[i]);
-    }
-    for (uint32_t k = 2u; k < count; ++k) {
-        scalar_xor_buf(dst, srcs[k], len);
+        uint8_t a0 = srcs[0][i];
+        for (uint32_t k = 1u; k < count; ++k) {
+            a0 ^= srcs[k][i];
+        }
+        dst[i] = a0;
     }
 }
 
@@ -84,22 +90,52 @@ void scalar_xor_accum_multi(
     uint32_t count,
     size_t len) noexcept
 {
-    for (uint32_t k = 0u; k < count; ++k) {
-        scalar_xor_buf(dst, srcs[k], len);
+    if (count == 0u) return;
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t a0 = load_u64(dst + i +  0);
+        uint64_t a1 = load_u64(dst + i +  8);
+        uint64_t a2 = load_u64(dst + i + 16);
+        uint64_t a3 = load_u64(dst + i + 24);
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint8_t* sk = srcs[k] + i;
+            a0 ^= load_u64(sk +  0);
+            a1 ^= load_u64(sk +  8);
+            a2 ^= load_u64(sk + 16);
+            a3 ^= load_u64(sk + 24);
+        }
+        store_u64(dst + i +  0, a0);
+        store_u64(dst + i +  8, a1);
+        store_u64(dst + i + 16, a2);
+        store_u64(dst + i + 24, a3);
+    }
+    for (; i + 8 <= len; i += 8) {
+        uint64_t a0 = load_u64(dst + i);
+        for (uint32_t k = 0u; k < count; ++k) {
+            a0 ^= load_u64(srcs[k] + i);
+        }
+        store_u64(dst + i, a0);
+    }
+    for (; i < len; ++i) {
+        uint8_t a0 = dst[i];
+        for (uint32_t k = 0u; k < count; ++k) {
+            a0 ^= srcs[k][i];
+        }
+        dst[i] = a0;
     }
 }
 
 void scalar_build_tag64_table(
-    uint8_t* table_8x256,
+    uint8_t* table_16x16,
     const uint8_t* aux64,
     size_t strip_stride,
     size_t strip_len) noexcept
 {
-    for (uint32_t b = 0; b < 8u; ++b) {
-        uint8_t* bank = table_8x256 + (static_cast<size_t>(b) * 256u * strip_stride);
+    for (uint32_t nb = 0; nb < 16u; ++nb) {
+        uint8_t* bank = table_16x16 + (static_cast<size_t>(nb) * 16u * strip_stride);
         std::memset(bank, 0, strip_len);
-        for (uint32_t bit = 0; bit < 8u; ++bit) {
-            const uint8_t* src = aux64 + (static_cast<size_t>(b * 8u + bit) * strip_stride);
+        for (uint32_t bit = 0; bit < 4u; ++bit) {
+            const uint8_t* src = aux64 + (static_cast<size_t>(nb * 4u + bit) * strip_stride);
             const uint32_t step = 1u << bit;
             std::memcpy(bank + step * strip_stride, src, strip_len);
             for (uint32_t m = 1u; m < step; ++m) {
@@ -120,15 +156,15 @@ void scalar_build_tag64_table(
 void scalar_apply_tag64_table(
     uint8_t* dst,
     uint64_t mask64,
-    const uint8_t* table_8x256,
+    const uint8_t* table_16x16,
     size_t strip_stride,
     size_t strip_len) noexcept
 {
     if (mask64 == 0ULL) return;
-    for (uint32_t b = 0; b < 8u; ++b) {
-        const uint32_t idx = static_cast<uint32_t>((mask64 >> (8u * b)) & 0xFFULL);
+    for (uint32_t nb = 0; nb < 16u; ++nb) {
+        const uint32_t idx = static_cast<uint32_t>((mask64 >> (4u * nb)) & 0xFULL);
         if (idx != 0u) {
-            const uint8_t* row = table_8x256 + (static_cast<size_t>(b * 256u + idx) * strip_stride);
+            const uint8_t* row = table_16x16 + (static_cast<size_t>(nb * 16u + idx) * strip_stride);
             scalar_xor_buf(dst, row, strip_len);
         }
     }
@@ -446,6 +482,7 @@ void scalar_propagate_peel_64b_tmpl(
     const ColIdx* piv_col,
     const uint16_t* peel_deg,
     const ColIdx* peel_edges,
+    const uint64_t* has_dep_bits,
     uint32_t t_start,
     uint32_t p0_count,
     const uint16_t* res_deg,
@@ -460,6 +497,10 @@ void scalar_propagate_peel_64b_tmpl(
     const ColIdx* ep = peel_edges;
     for (uint32_t t = t_start; t < p0_count; ++t) {
         const uint32_t d = peel_deg[t];
+        if (has_dep_bits != nullptr && ((has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) == 0ULL) {
+            ep += d;
+            continue;
+        }
         uint64_t a0=0, a1=0, a2=0, a3=0, a4=0, a5=0, a6=0, a7=0;
         for (uint32_t i = 0; i < d; ++i) {
             const uint64_t* sp = s64 + static_cast<size_t>(ep[i]) * 8u;
@@ -485,11 +526,276 @@ void scalar_propagate_peel_64b_tmpl(
     }
 }
 
-void scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
-    scalar_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+void scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, const uint64_t* hd, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    scalar_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, hd, ts, p0, rd, re, qc, wb, bw, wo, wc);
 }
-void scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
-    scalar_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+void scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, const uint64_t* hd, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    scalar_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, hd, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+
+inline uint32_t scalar_ctz64_nz(uint64_t x) noexcept {
+    uint32_t n = 0u;
+    if ((x & 0xFFFFFFFFULL) == 0ULL) { n += 32u; x >>= 32; }
+    if ((x & 0x0000FFFFULL) == 0ULL) { n += 16u; x >>= 16; }
+    if ((x & 0x000000FFULL) == 0ULL) { n +=  8u; x >>=  8; }
+    if ((x & 0x0000000FULL) == 0ULL) { n +=  4u; x >>=  4; }
+    if ((x & 0x00000003ULL) == 0ULL) { n +=  2u; x >>=  2; }
+    if ((x & 0x00000001ULL) == 0ULL) { n +=  1u; }
+    return n;
+}
+
+template <typename ColIdx>
+void scalar_exec_peel_stage2_tmpl(
+    uint8_t* col_base,
+    size_t col_stride,
+    const Wh3RxStripView& rx_view,
+    const uint32_t* piv_row,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges,
+    uint32_t t_start,
+    uint32_t t_end,
+    size_t strip_len) noexcept
+{
+    const ColIdx* ep = peel_edges;
+    for (uint32_t t = t_start; t < t_end; ++t) {
+        const uint32_t r = piv_row[t];
+        const uint32_t d = peel_deg[t];
+        uint8_t* dst = col_base + static_cast<size_t>(piv_col[t]) * col_stride;
+        if (r < rx_view.n_rx) {
+            std::memcpy(dst, rx_view.ptr(r), strip_len);
+        } else {
+            std::memset(dst, 0, strip_len);
+        }
+        for (uint32_t k = 0u; k < d; ++k) {
+            scalar_xor_buf(dst, col_base + static_cast<size_t>(ep[k]) * col_stride, strip_len);
+        }
+        ep += d;
+    }
+}
+
+void scalar_exec_peel_stage2_u16(uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* pr, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t te, size_t sl) noexcept {
+    scalar_exec_peel_stage2_tmpl<uint16_t>(cb, cs, rv, pr, pc, pd, pe, ts, te, sl);
+}
+void scalar_exec_peel_stage2_u32(uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* pr, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t te, size_t sl) noexcept {
+    scalar_exec_peel_stage2_tmpl<uint32_t>(cb, cs, rv, pr, pc, pd, pe, ts, te, sl);
+}
+
+template <typename ColIdx>
+void scalar_exec_res_rhs_tmpl(
+    uint8_t* strip_res,
+    size_t res_stride,
+    const uint8_t* col_base,
+    size_t col_stride,
+    const Wh3RxStripView& rx_view,
+    const uint32_t* res_rows,
+    const uint16_t* res_deg,
+    const ColIdx* res_edges,
+    uint32_t q_count,
+    size_t strip_len) noexcept
+{
+    const ColIdx* rp = res_edges;
+    for (uint32_t k = 0u; k < q_count; ++k) {
+        const uint32_t r = res_rows[k];
+        const uint32_t d = res_deg[k];
+        uint8_t* dst = strip_res + static_cast<size_t>(k) * res_stride;
+        if (r < rx_view.n_rx) {
+            std::memcpy(dst, rx_view.ptr(r), strip_len);
+        } else {
+            std::memset(dst, 0, strip_len);
+        }
+        for (uint32_t j = 0u; j < d; ++j) {
+            scalar_xor_buf(dst, col_base + static_cast<size_t>(rp[j]) * col_stride, strip_len);
+        }
+        rp += d;
+    }
+}
+
+void scalar_exec_res_rhs_u16(uint8_t* sr, size_t rs, const uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* rr, const uint16_t* rd, const uint16_t* re, uint32_t qc, size_t sl) noexcept {
+    scalar_exec_res_rhs_tmpl<uint16_t>(sr, rs, cb, cs, rv, rr, rd, re, qc, sl);
+}
+void scalar_exec_res_rhs_u32(uint8_t* sr, size_t rs, const uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* rr, const uint16_t* rd, const uint32_t* re, uint32_t qc, size_t sl) noexcept {
+    scalar_exec_res_rhs_tmpl<uint32_t>(sr, rs, cb, cs, rv, rr, rd, re, qc, sl);
+}
+
+void scalar_accum_sketch8_strip(
+    uint8_t* strip_buckets,
+    size_t bkt_stride,
+    const uint8_t* col_base,
+    size_t col_stride,
+    uint32_t c_beg,
+    uint32_t c_end,
+    uint64_t sketch_key,
+    size_t strip_len) noexcept
+{
+    for (uint32_t c = c_beg; c < c_end; ++c) {
+        const uint64_t h48 = wh3_cube8_sketch48(c, sketch_key);
+        const uint8_t* sp  = col_base + static_cast<size_t>(c) * col_stride;
+        for (uint32_t bk = 0u; bk < 8u; ++bk) {
+            const uint32_t idx = bk * 64u + static_cast<uint32_t>((h48 >> (6u * bk)) & 63ULL);
+            scalar_xor_buf(strip_buckets + static_cast<size_t>(idx) * bkt_stride, sp, strip_len);
+        }
+    }
+}
+
+void scalar_finalize_enc_cols(
+    uint8_t* enc_col_base,
+    size_t block_bytes,
+    const uint8_t* src_col_base,
+    size_t src_col_stride,
+    const uint64_t* total_tag,
+    const uint64_t* total_free,
+    uint32_t c_beg,
+    uint32_t c_end,
+    uint64_t mask_key,
+    const uint8_t* x_free_base,
+    const uint8_t* tag_table_16x16,
+    size_t sc,
+    size_t strip_len,
+    bool has_free) noexcept
+{
+    for (uint32_t c = c_beg; c < c_end; ++c) {
+        uint8_t* dst = enc_col_base + static_cast<size_t>(c) * block_bytes;
+        if (total_tag == nullptr) {
+            std::memset(dst, 0, strip_len);
+            scalar_apply_tag64_table(dst, wh3_col_aux_mask64(mask_key, c), tag_table_16x16, sc, strip_len);
+            continue;
+        }
+        const uint8_t* src = src_col_base + static_cast<size_t>(c) * src_col_stride;
+        if (dst != src) {
+            std::memcpy(dst, src, strip_len);
+        }
+        if (has_free) {
+            uint64_t fr = total_free[c];
+            while (fr != 0ULL) {
+                const uint32_t a = scalar_ctz64_nz(fr);
+                scalar_xor_buf(dst, x_free_base + static_cast<size_t>(a) * sc, strip_len);
+                fr &= (fr - 1ULL);
+            }
+        }
+        const uint64_t fused = total_tag[c] ^ wh3_col_aux_mask64(mask_key, c);
+        scalar_apply_tag64_table(dst, fused, tag_table_16x16, sc, strip_len);
+    }
+}
+
+template <typename ColIdx>
+void scalar_finalize_dec_out_tmpl(
+    uint8_t* out_blocks_base,
+    size_t block_bytes,
+    const uint8_t* col_base,
+    size_t col_stride,
+    const uint32_t* miss_sys_ids,
+    const uint32_t* miss_tap_off,
+    const ColIdx* miss_tap_cols,
+    const uint64_t* miss_fused_tag,
+    const uint64_t* miss_fused_free,
+    uint32_t idx_beg,
+    uint32_t idx_end,
+    const uint8_t* x_free_base,
+    const uint8_t* tag_table_16x16,
+    size_t sc,
+    size_t strip_len,
+    bool has_free) noexcept
+{
+    for (uint32_t idx = idx_beg; idx < idx_end; ++idx) {
+        uint8_t* dst = out_blocks_base + static_cast<size_t>(miss_sys_ids[idx]) * block_bytes;
+        const uint32_t tbeg = miss_tap_off[idx];
+        const uint32_t tend = miss_tap_off[idx + 1u];
+        if (tbeg < tend) {
+            std::memcpy(dst, col_base + static_cast<size_t>(miss_tap_cols[tbeg]) * col_stride, strip_len);
+            for (uint32_t e = tbeg + 1u; e < tend; ++e) {
+                scalar_xor_buf(dst, col_base + static_cast<size_t>(miss_tap_cols[e]) * col_stride, strip_len);
+            }
+        } else {
+            std::memset(dst, 0, strip_len);
+        }
+        if (has_free) {
+            uint64_t fr = miss_fused_free[idx];
+            while (fr != 0ULL) {
+                const uint32_t a = scalar_ctz64_nz(fr);
+                scalar_xor_buf(dst, x_free_base + static_cast<size_t>(a) * sc, strip_len);
+                fr &= (fr - 1ULL);
+            }
+        }
+        scalar_apply_tag64_table(dst, miss_fused_tag[idx], tag_table_16x16, sc, strip_len);
+    }
+}
+
+void scalar_finalize_dec_out_u16(uint8_t* ob, size_t bb, const uint8_t* cb, size_t cs, const uint32_t* msi, const uint32_t* mto, const uint16_t* mtc, const uint64_t* mft, const uint64_t* mff, uint32_t ib, uint32_t ie, const uint8_t* xfb, const uint8_t* tt, size_t sc, size_t sl, bool hf) noexcept {
+    scalar_finalize_dec_out_tmpl<uint16_t>(ob, bb, cb, cs, msi, mto, mtc, mft, mff, ib, ie, xfb, tt, sc, sl, hf);
+}
+void scalar_finalize_dec_out_u32(uint8_t* ob, size_t bb, const uint8_t* cb, size_t cs, const uint32_t* msi, const uint32_t* mto, const uint32_t* mtc, const uint64_t* mft, const uint64_t* mff, uint32_t ib, uint32_t ie, const uint8_t* xfb, const uint8_t* tt, size_t sc, size_t sl, bool hf) noexcept {
+    scalar_finalize_dec_out_tmpl<uint32_t>(ob, bb, cb, cs, msi, mto, mtc, mft, mff, ib, ie, xfb, tt, sc, sl, hf);
+}
+
+template <typename ColIdx>
+void scalar_exec_peel_homog_tmpl(
+    uint8_t* col_base,
+    size_t col_stride,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges_anchor,
+    const uint64_t* has_dep_bits,
+    uint32_t t_start,
+    uint32_t t_end,
+    size_t strip_len,
+    bool reverse) noexcept
+{
+    const ColIdx* ep = peel_edges_anchor;
+    if (reverse) {
+        for (uint32_t t = t_end; t > t_start; ) {
+            --t;
+            const uint32_t d = peel_deg[t];
+            ep -= d;
+            if (has_dep_bits != nullptr && ((has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) == 0ULL) continue;
+            uint8_t* dst = col_base + static_cast<size_t>(piv_col[t]) * col_stride;
+            for (uint32_t k = 0u; k < d; ++k) {
+                scalar_xor_buf(dst, col_base + static_cast<size_t>(ep[k]) * col_stride, strip_len);
+            }
+        }
+    } else {
+        for (uint32_t t = t_start; t < t_end; ++t) {
+            const uint32_t d = peel_deg[t];
+            if (has_dep_bits == nullptr || ((has_dep_bits[t >> 6] >> (t & 63u)) & 1ULL) != 0ULL) {
+                uint8_t* dst = col_base + static_cast<size_t>(piv_col[t]) * col_stride;
+                for (uint32_t k = 0u; k < d; ++k) {
+                    scalar_xor_buf(dst, col_base + static_cast<size_t>(ep[k]) * col_stride, strip_len);
+                }
+            }
+            ep += d;
+        }
+    }
+}
+
+void scalar_exec_peel_homog_u16(uint8_t* cb, size_t cs, const uint16_t* pc, const uint16_t* pd, const uint16_t* pa, const uint64_t* hd, uint32_t ts, uint32_t te, size_t sl, bool rev) noexcept {
+    scalar_exec_peel_homog_tmpl<uint16_t>(cb, cs, pc, pd, pa, hd, ts, te, sl, rev);
+}
+void scalar_exec_peel_homog_u32(uint8_t* cb, size_t cs, const uint32_t* pc, const uint16_t* pd, const uint32_t* pa, const uint64_t* hd, uint32_t ts, uint32_t te, size_t sl, bool rev) noexcept {
+    scalar_exec_peel_homog_tmpl<uint32_t>(cb, cs, pc, pd, pa, hd, ts, te, sl, rev);
+}
+
+void scalar_exec_m4ri_targets(
+    uint8_t* dst_rows,
+    size_t dst_stride,
+    const uint8_t* src_base,
+    size_t src_stride,
+    const uint32_t* ops,
+    uint32_t n_ops,
+    size_t strip_len,
+    bool single_src) noexcept
+{
+    if (single_src) {
+        for (uint32_t i = 0u; i < n_ops; ++i) {
+            scalar_xor_buf(dst_rows + static_cast<size_t>(ops[i] >> 6) * dst_stride, src_base, strip_len);
+        }
+    } else {
+        for (uint32_t i = 0u; i < n_ops; ++i) {
+            const uint32_t op = ops[i];
+            scalar_xor_buf(dst_rows + static_cast<size_t>(op >> 6) * dst_stride,
+                           src_base + static_cast<size_t>(op & 63u) * src_stride,
+                           strip_len);
+        }
+    }
 }
 
 constexpr Wh3KernelTable kScalarTable = {
@@ -515,7 +821,18 @@ constexpr Wh3KernelTable kScalarTable = {
     scalar_xor_aux_masks_u32,
     scalar_accum_sketch8_tags,
     scalar_propagate_peel_64b_u16,
-    scalar_propagate_peel_64b_u32
+    scalar_propagate_peel_64b_u32,
+    scalar_exec_peel_stage2_u16,
+    scalar_exec_peel_stage2_u32,
+    scalar_exec_res_rhs_u16,
+    scalar_exec_res_rhs_u32,
+    scalar_accum_sketch8_strip,
+    scalar_finalize_enc_cols,
+    scalar_finalize_dec_out_u16,
+    scalar_finalize_dec_out_u32,
+    scalar_exec_peel_homog_u16,
+    scalar_exec_peel_homog_u32,
+    scalar_exec_m4ri_targets
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -615,8 +932,19 @@ void wh3_scalar_fpe_bijection_batch(uint64_t* oy, const uint64_t* ix, const uint
 uint64_t wh3_scalar_xor_aux_masks_u16(const uint16_t* c, uint32_t n, uint64_t mk) noexcept { return scalar_xor_aux_masks_u16(c, n, mk); }
 uint64_t wh3_scalar_xor_aux_masks_u32(const uint32_t* c, uint32_t n, uint64_t mk) noexcept { return scalar_xor_aux_masks_u32(c, n, mk); }
 void wh3_scalar_accum_sketch8_tags(uint64_t* bt, uint64_t* bf, const uint64_t* tt, const uint64_t* tf, uint32_t cb, uint32_t ce, uint64_t sk, bool hf) noexcept { scalar_accum_sketch8_tags(bt, bf, tt, tf, cb, ce, sk, hf); }
-void wh3_scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u16(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
-void wh3_scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u32(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
+void wh3_scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, const uint64_t* hd, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u16(sb, pc, pd, pe, hd, ts, p0, rd, re, qc, wb, bw, wo, wc); }
+void wh3_scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, const uint64_t* hd, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u32(sb, pc, pd, pe, hd, ts, p0, rd, re, qc, wb, bw, wo, wc); }
+void wh3_scalar_exec_peel_stage2_u16(uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* pr, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t te, size_t sl) noexcept { scalar_exec_peel_stage2_u16(cb, cs, rv, pr, pc, pd, pe, ts, te, sl); }
+void wh3_scalar_exec_peel_stage2_u32(uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* pr, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t te, size_t sl) noexcept { scalar_exec_peel_stage2_u32(cb, cs, rv, pr, pc, pd, pe, ts, te, sl); }
+void wh3_scalar_exec_res_rhs_u16(uint8_t* sr, size_t rs, const uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* rr, const uint16_t* rd, const uint16_t* re, uint32_t qc, size_t sl) noexcept { scalar_exec_res_rhs_u16(sr, rs, cb, cs, rv, rr, rd, re, qc, sl); }
+void wh3_scalar_exec_res_rhs_u32(uint8_t* sr, size_t rs, const uint8_t* cb, size_t cs, const Wh3RxStripView& rv, const uint32_t* rr, const uint16_t* rd, const uint32_t* re, uint32_t qc, size_t sl) noexcept { scalar_exec_res_rhs_u32(sr, rs, cb, cs, rv, rr, rd, re, qc, sl); }
+void wh3_scalar_accum_sketch8_strip(uint8_t* sb, size_t bs, const uint8_t* cb, size_t cs, uint32_t c0, uint32_t c1, uint64_t sk, size_t sl) noexcept { scalar_accum_sketch8_strip(sb, bs, cb, cs, c0, c1, sk, sl); }
+void wh3_scalar_finalize_enc_cols(uint8_t* eb, size_t bb, const uint8_t* sb, size_t ss, const uint64_t* tt, const uint64_t* tf, uint32_t c0, uint32_t c1, uint64_t mk, const uint8_t* xf, const uint8_t* tab, size_t sc, size_t sl, bool hf) noexcept { scalar_finalize_enc_cols(eb, bb, sb, ss, tt, tf, c0, c1, mk, xf, tab, sc, sl, hf); }
+void wh3_scalar_finalize_dec_out_u16(uint8_t* ob, size_t bb, const uint8_t* cb, size_t cs, const uint32_t* msi, const uint32_t* mto, const uint16_t* mtc, const uint64_t* mft, const uint64_t* mff, uint32_t ib, uint32_t ie, const uint8_t* xfb, const uint8_t* tt, size_t sc, size_t sl, bool hf) noexcept { scalar_finalize_dec_out_u16(ob, bb, cb, cs, msi, mto, mtc, mft, mff, ib, ie, xfb, tt, sc, sl, hf); }
+void wh3_scalar_finalize_dec_out_u32(uint8_t* ob, size_t bb, const uint8_t* cb, size_t cs, const uint32_t* msi, const uint32_t* mto, const uint32_t* mtc, const uint64_t* mft, const uint64_t* mff, uint32_t ib, uint32_t ie, const uint8_t* xfb, const uint8_t* tt, size_t sc, size_t sl, bool hf) noexcept { scalar_finalize_dec_out_u32(ob, bb, cb, cs, msi, mto, mtc, mft, mff, ib, ie, xfb, tt, sc, sl, hf); }
+void wh3_scalar_exec_peel_homog_u16(uint8_t* cb, size_t cs, const uint16_t* pc, const uint16_t* pd, const uint16_t* pa, const uint64_t* hd, uint32_t ts, uint32_t te, size_t sl, bool rev) noexcept { scalar_exec_peel_homog_u16(cb, cs, pc, pd, pa, hd, ts, te, sl, rev); }
+void wh3_scalar_exec_peel_homog_u32(uint8_t* cb, size_t cs, const uint32_t* pc, const uint16_t* pd, const uint32_t* pa, const uint64_t* hd, uint32_t ts, uint32_t te, size_t sl, bool rev) noexcept { scalar_exec_peel_homog_u32(cb, cs, pc, pd, pa, hd, ts, te, sl, rev); }
+void wh3_scalar_exec_m4ri_targets(uint8_t* dr, size_t ds, const uint8_t* sb, size_t ss, const uint32_t* ops, uint32_t n, size_t sl, bool s1) noexcept { scalar_exec_m4ri_targets(dr, ds, sb, ss, ops, n, sl, s1); }
 
 const Wh3KernelTable& wh3_kernels_scalar() noexcept {
     return kScalarTable;

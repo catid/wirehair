@@ -382,6 +382,26 @@ inline constexpr uint64_t wh3_cube8_sketch48(uint32_t col, uint64_t sketch_key) 
 // Multi-ISA Dispatch Table (Isolated Per-TU Implementations)
 // ============================================================================
 
+// Zero-allocation strided received-packet strip view (unified across Encoder & Decoder, 0 B scratch!)
+struct Wh3RxStripView {
+    const uint32_t* rx_slots;     // nullptr on Encoder, dec->rx_slots on Decoder
+    const uint8_t*  main_base;    // already offset by +byte_off
+    const uint8_t*  alt_base;     // already offset by +byte_off (last block on Encoder, extra_blocks on Decoder)
+    size_t          block_stride; // block_bytes (S)
+    uint32_t        k_split;      // K - 1 on Encoder, K on Decoder
+    uint32_t        n_rx;
+
+    inline const uint8_t* ptr(uint32_t r) const noexcept {
+        if (rx_slots == nullptr) {
+            return (r < k_split) ? (main_base + static_cast<size_t>(r) * block_stride) : alt_base;
+        }
+        const uint32_t slot = rx_slots[r];
+        return (slot < k_split)
+            ? (main_base + static_cast<size_t>(slot) * block_stride)
+            : (alt_base  + static_cast<size_t>(slot - k_split) * block_stride);
+    }
+};
+
 struct Wh3KernelTable {
     const char*           name;
     WirehairV3IsaOverride isa_id;
@@ -403,18 +423,18 @@ struct Wh3KernelTable {
         uint32_t count,
         size_t len) noexcept;
 
-    // Prebuild 8 x 256 subset XOR table from 64 auxiliary strips of stride `strip_stride`
+    // Prebuild 16 x 16 (4-bit nibble, 16 KiB L1D at 64B!) subset XOR table from 64 auxiliary strips of stride `strip_stride`
     void (*build_tag64_table)(
-        uint8_t* table_8x256,
+        uint8_t* table_16x16,
         const uint8_t* aux64,
         size_t strip_stride,
         size_t strip_len) noexcept;
 
-    // dst[0..strip_len-1] ^= sum_{b=0..7} table_8x256[(b*256 + byte_b(mask64)) * strip_stride]
+    // dst[0..strip_len-1] ^= sum_{nb=0..15} table_16x16[(nb*16 + nibble_nb(mask64)) * strip_stride]
     void (*apply_tag64_table)(
         uint8_t* dst,
         uint64_t mask64,
-        const uint8_t* table_8x256,
+        const uint8_t* table_16x16,
         size_t strip_stride,
         size_t strip_len) noexcept;
 
@@ -524,6 +544,7 @@ struct Wh3KernelTable {
         const uint16_t* piv_col,
         const uint16_t* peel_deg,
         const uint16_t* peel_edges,
+        const uint64_t* has_dep_bits,
         uint32_t t_start,
         uint32_t p0_count,
         const uint16_t* res_deg,
@@ -539,6 +560,7 @@ struct Wh3KernelTable {
         const uint32_t* piv_col,
         const uint16_t* peel_deg,
         const uint32_t* peel_edges,
+        const uint64_t* has_dep_bits,
         uint32_t t_start,
         uint32_t p0_count,
         const uint16_t* res_deg,
@@ -548,6 +570,153 @@ struct Wh3KernelTable {
         uint32_t bwords,
         uint32_t w_off,
         uint32_t w_cnt) noexcept;
+
+    // Stage-2 whole-pass compiled super-strip executors (supports 256B, 128B, 64B, and arbitrary S-TAIL; 0 indirect calls!):
+    void (*exec_peel_stage2_u16)(
+        uint8_t* col_base,
+        size_t col_stride,
+        const Wh3RxStripView& rx_view,
+        const uint32_t* piv_row,
+        const uint16_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint16_t* peel_edges,
+        uint32_t t_start,
+        uint32_t t_end,
+        size_t strip_len) noexcept;
+
+    void (*exec_peel_stage2_u32)(
+        uint8_t* col_base,
+        size_t col_stride,
+        const Wh3RxStripView& rx_view,
+        const uint32_t* piv_row,
+        const uint32_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint32_t* peel_edges,
+        uint32_t t_start,
+        uint32_t t_end,
+        size_t strip_len) noexcept;
+
+    void (*exec_res_rhs_u16)(
+        uint8_t* strip_res,
+        size_t res_stride,
+        const uint8_t* col_base,
+        size_t col_stride,
+        const Wh3RxStripView& rx_view,
+        const uint32_t* res_rows,
+        const uint16_t* res_deg,
+        const uint16_t* res_edges,
+        uint32_t q_count,
+        size_t strip_len) noexcept;
+
+    void (*exec_res_rhs_u32)(
+        uint8_t* strip_res,
+        size_t res_stride,
+        const uint8_t* col_base,
+        size_t col_stride,
+        const Wh3RxStripView& rx_view,
+        const uint32_t* res_rows,
+        const uint16_t* res_deg,
+        const uint32_t* res_edges,
+        uint32_t q_count,
+        size_t strip_len) noexcept;
+
+    void (*accum_sketch8_strip)(
+        uint8_t* strip_buckets,
+        size_t bkt_stride,
+        const uint8_t* col_base,
+        size_t col_stride,
+        uint32_t c_beg,
+        uint32_t c_end,
+        uint64_t sketch_key,
+        size_t strip_len) noexcept;
+
+    void (*finalize_enc_cols)(
+        uint8_t* enc_col_base,
+        size_t block_bytes,
+        const uint8_t* src_col_base,
+        size_t src_col_stride,
+        const uint64_t* total_tag,
+        const uint64_t* total_free,
+        uint32_t c_beg,
+        uint32_t c_end,
+        uint64_t mask_key,
+        const uint8_t* x_free_base,
+        const uint8_t* tag_table_16x16,
+        size_t sc,
+        size_t strip_len,
+        bool has_free) noexcept;
+
+    void (*finalize_dec_out_u16)(
+        uint8_t* out_blocks_base,
+        size_t block_bytes,
+        const uint8_t* col_base,
+        size_t col_stride,
+        const uint32_t* miss_sys_ids,
+        const uint32_t* miss_tap_off,
+        const uint16_t* miss_tap_cols,
+        const uint64_t* miss_fused_tag,
+        const uint64_t* miss_fused_free,
+        uint32_t idx_beg,
+        uint32_t idx_end,
+        const uint8_t* x_free_base,
+        const uint8_t* tag_table_16x16,
+        size_t sc,
+        size_t strip_len,
+        bool has_free) noexcept;
+
+    void (*finalize_dec_out_u32)(
+        uint8_t* out_blocks_base,
+        size_t block_bytes,
+        const uint8_t* col_base,
+        size_t col_stride,
+        const uint32_t* miss_sys_ids,
+        const uint32_t* miss_tap_off,
+        const uint32_t* miss_tap_cols,
+        const uint64_t* miss_fused_tag,
+        const uint64_t* miss_fused_free,
+        uint32_t idx_beg,
+        uint32_t idx_end,
+        const uint8_t* x_free_base,
+        const uint8_t* tag_table_16x16,
+        size_t sc,
+        size_t strip_len,
+        bool has_free) noexcept;
+
+    // In-place homogeneous peel undo (reverse=true) & redo (reverse=false) skipping has_dep_bits==0 (0 rx_view reads!):
+    void (*exec_peel_homog_u16)(
+        uint8_t* col_base,
+        size_t col_stride,
+        const uint16_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint16_t* peel_edges_anchor,
+        const uint64_t* has_dep_bits,
+        uint32_t t_start,
+        uint32_t t_end,
+        size_t strip_len,
+        bool reverse) noexcept;
+
+    void (*exec_peel_homog_u32)(
+        uint8_t* col_base,
+        size_t col_stride,
+        const uint32_t* piv_col,
+        const uint16_t* peel_deg,
+        const uint32_t* peel_edges_anchor,
+        const uint64_t* has_dep_bits,
+        uint32_t t_start,
+        uint32_t t_end,
+        size_t strip_len,
+        bool reverse) noexcept;
+
+    // Compiled M4RI panel target-row XOR applicator (`ops[i] = (dst_row << 6) | mask`, 0 indirect calls!):
+    void (*exec_m4ri_targets)(
+        uint8_t* dst_rows,
+        size_t dst_stride,
+        const uint8_t* src_base,
+        size_t src_stride,
+        const uint32_t* ops,
+        uint32_t n_ops,
+        size_t strip_len,
+        bool single_src) noexcept;
 };
 
 const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept;
@@ -567,8 +736,8 @@ void wh3_scalar_plane_0transpose_tail(
     const uint8_t* B,
     size_t strip_bytes,
     size_t start_off) noexcept;
-void wh3_scalar_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
-void wh3_scalar_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_scalar_build_tag64_table(uint8_t* table_16x16, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_scalar_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_16x16, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_scalar_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
 void wh3_scalar_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept;
 void wh3_scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept;
@@ -580,35 +749,68 @@ void wh3_scalar_fpe_bijection_batch(uint64_t* out_y, const uint64_t* in_x, const
 uint64_t wh3_scalar_xor_aux_masks_u16(const uint16_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
 uint64_t wh3_scalar_xor_aux_masks_u32(const uint32_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
 void wh3_scalar_accum_sketch8_tags(uint64_t* bkt_tag, uint64_t* bkt_free, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, bool has_free) noexcept;
-void wh3_scalar_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
-void wh3_scalar_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_scalar_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_scalar_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_scalar_exec_peel_stage2_u16(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_scalar_exec_peel_stage2_u32(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_scalar_exec_res_rhs_u16(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_scalar_exec_res_rhs_u32(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_scalar_accum_sketch8_strip(uint8_t* strip_buckets, size_t bkt_stride, const uint8_t* col_base, size_t col_stride, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, size_t strip_len) noexcept;
+void wh3_scalar_finalize_enc_cols(uint8_t* enc_col_base, size_t block_bytes, const uint8_t* src_col_base, size_t src_col_stride, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t mask_key, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_scalar_finalize_dec_out_u16(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint16_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_scalar_finalize_dec_out_u32(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint32_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_scalar_exec_peel_homog_u16(uint8_t* col_base, size_t col_stride, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_scalar_exec_peel_homog_u32(uint8_t* col_base, size_t col_stride, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_scalar_exec_m4ri_targets(uint8_t* dst_rows, size_t dst_stride, const uint8_t* src_base, size_t src_stride, const uint32_t* ops, uint32_t n_ops, size_t strip_len, bool single_src) noexcept;
 
 #if defined(__x86_64__) || defined(_M_X64)
 void wh3_avx2_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
 void wh3_avx2_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
 void wh3_avx2_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
-void wh3_avx2_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
-void wh3_avx2_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx2_build_tag64_table(uint8_t* table_16x16, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx2_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_16x16, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
 void wh3_avx2_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
 void wh3_avx2_r0_gf16_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint16_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t even_len) noexcept;
 void wh3_avx2_r0_gf32_matmul(uint8_t* const* dst_ptrs, size_t dst_off, const uint8_t* const* src_ptrs, size_t src_off, const uint32_t* coeffs_rxc, uint32_t n_rows, uint32_t n_cols, size_t mult4_len) noexcept;
-void wh3_avx2_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
-void wh3_avx2_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx2_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx2_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx2_exec_peel_stage2_u16(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_avx2_exec_peel_stage2_u32(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_avx2_exec_res_rhs_u16(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_avx2_exec_res_rhs_u32(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_avx2_accum_sketch8_strip(uint8_t* strip_buckets, size_t bkt_stride, const uint8_t* col_base, size_t col_stride, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, size_t strip_len) noexcept;
+void wh3_avx2_finalize_enc_cols(uint8_t* enc_col_base, size_t block_bytes, const uint8_t* src_col_base, size_t src_col_stride, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t mask_key, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx2_finalize_dec_out_u16(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint16_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx2_finalize_dec_out_u32(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint32_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx2_exec_peel_homog_u16(uint8_t* col_base, size_t col_stride, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_avx2_exec_peel_homog_u32(uint8_t* col_base, size_t col_stride, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_avx2_exec_m4ri_targets(uint8_t* dst_rows, size_t dst_stride, const uint8_t* src_base, size_t src_stride, const uint32_t* ops, uint32_t n_ops, size_t strip_len, bool single_src) noexcept;
 
 void wh3_avx512_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
 void wh3_avx512_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
 void wh3_avx512_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
-void wh3_avx512_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
-void wh3_avx512_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx512_build_tag64_table(uint8_t* table_16x16, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx512_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_16x16, size_t strip_stride, size_t strip_len) noexcept;
 void wh3_avx512_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
 void wh3_avx512_sample_feistel_cands(uint32_t* out_cands, uint32_t target_cnt, uint32_t start_cur, uint32_t bits, uint32_t win_tot, uint64_t fkey) noexcept;
 void wh3_avx512_fpe_bijection_batch(uint64_t* out_y, const uint64_t* in_x, const uint64_t* domain, const uint32_t* bits, const uint64_t* key, uint32_t count) noexcept;
 uint64_t wh3_avx512_xor_aux_masks_u16(const uint16_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
 uint64_t wh3_avx512_xor_aux_masks_u32(const uint32_t* cols, uint32_t cnt, uint64_t mask_key) noexcept;
 void wh3_avx512_accum_sketch8_tags(uint64_t* bkt_tag, uint64_t* bkt_free, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, bool has_free) noexcept;
-void wh3_avx512_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
-void wh3_avx512_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx512_propagate_peel_64b_u16(uint8_t* slab_buf, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx512_propagate_peel_64b_u32(uint8_t* slab_buf, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t p0_count, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, uint64_t* work_bres, uint32_t bwords, uint32_t w_off, uint32_t w_cnt) noexcept;
+void wh3_avx512_exec_peel_stage2_u16(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_avx512_exec_peel_stage2_u32(uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* piv_row, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges, uint32_t t_start, uint32_t t_end, size_t strip_len) noexcept;
+void wh3_avx512_exec_res_rhs_u16(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint16_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_avx512_exec_res_rhs_u32(uint8_t* strip_res, size_t res_stride, const uint8_t* col_base, size_t col_stride, const Wh3RxStripView& rx_view, const uint32_t* res_rows, const uint16_t* res_deg, const uint32_t* res_edges, uint32_t q_count, size_t strip_len) noexcept;
+void wh3_avx512_accum_sketch8_strip(uint8_t* strip_buckets, size_t bkt_stride, const uint8_t* col_base, size_t col_stride, uint32_t c_beg, uint32_t c_end, uint64_t sketch_key, size_t strip_len) noexcept;
+void wh3_avx512_finalize_enc_cols(uint8_t* enc_col_base, size_t block_bytes, const uint8_t* src_col_base, size_t src_col_stride, const uint64_t* total_tag, const uint64_t* total_free, uint32_t c_beg, uint32_t c_end, uint64_t mask_key, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx512_finalize_dec_out_u16(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint16_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx512_finalize_dec_out_u32(uint8_t* out_blocks_base, size_t block_bytes, const uint8_t* col_base, size_t col_stride, const uint32_t* miss_sys_ids, const uint32_t* miss_tap_off, const uint32_t* miss_tap_cols, const uint64_t* miss_fused_tag, const uint64_t* miss_fused_free, uint32_t idx_beg, uint32_t idx_end, const uint8_t* x_free_base, const uint8_t* tag_table_16x16, size_t sc, size_t strip_len, bool has_free) noexcept;
+void wh3_avx512_exec_peel_homog_u16(uint8_t* col_base, size_t col_stride, const uint16_t* piv_col, const uint16_t* peel_deg, const uint16_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_avx512_exec_peel_homog_u32(uint8_t* col_base, size_t col_stride, const uint32_t* piv_col, const uint16_t* peel_deg, const uint32_t* peel_edges_anchor, const uint64_t* has_dep_bits, uint32_t t_start, uint32_t t_end, size_t strip_len, bool reverse) noexcept;
+void wh3_avx512_exec_m4ri_targets(uint8_t* dst_rows, size_t dst_stride, const uint8_t* src_base, size_t src_stride, const uint32_t* ops, uint32_t n_ops, size_t strip_len, bool single_src) noexcept;
 #endif
 
 } // namespace wirehair_v3
