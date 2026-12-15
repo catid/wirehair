@@ -559,6 +559,7 @@ struct Wh3KernelTable {
         size_t strip_len) noexcept;
 
     // Astra #2 Zero-Transpose Plane Multiply: R = A + theta * B across `num_blocks8` x 8 transposed byte-planes
+    // Precondition: `strip_bytes % 8 == 0` (operates on complete 8-byte lanes).
     void (*plane_0transpose_mul_theta)(
         uint8_t* R_planes,
         const uint8_t* A_planes,
@@ -582,7 +583,8 @@ struct Wh3KernelTable {
     void (*r0_gf16_mul_add)(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept;
     void (*r0_gf32_mul_add)(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept;
 
-    // R0 Multi-Row Register-Tiled GEMM Kernels (overwrites dst_ptrs[r][dst_off .. +len-1] directly from registers, 0 memset!):
+    // R0 Multi-Row Register-Tiled GEMM Kernels (overwrites dst_ptrs[r][dst_off .. +len-1] directly from registers, 0 memset!;
+    // Precondition: dst_ptrs[0..n_rows-1] must be pairwise disjoint and disjoint from src_ptrs[0..n_cols-1]):
     void (*r0_gf8_matmul)(
         uint8_t* const* dst_ptrs,
         size_t dst_off,
@@ -839,7 +841,20 @@ struct Wh3KernelTable {
         bool single_src) noexcept;
 };
 
+enum Wh3X86CapBits : uint32_t {
+    WH3_X86_CAP_INIT        = (1u << 0),
+    WH3_X86_CAP_SSSE3       = (1u << 1),
+    WH3_X86_CAP_SSE41       = (1u << 2),
+    WH3_X86_CAP_PCLMUL      = (1u << 3),
+    WH3_X86_CAP_AVX2        = (1u << 4),
+    WH3_X86_CAP_GFNI        = (1u << 5),
+    WH3_X86_CAP_VPCLMUL     = (1u << 6),
+    WH3_X86_CAP_AVX512_CORE = (1u << 7),
+    WH3_X86_CAP_POPCNT      = (1u << 8)
+};
+
 const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept;
+const Wh3KernelTable& wh3_select_kernels_for_x86_caps(WirehairV3IsaOverride override_isa, uint32_t x86_caps) noexcept;
 
 const Wh3KernelTable& wh3_kernels_scalar() noexcept;
 const Wh3KernelTable& wh3_kernels_ssse3() noexcept;

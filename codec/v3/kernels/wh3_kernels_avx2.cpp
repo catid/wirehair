@@ -36,8 +36,9 @@ void avx2_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
 }
 
 void avx2_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept {
+    if (len == 0u) return;
     if (count == 0u) { std::memset(dst, 0, len); return; }
-    if (count == 1u) { std::memcpy(dst, srcs[0], len); return; }
+    if (count == 1u) { if (dst != srcs[0]) std::memcpy(dst, srcs[0], len); return; }
     if (count == 2u) {
         const uint8_t* s0 = srcs[0]; const uint8_t* s1 = srcs[1];
         size_t i = 0;

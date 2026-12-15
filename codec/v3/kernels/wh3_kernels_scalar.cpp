@@ -1,6 +1,9 @@
 #include "wh3_kernels.hpp"
 #include <atomic>
 #include <cstring>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 namespace wirehair_v3 {
 namespace {
@@ -42,12 +45,13 @@ void scalar_xor_assign_multi(
     uint32_t count,
     size_t len) noexcept
 {
+    if (len == 0u) return;
     if (count == 0u) {
         std::memset(dst, 0, len);
         return;
     }
     if (count == 1u) {
-        std::memcpy(dst, srcs[0], len);
+        if (dst != srcs[0]) std::memcpy(dst, srcs[0], len);
         return;
     }
     size_t i = 0;
@@ -836,32 +840,31 @@ constexpr Wh3KernelTable kScalarTable = {
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
-enum X86CapBits : uint32_t {
-    CAP_INIT        = (1u << 0),
-    CAP_SSSE3       = (1u << 1),
-    CAP_SSE41       = (1u << 2),
-    CAP_PCLMUL      = (1u << 3),
-    CAP_AVX2        = (1u << 4),
-    CAP_GFNI        = (1u << 5),
-    CAP_VPCLMUL     = (1u << 6),
-    CAP_AVX512_CORE = (1u << 7)
-};
-
 inline void cpuid_ex(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) noexcept {
+#if defined(_MSC_VER)
+    int cpu_info[4] = {0, 0, 0, 0};
+    __cpuidex(cpu_info, static_cast<int>(leaf), static_cast<int>(subleaf));
+    for (int i = 0; i < 4; ++i) out[i] = static_cast<uint32_t>(cpu_info[i]);
+#else
     __asm__ volatile(
         "cpuid"
         : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
         : "a"(leaf), "c"(subleaf));
+#endif
 }
 
 inline uint64_t xgetbv_0() noexcept {
+#if defined(_MSC_VER)
+    return _xgetbv(0u);
+#else
     uint32_t eax = 0, edx = 0;
     __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0));
     return (static_cast<uint64_t>(edx) << 32) | eax;
+#endif
 }
 
 uint32_t detect_x86_caps_bits() noexcept {
-    uint32_t bits = CAP_INIT;
+    uint32_t bits = WH3_X86_CAP_INIT;
     uint32_t r0[4] = {};
     cpuid_ex(0u, 0u, r0);
     const uint32_t max_leaf = r0[0];
@@ -869,9 +872,10 @@ uint32_t detect_x86_caps_bits() noexcept {
 
     uint32_t r1[4] = {};
     cpuid_ex(1u, 0u, r1);
-    if ((r1[2] >> 1) & 1u)  bits |= CAP_PCLMUL;
-    if ((r1[2] >> 9) & 1u)  bits |= CAP_SSSE3;
-    if ((r1[2] >> 19) & 1u) bits |= CAP_SSE41;
+    if ((r1[2] >> 1) & 1u)  bits |= WH3_X86_CAP_PCLMUL;
+    if ((r1[2] >> 9) & 1u)  bits |= WH3_X86_CAP_SSSE3;
+    if ((r1[2] >> 19) & 1u) bits |= WH3_X86_CAP_SSE41;
+    if ((r1[2] >> 23) & 1u) bits |= WH3_X86_CAP_POPCNT;
     const bool osxsave = ((r1[2] >> 27) & 1u) != 0u;
     const bool avx     = ((r1[2] >> 28) & 1u) != 0u;
 
@@ -884,15 +888,15 @@ uint32_t detect_x86_caps_bits() noexcept {
 
     uint32_t r7[4] = {};
     cpuid_ex(7u, 0u, r7);
-    if ((r7[1] >> 5) & 1u)  bits |= CAP_AVX2;
-    if ((r7[2] >> 8) & 1u)  bits |= CAP_GFNI;
-    if ((r7[2] >> 10) & 1u) bits |= CAP_VPCLMUL;
+    if ((r7[1] >> 5) & 1u)  bits |= WH3_X86_CAP_AVX2;
+    if ((r7[2] >> 8) & 1u)  bits |= WH3_X86_CAP_GFNI;
+    if ((r7[2] >> 10) & 1u) bits |= WH3_X86_CAP_VPCLMUL;
 
     const bool f512  = ((r7[1] >> 16) & 1u) != 0u;
     const bool dq512 = ((r7[1] >> 17) & 1u) != 0u;
     const bool bw512 = ((r7[1] >> 30) & 1u) != 0u;
     const bool vl512 = ((r7[1] >> 31) & 1u) != 0u;
-    if (os_avx512 && f512 && dq512 && bw512 && vl512) bits |= CAP_AVX512_CORE;
+    if (os_avx512 && f512 && dq512 && bw512 && vl512) bits |= WH3_X86_CAP_AVX512_CORE;
     return bits;
 }
 
@@ -900,7 +904,7 @@ std::atomic<uint32_t> g_x86_caps{0u};
 
 inline uint32_t get_x86_caps_bits() noexcept {
     uint32_t b = g_x86_caps.load(std::memory_order_relaxed);
-    if ((b & CAP_INIT) == 0u) {
+    if ((b & WH3_X86_CAP_INIT) == 0u) {
         b = detect_x86_caps_bits();
         g_x86_caps.store(b, std::memory_order_relaxed);
     }
@@ -950,14 +954,13 @@ const Wh3KernelTable& wh3_kernels_scalar() noexcept {
     return kScalarTable;
 }
 
-const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept {
+const Wh3KernelTable& wh3_select_kernels_for_x86_caps(WirehairV3IsaOverride override_isa, uint32_t caps) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
-    const uint32_t caps = get_x86_caps_bits();
-    constexpr uint32_t kNeedSsse3      = CAP_SSSE3 | CAP_SSE41 | CAP_PCLMUL;
-    constexpr uint32_t kNeedAvx2       = CAP_AVX2 | CAP_PCLMUL;
-    constexpr uint32_t kNeedAvx2Gfni   = CAP_AVX2 | CAP_GFNI | CAP_PCLMUL;
-    constexpr uint32_t kNeedAvx512     = CAP_AVX512_CORE | CAP_PCLMUL;
-    constexpr uint32_t kNeedAvx512Gfni = CAP_AVX512_CORE | CAP_GFNI | CAP_PCLMUL | CAP_VPCLMUL;
+    constexpr uint32_t kNeedSsse3      = WH3_X86_CAP_SSSE3 | WH3_X86_CAP_SSE41 | WH3_X86_CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx2       = WH3_X86_CAP_AVX2 | WH3_X86_CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx2Gfni   = WH3_X86_CAP_AVX2 | WH3_X86_CAP_GFNI | WH3_X86_CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx512     = WH3_X86_CAP_AVX512_CORE | WH3_X86_CAP_AVX2 | WH3_X86_CAP_POPCNT | WH3_X86_CAP_PCLMUL;
+    constexpr uint32_t kNeedAvx512Gfni = WH3_X86_CAP_AVX512_CORE | WH3_X86_CAP_AVX2 | WH3_X86_CAP_POPCNT | WH3_X86_CAP_GFNI | WH3_X86_CAP_PCLMUL | WH3_X86_CAP_VPCLMUL;
 
     switch (override_isa) {
         case WirehairV3Isa_Scalar:
@@ -1009,6 +1012,16 @@ const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noe
 #endif
             return wh3_kernels_scalar();
     }
+#else
+    (void)override_isa;
+    (void)caps;
+    return wh3_kernels_scalar();
+#endif
+}
+
+const Wh3KernelTable& wh3_select_kernels(WirehairV3IsaOverride override_isa) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    return wh3_select_kernels_for_x86_caps(override_isa, get_x86_caps_bits());
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #if defined(WH3_COMPILED_NEON)
     if (override_isa == WirehairV3Isa_Auto || override_isa == WirehairV3Isa_NEON) {

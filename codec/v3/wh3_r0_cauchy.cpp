@@ -247,7 +247,7 @@ void r0_aliased_strip_worker(void* vctx, uint32_t worker_id) noexcept {
     const uint32_t K = ctx->K;
     const uint32_t e = ctx->e;
 
-    alignas(64) uint8_t alias_buf[8192]; // 8.0 KiB L1D stack!
+    alignas(64) uint8_t alias_buf[4608]; // 4.5 KiB L1D stack (keeps 63T worker chain <= 8.8 KiB < 12 KiB!)
     const uint8_t* local_src_ptrs[288];  // 2.25 KiB stack!
     uint16_t alias_cols[288];
     uint32_t n_al = 0u;
@@ -285,12 +285,12 @@ void r0_aliased_strip_worker(void* vctx, uint32_t worker_id) noexcept {
     }
 }
 
-inline uint32_t r0_choose_alias_strip_cap(uint32_t n_alias) noexcept {
-    if (n_alias <= 16u)  return 512u; // 16 * 512 = 8,192 B (covers K=64 L50 max_extra=16 where n_alias=16 -> only 3 calls!)
-    if (n_alias <= 32u)  return 256u; // 32 * 256 = 8,192 B
-    if (n_alias <= 64u)  return 128u; // 64 * 128 = 8,192 B
-    if (n_alias <= 128u) return 64u;  // 128 * 64 = 8,192 B
-    return 28u;                       // 288 * 28 = 8,064 B <= 8,192 B (multiple of 4B for GF32!)
+inline uint32_t r0_choose_alias_strip_shift(uint32_t n_alias) noexcept {
+    if (n_alias <= 18u)  return 8u; // 256 B: 18 * 256 = 4,608 B (full 4-ZMM tile for max_extra_repairs=16!)
+    if (n_alias <= 36u)  return 7u; // 128 B: 36 * 128 = 4,608 B
+    if (n_alias <= 72u)  return 6u; //  64 B: 72 *  64 = 4,608 B
+    if (n_alias <= 144u) return 5u; //  32 B: 144 * 32 = 4,608 B
+    return 4u;                      //  16 B: 288 * 16 = 4,608 B (multiple of 4B for GF32!)
 }
 
 void dispatch_r0_merged_solve(
@@ -308,8 +308,9 @@ void dispatch_r0_merged_solve(
         dispatch_r0_matmul(ker, exec, st->miss_dst_ptrs, st->all_src_ptrs, M_merged, e, K, elem_bytes, tower_bytes);
         return;
     }
-    const uint32_t strip_cap  = r0_choose_alias_strip_cap(n_alias);
-    const uint32_t num_strips = (tower_bytes + strip_cap - 1u) / strip_cap;
+    const uint32_t strip_shift = r0_choose_alias_strip_shift(n_alias);
+    const uint32_t strip_cap   = 1u << strip_shift;
+    const uint32_t num_strips  = (tower_bytes + strip_cap - 1u) >> strip_shift;
     const uint32_t W = (exec.parallel_for != nullptr && exec.max_workers > 1u && num_strips > 1u)
         ? ((num_strips < exec.max_workers) ? num_strips : exec.max_workers)
         : 1u;
@@ -332,7 +333,7 @@ struct R0EmitBatch2DCtx {
     uint32_t              tail_bytes;
     uint32_t              num_row_blks;
     uint32_t              num_strips;
-    uint32_t              total_tasks;
+    uint64_t              total_tasks;
     uint32_t              active_workers;
 };
 
@@ -348,16 +349,16 @@ void r0_emit_batch_rows_strip(
 {
     const uint32_t K = enc->K;
     const Wh3KernelTable& ker = *enc->kernels;
-    uint8_t* dst_blk[32];
+    uint8_t* dst_blk[16];
     uint32_t max_lbl = K - 1u;
     for (uint32_t r = 0; r < blk_r; ++r) {
         dst_blk[r] = static_cast<uint8_t*>(repairs_out[r0 + r]);
         if (repair_ids[r0 + r] > max_lbl) max_lbl = repair_ids[r0 + r];
     }
 
-    uint32_t coeffs_buf[8u * 288u]; // 9.2 KiB stack (holds 32 rows GF8, 16 rows GF16, or 8 rows GF32!)
+    // Branch-local typed arrays (<= 4,608 B stack, 0 strict-aliasing UB, keeps 63T worker chain <= 6.3 KiB < 12 KiB!)
     if (max_lbl < 256u) {
-        auto* cf = reinterpret_cast<uint8_t*>(coeffs_buf);
+        uint8_t cf[16u * 288u];
         for (uint32_t r = 0; r < blk_r; ++r) {
             const uint8_t xr = static_cast<uint8_t>(repair_ids[r0 + r]);
             uint8_t* crow = cf + static_cast<size_t>(r) * K;
@@ -367,9 +368,9 @@ void r0_emit_batch_rows_strip(
         }
         ker.r0_gf8_matmul(dst_blk, off, src_ptrs, off, cf, blk_r, K, len);
     } else if (max_lbl < 65536u) {
-        auto* cf = reinterpret_cast<uint16_t*>(coeffs_buf);
-        for (uint32_t sub = 0; sub < blk_r; sub += 16u) {
-            const uint32_t sr = (blk_r - sub > 16u) ? 16u : (blk_r - sub);
+        uint16_t cf[8u * 288u];
+        for (uint32_t sub = 0; sub < blk_r; sub += 8u) {
+            const uint32_t sr = (blk_r - sub > 8u) ? 8u : (blk_r - sub);
             for (uint32_t r = 0; r < sr; ++r) {
                 const uint16_t xr = static_cast<uint16_t>(repair_ids[r0 + sub + r]);
                 uint16_t* crow = cf + static_cast<size_t>(r) * K;
@@ -380,9 +381,9 @@ void r0_emit_batch_rows_strip(
             ker.r0_gf16_matmul(dst_blk + sub, off, src_ptrs, off, cf, sr, K, len);
         }
     } else {
-        uint32_t* cf = coeffs_buf;
-        for (uint32_t sub = 0; sub < blk_r; sub += 8u) {
-            const uint32_t sr = (blk_r - sub > 8u) ? 8u : (blk_r - sub);
+        uint32_t cf[4u * 288u];
+        for (uint32_t sub = 0; sub < blk_r; sub += 4u) {
+            const uint32_t sr = (blk_r - sub > 4u) ? 4u : (blk_r - sub);
             for (uint32_t r = 0; r < sr; ++r) {
                 const uint32_t xr = repair_ids[r0 + sub + r];
                 uint32_t* crow = cf + static_cast<size_t>(r) * K;
@@ -397,9 +398,9 @@ void r0_emit_batch_rows_strip(
 
 void r0_emit_batch_2d_worker(void* vctx, uint32_t worker_id) noexcept {
     const auto* ctx = static_cast<const R0EmitBatch2DCtx*>(vctx);
-    for (uint32_t tid = worker_id; tid < ctx->total_tasks; tid += ctx->active_workers) {
-        const uint32_t rb    = tid / ctx->num_strips;
-        const uint32_t sidx  = tid % ctx->num_strips;
+    for (uint64_t tid = worker_id; tid < ctx->total_tasks; tid += ctx->active_workers) {
+        const uint32_t rb    = static_cast<uint32_t>(tid / ctx->num_strips);
+        const uint32_t sidx  = static_cast<uint32_t>(tid % ctx->num_strips);
         const uint32_t r0    = rb * 4u;
         const uint32_t blk_r = (ctx->count - r0 > 4u) ? 4u : (ctx->count - r0);
         const size_t   off   = static_cast<size_t>(sidx) * 256u;
@@ -515,23 +516,22 @@ WirehairV3Result wh3_r0_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t 
     const uint32_t max_lbl = (repair_id > (K - 1u)) ? repair_id : (K - 1u);
     if (tower_bytes > 0u) {
         uint8_t* dst1[1] = {out};
-        uint32_t coeffs_buf[288];
         if (max_lbl < 256u) {
-            auto* cf = reinterpret_cast<uint8_t*>(coeffs_buf);
+            uint8_t cf[288];
             const uint8_t xr = static_cast<uint8_t>(repair_id);
             for (uint32_t c = 0; c < K; ++c) {
                 cf[c] = WH3_GF8_TAB.inv[static_cast<uint8_t>(xr ^ static_cast<uint8_t>(c))];
             }
             ker.r0_gf8_matmul(dst1, 0u, src_ptrs, 0u, cf, 1u, K, tower_bytes);
         } else if (max_lbl < 65536u) {
-            auto* cf = reinterpret_cast<uint16_t*>(coeffs_buf);
+            uint16_t cf[288];
             const uint16_t xr = static_cast<uint16_t>(repair_id);
             for (uint32_t c = 0; c < K; ++c) {
                 cf[c] = gf16_inv_ref(static_cast<uint16_t>(xr ^ static_cast<uint16_t>(c)));
             }
             ker.r0_gf16_matmul(dst1, 0u, src_ptrs, 0u, cf, 1u, K, tower_bytes);
         } else {
-            uint32_t* cf = coeffs_buf;
+            uint32_t cf[288];
             for (uint32_t c = 0; c < K; ++c) {
                 cf[c] = gf32_inv_ref(repair_id ^ c);
             }
@@ -574,21 +574,25 @@ WirehairV3Result wh3_r0_encoder_emit_repair_batch(
     }
 
     if (tower_bytes > 0u) {
-        const uint32_t num_row_blks = (count + 3u) / 4u;
+        const uint32_t num_row_blks = static_cast<uint32_t>((static_cast<uint64_t>(count) + 3ULL) / 4ULL);
         const uint32_t num_strips   = (tower_bytes + 255u) / 256u;
-        const uint32_t total_tasks  = num_row_blks * num_strips;
+        const uint64_t total_tasks  = static_cast<uint64_t>(num_row_blks) * static_cast<uint64_t>(num_strips);
 
-        if (enc->exec.parallel_for != nullptr && enc->exec.max_workers > 1u && total_tasks > 1u) {
-            const uint32_t W = (total_tasks < enc->exec.max_workers) ? total_tasks : enc->exec.max_workers;
+        if (enc->exec.parallel_for != nullptr && enc->exec.max_workers > 1u && total_tasks > 1ULL) {
+            const uint32_t W = (total_tasks < enc->exec.max_workers)
+                ? static_cast<uint32_t>(total_tasks)
+                : enc->exec.max_workers;
             R0EmitBatch2DCtx ctx{
                 enc, src_ptrs, repair_ids, repairs_out, count,
                 tower_bytes, tail_bytes, num_row_blks, num_strips, total_tasks, W
             };
             enc->exec.parallel_for(enc->exec.exec_ctx, W, r0_emit_batch_2d_worker, &ctx);
         } else {
-            for (uint32_t r0 = 0; r0 < count; r0 += 32u) {
-                const uint32_t blk_r = (count - r0 > 32u) ? 32u : (count - r0);
+            uint32_t r0 = 0u;
+            while (r0 < count) {
+                const uint32_t blk_r = (count - r0 > 16u) ? 16u : (count - r0);
                 r0_emit_batch_rows_strip(enc, src_ptrs, repair_ids, repairs_out, r0, blk_r, 0u, tower_bytes);
+                r0 += blk_r;
             }
         }
     }
@@ -662,6 +666,7 @@ bool wh3_r0_decoder_layout(
 
 WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept {
     if (dec->committed_count < dec->K) return WirehairV3_NeedMore;
+    if (dec->pool_capacity > 65535u) return WirehairV3_InvalidSize;
     auto* st = static_cast<R0DecoderState*>(dec->regime_state);
     const Wh3KernelTable& ker = *dec->kernels;
     const uint32_t K = dec->K;
@@ -929,8 +934,8 @@ WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept {
                     __attribute__((noinline))
 #endif
                 {
-                    const uint32_t strip_cap = r0_choose_alias_strip_cap(n_alias);
-                    alignas(64) uint8_t alias_buf[8192];
+                    const uint32_t strip_cap = 1u << r0_choose_alias_strip_shift(n_alias);
+                    alignas(64) uint8_t alias_buf[4608];
                     const uint8_t* local_src_ptrs[288];
                     for (size_t off = 0u; off < tower_bytes; off += strip_cap) {
                         const size_t len = (tower_bytes - off > strip_cap) ? strip_cap : (tower_bytes - off);

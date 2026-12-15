@@ -778,7 +778,7 @@ void avx512_gfni_r0_gf32_matmul(
         out_w[3] = pack4_iso(M[0][3], M[1][0], M[2][1], M[3][2]);
     };
 
-    int pk[64][4][4];
+    int pk[16][4][4];
     uint32_t r = 0u;
     for (; r + 4u <= n_rows; r += 4u) {
         uint8_t* d0 = dst_ptrs[r + 0u] + dst_off;
@@ -790,8 +790,8 @@ void avx512_gfni_r0_gf32_matmul(
         const uint32_t* cr2 = coeffs_rxc + static_cast<size_t>(r + 2u) * n_cols;
         const uint32_t* cr3 = coeffs_rxc + static_cast<size_t>(r + 3u) * n_cols;
 
-        for (uint32_t c_base = 0u; c_base < n_cols; c_base += 64u) {
-            const uint32_t blk_cols = (n_cols - c_base > 64u) ? 64u : (n_cols - c_base);
+        for (uint32_t c_base = 0u; c_base < n_cols; c_base += 16u) {
+            const uint32_t blk_cols = (n_cols - c_base > 16u) ? 16u : (n_cols - c_base);
             for (uint32_t cb = 0u; cb < blk_cols; ++cb) {
                 const uint32_t c = c_base + cb;
                 pack_coeff_words(cr0[c], pk[cb][0]);
@@ -805,8 +805,8 @@ void avx512_gfni_r0_gf32_matmul(
     for (; r < n_rows; ++r) {
         uint8_t* dst = dst_ptrs[r] + dst_off;
         const uint32_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
-        for (uint32_t c_base = 0u; c_base < n_cols; c_base += 64u) {
-            const uint32_t blk_cols = (n_cols - c_base > 64u) ? 64u : (n_cols - c_base);
+        for (uint32_t c_base = 0u; c_base < n_cols; c_base += 16u) {
+            const uint32_t blk_cols = (n_cols - c_base > 16u) ? 16u : (n_cols - c_base);
             for (uint32_t cb = 0u; cb < blk_cols; ++cb) {
                 pack_coeff_words(cr[c_base + cb], pk[cb][0]);
             }
@@ -996,17 +996,18 @@ void avx512_gfni_accum_sketch8_tags(
         const __m128i x1 = _mm512_extracti32x4_epi32(vh, 1);
         const __m128i x2 = _mm512_extracti32x4_epi32(vh, 2);
         const __m128i x3 = _mm512_extracti32x4_epi32(vh, 3);
-        const uint64_t hs[8] = {
-            static_cast<uint64_t>(_mm_cvtsi128_si64(x0)), static_cast<uint64_t>(_mm_extract_epi64(x0, 1)),
-            static_cast<uint64_t>(_mm_cvtsi128_si64(x1)), static_cast<uint64_t>(_mm_extract_epi64(x1, 1)),
-            static_cast<uint64_t>(_mm_cvtsi128_si64(x2)), static_cast<uint64_t>(_mm_extract_epi64(x2, 1)),
-            static_cast<uint64_t>(_mm_cvtsi128_si64(x3)), static_cast<uint64_t>(_mm_extract_epi64(x3, 1))
-        };
+        const uint64_t h0 = static_cast<uint64_t>(_mm_cvtsi128_si64(x0));
+        const uint64_t h1 = static_cast<uint64_t>(_mm_extract_epi64(x0, 1));
+        const uint64_t h2 = static_cast<uint64_t>(_mm_cvtsi128_si64(x1));
+        const uint64_t h3 = static_cast<uint64_t>(_mm_extract_epi64(x1, 1));
+        const uint64_t h4 = static_cast<uint64_t>(_mm_cvtsi128_si64(x2));
+        const uint64_t h5 = static_cast<uint64_t>(_mm_extract_epi64(x2, 1));
+        const uint64_t h6 = static_cast<uint64_t>(_mm_cvtsi128_si64(x3));
+        const uint64_t h7 = static_cast<uint64_t>(_mm_extract_epi64(x3, 1));
         if (!has_free) {
-            for (uint32_t d = 0u; d < 8u; ++d) {
+            auto scatter_tag = [&](uint32_t d, uint64_t h48) noexcept {
                 const uint64_t tg = total_tag[c + d];
-                if (tg == 0ULL) continue;
-                const uint64_t h48 = hs[d];
+                if (tg == 0ULL) return;
                 bkt_tag[  0u + static_cast<uint32_t>((h48 >>  0) & 63ULL)] ^= tg;
                 bkt_tag[ 64u + static_cast<uint32_t>((h48 >>  6) & 63ULL)] ^= tg;
                 bkt_tag[128u + static_cast<uint32_t>((h48 >> 12) & 63ULL)] ^= tg;
@@ -1015,19 +1016,22 @@ void avx512_gfni_accum_sketch8_tags(
                 bkt_tag[320u + static_cast<uint32_t>((h48 >> 30) & 63ULL)] ^= tg;
                 bkt_tag[384u + static_cast<uint32_t>((h48 >> 36) & 63ULL)] ^= tg;
                 bkt_tag[448u + static_cast<uint32_t>((h48 >> 42) & 63ULL)] ^= tg;
-            }
+            };
+            scatter_tag(0u, h0); scatter_tag(1u, h1); scatter_tag(2u, h2); scatter_tag(3u, h3);
+            scatter_tag(4u, h4); scatter_tag(5u, h5); scatter_tag(6u, h6); scatter_tag(7u, h7);
         } else {
-            for (uint32_t d = 0u; d < 8u; ++d) {
+            auto scatter_both = [&](uint32_t d, uint64_t h48) noexcept {
                 const uint64_t tg = total_tag[c + d];
                 const uint64_t fr = total_free[c + d];
-                if ((tg | fr) == 0ULL) continue;
-                const uint64_t h48 = hs[d];
+                if ((tg | fr) == 0ULL) return;
                 for (uint32_t bk = 0u; bk < 8u; ++bk) {
                     const uint32_t idx = bk * 64u + static_cast<uint32_t>((h48 >> (6u * bk)) & 63ULL);
                     bkt_tag[idx]  ^= tg;
                     bkt_free[idx] ^= fr;
                 }
-            }
+            };
+            scatter_both(0u, h0); scatter_both(1u, h1); scatter_both(2u, h2); scatter_both(3u, h3);
+            scatter_both(4u, h4); scatter_both(5u, h5); scatter_both(6u, h6); scatter_both(7u, h7);
         }
     }
     if (c < c_end) {

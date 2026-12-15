@@ -43,8 +43,9 @@ void ssse3_xor_assign_multi(
     uint32_t count,
     size_t len) noexcept
 {
+    if (len == 0u) return;
     if (count == 0u) { std::memset(dst, 0, len); return; }
-    if (count == 1u) { std::memcpy(dst, srcs[0], len); return; }
+    if (count == 1u) { if (dst != srcs[0]) std::memcpy(dst, srcs[0], len); return; }
     size_t i = 0;
     for (; i + 64 <= len; i += 64) {
         __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[0] + i +  0));

@@ -3,12 +3,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -18,11 +26,46 @@
 namespace {
 
 inline void bench_cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
 #elif defined(__aarch64__) || defined(_M_ARM64)
     __asm__ volatile("yield" ::: "memory");
 #endif
+}
+
+inline void require_v3(WirehairV3Result r, const char* op, uint32_t K) {
+    if (r != WirehairV3_Success) {
+        std::fprintf(stderr, "FATAL: V3 %s failed with %d (%s) at K=%u\n",
+                     op, static_cast<int>(r), wirehair_v3_result_string(r), K);
+        std::abort();
+    }
+}
+
+inline void require_v3_ingest(WirehairV3Result r, const char* op, uint32_t K) {
+    if (r != WirehairV3_NeedMore && r != WirehairV3_Success) {
+        std::fprintf(stderr, "FATAL: V3 %s failed with %d (%s) at K=%u\n",
+                     op, static_cast<int>(r), wirehair_v3_result_string(r), K);
+        std::abort();
+    }
+}
+
+inline void require_v2(WirehairV2Result r, const char* op, uint32_t K) {
+    if (r != WirehairV2_Success) {
+        std::fprintf(stderr, "FATAL: V2 %s failed with %d (%s) at K=%u\n",
+                     op, static_cast<int>(r), wirehair_v2_result_string(r), K);
+        std::abort();
+    }
+}
+
+inline uint64_t bench_splitmix64(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
 }
 
 struct AlignedBuf {
@@ -218,6 +261,7 @@ double median_of(std::vector<double>& v) {
 
 void emit_batch_chunked(
     const WirehairV3Encoder* enc,
+    uint32_t K,
     uint32_t start_id,
     uint32_t total_count,
     uint32_t S,
@@ -233,21 +277,33 @@ void emit_batch_chunked(
             ids_scratch[i]  = start_id + done + i;
             ptrs_scratch[i] = batch_buf + static_cast<size_t>(i) * S;
         }
-        wirehair_v3_encoder_emit_repair_batch(enc, ids_scratch, ptrs_scratch, cnt, S);
+        require_v3(wirehair_v3_encoder_emit_repair_batch(enc, ids_scratch, ptrs_scratch, cnt, S),
+                   "encoder_emit_repair_batch", K);
         done += cnt;
     }
 }
 
 void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct, uint32_t n_threads) {
+    static constexpr uint32_t kMaxExtraRepairs = 32u;
     const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
     AlignedBuf msg(static_cast<size_t>(msg_bytes));
     AlignedBuf out(static_cast<size_t>(msg_bytes));
-    for (size_t i = 0; i < msg_bytes; ++i) msg.ptr[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    // Non-periodic SplitMix64 fill so cross-block swaps (e.g. S=1408 = 5.5 * 256) never alias!
+    uint64_t fill_rng = 0xD1B54A32D192ED03ULL ^ (static_cast<uint64_t>(K) << 16) ^ S;
+    size_t fill_off = 0u;
+    for (; fill_off + 8u <= msg.len; fill_off += 8u) {
+        const uint64_t w = bench_splitmix64(fill_rng);
+        std::memcpy(msg.ptr + fill_off, &w, 8u);
+    }
+    for (; fill_off < msg.len; ++fill_off) {
+        msg.ptr[fill_off] = static_cast<uint8_t>(bench_splitmix64(fill_rng) & 0xFFu);
+    }
 
     WirehairV3Exec ex = pool.exec();
 
     WirehairV3Descriptor desc{};
-    wirehair_v3_descriptor_init(&desc, 0ULL, msg_bytes, S, 0x20261215u);
+    require_v3(wirehair_v3_descriptor_init(&desc, 0ULL, msg_bytes, S, 0x20261215u),
+               "descriptor_init", K);
 
     WirehairV3EncoderOptions eopts{};
     eopts.struct_bytes    = sizeof(eopts);
@@ -258,38 +314,46 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
     WirehairV3DecoderOptions dopts{};
     dopts.struct_bytes          = sizeof(dopts);
     dopts.options_version       = WIREHAIR_V3_API_VERSION;
-    dopts.max_extra_repairs     = 16u;
+    dopts.max_extra_repairs     = kMaxExtraRepairs;
     dopts.external_output_buf   = out.ptr;
     dopts.external_output_bytes = msg_bytes;
     dopts.exec                  = ex;
 
     WirehairV3Requirements ereq{}, dreq{};
-    wirehair_v3_encoder_requirements(&desc, &eopts, &ereq);
-    wirehair_v3_decoder_requirements(&desc, &dopts, &dreq);
+    require_v3(wirehair_v3_encoder_requirements(&desc, &eopts, &ereq), "encoder_requirements", K);
+    require_v3(wirehair_v3_decoder_requirements(&desc, &dopts, &dreq), "decoder_requirements", K);
 
     AlignedBuf earena(static_cast<size_t>(ereq.arena_bytes));
     AlignedBuf darena(static_cast<size_t>(dreq.arena_bytes));
     if (earena.len > 0) std::memset(earena.ptr, 0, earena.len);
     if (darena.len > 0) std::memset(darena.ptr, 0, darena.len);
 
-    // Pre-generate K received packets at `loss_pct`% loss for clean decode timing!
+    // Pre-generate K + kMaxExtraRepairs received packets at `loss_pct`% loss for clean decode timing!
     WirehairV3Encoder* enc = nullptr;
-    wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &enc);
+    require_v3(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &enc),
+               "encoder_init(setup)", K);
 
+    const uint32_t rx_cap = K + kMaxExtraRepairs;
     std::vector<uint32_t> rx_ids;
-    rx_ids.reserve(K);
+    rx_ids.reserve(rx_cap);
     uint64_t rng = 0x123456789ABCDEFULL;
-    for (uint32_t id = 0; rx_ids.size() < K; ++id) {
+    for (uint32_t id = 0; rx_ids.size() < rx_cap; ++id) {
         rng = rng * 6364136223846793005ULL + 1ULL;
         const uint32_t p = static_cast<uint32_t>((rng >> 32) % 100ULL);
         if (id < K && p < loss_pct) continue;
         rx_ids.push_back(id);
     }
 
-    AlignedBuf rx_pkts(static_cast<size_t>(K) * S);
-    for (uint32_t i = 0; i < K; ++i) {
+    AlignedBuf rx_pkts(static_cast<size_t>(rx_cap) * S);
+    for (uint32_t i = 0; i < rx_cap; ++i) {
         uint32_t plen = 0u;
-        wirehair_v3_encoder_emit_packet(enc, rx_ids[i], rx_pkts.ptr + static_cast<size_t>(i) * S, S, &plen);
+        require_v3(wirehair_v3_encoder_emit_packet(
+                       enc, rx_ids[i], rx_pkts.ptr + static_cast<size_t>(i) * S, S, &plen),
+                   "encoder_emit_packet", K);
+        if (plen != S) {
+            std::fprintf(stderr, "FATAL: V3 emit_packet plen=%u != S=%u at K=%u\n", plen, S, K);
+            std::abort();
+        }
     }
 
     const bool is_r0 = (ereq.regime == WirehairV3Regime_R0_Cauchy);
@@ -307,9 +371,10 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
         // (a) Cold `encoder_init` (+ `emit_repair_batch(n_rep_emit)` on R0 where encode_block is O(1) zero-copy)
         auto tc0 = std::chrono::steady_clock::now();
         WirehairV3Encoder* c_enc = nullptr;
-        wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &c_enc);
+        require_v3(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &c_enc),
+                   "encoder_init(cold)", K);
         if (is_r0) {
-            emit_batch_chunked(c_enc, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+            emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         }
         auto tc1 = std::chrono::steady_clock::now();
         v3_cold_enc_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tc1 - tc0).count());
@@ -317,44 +382,77 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
 
         // (b) Warm reusable-plan `encode_block` (+ `emit_repair_batch(n_rep_emit)` on R0)
         auto tw0 = std::chrono::steady_clock::now();
-        wirehair_v3_encoder_encode_block(enc);
+        require_v3(wirehair_v3_encoder_encode_block(enc), "encoder_encode_block", K);
         if (is_r0) {
-            emit_batch_chunked(enc, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+            emit_batch_chunked(enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         }
         auto tw1 = std::chrono::steady_clock::now();
         v3_warm_enc_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tw1 - tw0).count());
 
         // (c) `PrepEmit` (`emit_repair_batch` across `min(K, 4096)` repairs)
         auto te0 = std::chrono::steady_clock::now();
-        emit_batch_chunked(enc, K, emit_cnt, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+        emit_batch_chunked(enc, K, K, emit_cnt, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         auto te1 = std::chrono::steady_clock::now();
         v3_emit_gbs.push_back((static_cast<double>(emit_cnt) * S / 1e9) / std::chrono::duration<double>(te1 - te0).count());
+
+        // Poison output outside the timed decode window so every iteration proves real recovery:
+        if (it == 0) {
+            std::memset(out.ptr, 0xA5, out.len);
+        } else {
+            out.ptr[0]              ^= 0xFFu;
+            out.ptr[out.len / 2u]   ^= 0xFFu;
+            out.ptr[out.len - 1u]   ^= 0xFFu;
+        }
 
         // (d) Isolated `try_decode` + Full `init + zero-copy ingest + try_decode`
         auto td0 = std::chrono::steady_clock::now();
         WirehairV3Decoder* dec = nullptr;
-        wirehair_v3_decoder_init(&desc, &dopts, darena.ptr, darena.len, &dec);
+        require_v3(wirehair_v3_decoder_init(&desc, &dopts, darena.ptr, darena.len, &dec),
+                   "decoder_init", K);
         for (uint32_t i = 0; i < K; ++i) {
             uint32_t sl = 0u, cap = 0u;
             void* p = nullptr;
-            wirehair_v3_decoder_reserve_slot(dec, &sl, &p, &cap);
+            require_v3(wirehair_v3_decoder_reserve_slot(dec, &sl, &p, &cap), "reserve_slot", K);
+            if (p == nullptr || cap < S) {
+                std::fprintf(stderr, "FATAL: V3 reserve_slot p=%p cap=%u < S=%u\n", p, cap, S);
+                std::abort();
+            }
             std::memcpy(p, rx_pkts.ptr + static_cast<size_t>(i) * S, S);
-            wirehair_v3_decoder_commit_slot(dec, sl, rx_ids[i], S);
+            require_v3_ingest(wirehair_v3_decoder_commit_slot(dec, sl, rx_ids[i], S), "commit_slot", K);
         }
         auto td_solve0 = std::chrono::steady_clock::now();
-        const WirehairV3Result dres = wirehair_v3_decoder_try_decode(dec);
-        auto td1 = std::chrono::steady_clock::now();
-        if (dres != WirehairV3_Success) {
-            std::fprintf(stderr, "Bench try_decode returned %d at K=%u!\n", static_cast<int>(dres), K);
-            std::abort();
+        WirehairV3Result dres = wirehair_v3_decoder_try_decode(dec);
+        uint32_t extra_idx = K;
+        while (dres == WirehairV3_NeedMore && extra_idx < rx_cap) {
+            uint32_t sl = 0u, cap = 0u;
+            void* p = nullptr;
+            require_v3(wirehair_v3_decoder_reserve_slot(dec, &sl, &p, &cap), "reserve_slot(extra)", K);
+            if (p == nullptr || cap < S) {
+                std::fprintf(stderr, "FATAL: V3 reserve_slot(extra) p=%p cap=%u < S=%u\n", p, cap, S);
+                std::abort();
+            }
+            std::memcpy(p, rx_pkts.ptr + static_cast<size_t>(extra_idx) * S, S);
+            require_v3_ingest(wirehair_v3_decoder_commit_slot(dec, sl, rx_ids[extra_idx], S), "commit_slot(extra)", K);
+            ++extra_idx;
+            dres = wirehair_v3_decoder_try_decode(dec);
         }
+        auto td1 = std::chrono::steady_clock::now();
+        require_v3(dres, "decoder_try_decode", K);
+
         const double sec_try  = std::chrono::duration<double>(td1 - td_solve0).count();
         const double sec_full = std::chrono::duration<double>(td1 - td0).count();
         v3_try_dec_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / (sec_try > 1e-9 ? sec_try : 1e-9));
         v3_full_dec_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / sec_full);
 
-        if (it == 0 && std::memcmp(msg.ptr, out.ptr, static_cast<size_t>(msg_bytes)) != 0) {
-            std::fprintf(stderr, "Bench decode verification failed K=%u!\n", K);
+        if (it == 0) {
+            if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
+                std::fprintf(stderr, "FATAL: V3 decode payload mismatch at K=%u!\n", K);
+                std::abort();
+            }
+        } else if (out.ptr[0] != msg.ptr[0] ||
+                   out.ptr[out.len / 2u] != msg.ptr[out.len / 2u] ||
+                   out.ptr[out.len - 1u] != msg.ptr[out.len - 1u]) {
+            std::fprintf(stderr, "FATAL: V3 decode sentinel mismatch at K=%u it=%d!\n", K, it);
             std::abort();
         }
     }
@@ -373,43 +471,86 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
         AlignedBuf emit_sink(static_cast<size_t>(S));
 
         WirehairV2Codec v2e_setup = nullptr;
-        if (wirehair_v2_encoder_create_with_options(
-                msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e_setup) == WirehairV2_Success) {
-            AlignedBuf v2_rx(static_cast<size_t>(K) * S);
-            for (uint32_t i = 0; i < K; ++i) {
-                uint32_t b_out = 0u;
-                wirehair_v2_encode(v2e_setup, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S, &b_out);
+        require_v2(wirehair_v2_encoder_create_with_options(
+                       msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e_setup),
+                   "encoder_create_with_options(setup)", K);
+        AlignedBuf v2_rx(static_cast<size_t>(rx_cap) * S);
+        for (uint32_t i = 0; i < rx_cap; ++i) {
+            uint32_t b_out = 0u;
+            require_v2(wirehair_v2_encode(v2e_setup, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S, &b_out),
+                       "encode(setup)", K);
+            if (b_out != S) {
+                std::fprintf(stderr, "FATAL: V2 encode(setup) b_out=%u != S=%u at K=%u\n", b_out, S, K);
+                std::abort();
             }
-            wirehair_v2_free(v2e_setup);
-
-            for (int it = 0; it < v2_reps; ++it) {
-                auto t0 = std::chrono::steady_clock::now();
-                WirehairV2Codec v2e = nullptr;
-                wirehair_v2_encoder_create_with_options(
-                    msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e);
-                for (uint32_t r = 0; r < n_rep_emit; ++r) {
-                    uint32_t b_out = 0u;
-                    wirehair_v2_encode(v2e, K + r, emit_sink.ptr, S, &b_out);
-                }
-                wirehair_v2_free(v2e);
-                auto t1 = std::chrono::steady_clock::now();
-                v2_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(t1 - t0).count());
-
-                auto td0 = std::chrono::steady_clock::now();
-                WirehairV2Codec v2d = nullptr;
-                wirehair_v2_decoder_create(prof32, prof_bytes, &v2d);
-                for (uint32_t i = 0; i < K; ++i) {
-                    wirehair_v2_decode(v2d, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S);
-                }
-                uint64_t rbytes = 0ULL;
-                wirehair_v2_recover(v2d, out.ptr, msg_bytes, &rbytes);
-                wirehair_v2_free(v2d);
-                auto td1 = std::chrono::steady_clock::now();
-                v2_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(td1 - td0).count());
-            }
-            v2_enc_med = median_of(v2_enc);
-            v2_dec_med = median_of(v2_dec);
         }
+        wirehair_v2_free(v2e_setup);
+
+        for (int it = 0; it < v2_reps; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            WirehairV2Codec v2e = nullptr;
+            require_v2(wirehair_v2_encoder_create_with_options(
+                           msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e),
+                       "encoder_create_with_options", K);
+            for (uint32_t r = 0; r < n_rep_emit; ++r) {
+                uint32_t b_out = 0u;
+                require_v2(wirehair_v2_encode(v2e, K + r, emit_sink.ptr, S, &b_out), "encode", K);
+                if (b_out != S) {
+                    std::fprintf(stderr, "FATAL: V2 encode b_out=%u != S=%u at K=%u\n", b_out, S, K);
+                    std::abort();
+                }
+            }
+            wirehair_v2_free(v2e);
+            auto t1 = std::chrono::steady_clock::now();
+            v2_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(t1 - t0).count());
+
+            // Independently poison `out.ptr` before V2 decode so V3's earlier plaintext cannot mask a V2 failure!
+            if (it == 0) {
+                std::memset(out.ptr, 0x5A, out.len);
+            } else {
+                out.ptr[0]            ^= 0xFFu;
+                out.ptr[out.len / 2u] ^= 0xFFu;
+                out.ptr[out.len - 1u] ^= 0xFFu;
+            }
+
+            auto td0 = std::chrono::steady_clock::now();
+            WirehairV2Codec v2d = nullptr;
+            require_v2(wirehair_v2_decoder_create(prof32, prof_bytes, &v2d), "decoder_create", K);
+            WirehairV2Result v2_dres = WirehairV2_NeedMore;
+            for (uint32_t i = 0; i < rx_cap; ++i) {
+                v2_dres = wirehair_v2_decode(v2d, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S);
+                if (v2_dres == WirehairV2_Success) break;
+                if (v2_dres != WirehairV2_NeedMore) {
+                    require_v2(v2_dres, "decode", K);
+                }
+            }
+            require_v2(v2_dres, "decode(converge)", K);
+            uint64_t rbytes = 0ULL;
+            require_v2(wirehair_v2_recover(v2d, out.ptr, msg_bytes, &rbytes), "recover", K);
+            if (rbytes != msg_bytes) {
+                std::fprintf(stderr, "FATAL: V2 recover rbytes=%llu != msg_bytes=%llu at K=%u\n",
+                             static_cast<unsigned long long>(rbytes),
+                             static_cast<unsigned long long>(msg_bytes), K);
+                std::abort();
+            }
+            wirehair_v2_free(v2d);
+            auto td1 = std::chrono::steady_clock::now();
+            v2_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(td1 - td0).count());
+
+            if (it == 0) {
+                if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
+                    std::fprintf(stderr, "FATAL: V2 decode payload mismatch at K=%u!\n", K);
+                    std::abort();
+                }
+            } else if (out.ptr[0] != msg.ptr[0] ||
+                       out.ptr[out.len / 2u] != msg.ptr[out.len / 2u] ||
+                       out.ptr[out.len - 1u] != msg.ptr[out.len - 1u]) {
+                std::fprintf(stderr, "FATAL: V2 decode sentinel mismatch at K=%u it=%d!\n", K, it);
+                std::abort();
+            }
+        }
+        v2_enc_med = median_of(v2_enc);
+        v2_dec_med = median_of(v2_dec);
     }
 
     const double dec_live_ram_ratio =
@@ -438,17 +579,41 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
     std::fflush(stdout);
 }
 
+bool parse_u32_arg(const char* s, uint32_t lo, uint32_t hi, uint32_t* out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    if (v < static_cast<long>(lo) || v > static_cast<long>(hi)) return false;
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    wirehair_init();
-    uint32_t threads = 1u;
+    const WirehairResult init_res = wirehair_init();
+    if (init_res != Wirehair_Success) {
+        std::fprintf(stderr, "FATAL: wirehair_init() failed with %d\n", static_cast<int>(init_res));
+        return 1;
+    }
+    uint32_t threads  = 1u;
     uint32_t loss_pct = 50u;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-            threads = static_cast<uint32_t>(std::atoi(argv[++i]));
+            if (!parse_u32_arg(argv[++i], 1u, 1024u, &threads)) {
+                std::fprintf(stderr, "Invalid --threads '%s' (expected integer in [1, 1024])\n", argv[i]);
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--loss") == 0 && i + 1 < argc) {
-            loss_pct = static_cast<uint32_t>(std::atoi(argv[++i]));
+            if (!parse_u32_arg(argv[++i], 0u, 99u, &loss_pct)) {
+                std::fprintf(stderr, "Invalid --loss '%s' (expected integer in [0, 99])\n", argv[i]);
+                return 1;
+            }
+        } else {
+            std::fprintf(stderr, "Usage: %s [--threads 1..1024] [--loss 0..99]\n", argv[0]);
+            return 1;
         }
     }
 
@@ -462,6 +627,9 @@ int main(int argc, char** argv) {
 
     std::printf("=== Wirehair V3.0 vs V2.0 Benchmark (ISA=%s, S=1408 B, Loss=%u%%, Threads=%u) ===\n",
                 wirehair_v3_active_isa_name(WirehairV3Isa_Auto), loss_pct, threads);
+    if (loss_pct == 0u) {
+        std::printf("Note: Loss=0%% exercises the L0 0-loss systematic fast path during commit_slot (Full Dec = full zero-copy ingest; TryDecode = O(1) already-solved check).\n");
+    }
     std::printf("%-9s | %7s | %3s | %11s | %11s | %11s | %11s | %11s | %18s | %15s\n",
                 "Regime", "K", "Thr", "Cold Enc", "Warm Enc", "PrepEmit", "TryDecode", "Full Dec",
                 "WH2 Enc / Dec", "RAM Enc / Dec");
