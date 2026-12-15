@@ -351,6 +351,147 @@ void scalar_r0_gf32_matmul(
     }
 }
 
+void scalar_sample_feistel_cands(
+    uint32_t* out_cands,
+    uint32_t target_cnt,
+    uint32_t start_cur,
+    uint32_t bits,
+    uint32_t win_tot,
+    uint64_t fkey) noexcept
+{
+    const uint32_t dom_mask = (1u << bits) - 1u;
+    uint32_t cur = start_cur;
+    uint32_t cnt = 0u;
+    while (cnt < target_cnt) {
+        const uint32_t c0 = wh3_feistel_bits((cur + 0u) & dom_mask, bits, fkey);
+        const uint32_t c1 = wh3_feistel_bits((cur + 1u) & dom_mask, bits, fkey);
+        const uint32_t c2 = wh3_feistel_bits((cur + 2u) & dom_mask, bits, fkey);
+        const uint32_t c3 = wh3_feistel_bits((cur + 3u) & dom_mask, bits, fkey);
+        cur = (cur + 4u) & dom_mask;
+        if (c0 < win_tot) out_cands[cnt++] = c0;
+        if (c1 < win_tot) out_cands[cnt++] = c1;
+        if (c2 < win_tot) out_cands[cnt++] = c2;
+        if (c3 < win_tot) out_cands[cnt++] = c3;
+    }
+}
+
+void scalar_fpe_bijection_batch(
+    uint64_t* out_y,
+    const uint64_t* in_x,
+    const uint64_t* domain,
+    const uint32_t* bits,
+    const uint64_t* key,
+    uint32_t count) noexcept
+{
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t b = bits[i];
+        const uint64_t dom = domain[i];
+        const uint64_t k = key[i];
+        uint64_t y = wh3_feistel_u64(in_x[i], b, k);
+        while (y >= dom) {
+            y = wh3_feistel_u64(y, b, k);
+        }
+        out_y[i] = y;
+    }
+}
+
+template <typename ColIdx>
+uint64_t scalar_xor_aux_masks_tmpl(const ColIdx* cols, uint32_t cnt, uint64_t mask_key) noexcept {
+    uint64_t t0 = 0ULL, t1 = 0ULL, t2 = 0ULL, t3 = 0ULL;
+    uint32_t i = 0u;
+    for (; i + 4u <= cnt; i += 4u) {
+        t0 ^= wh3_col_aux_mask64(mask_key, cols[i + 0u]);
+        t1 ^= wh3_col_aux_mask64(mask_key, cols[i + 1u]);
+        t2 ^= wh3_col_aux_mask64(mask_key, cols[i + 2u]);
+        t3 ^= wh3_col_aux_mask64(mask_key, cols[i + 3u]);
+    }
+    for (; i < cnt; ++i) t0 ^= wh3_col_aux_mask64(mask_key, cols[i]);
+    return (t0 ^ t1) ^ (t2 ^ t3);
+}
+
+uint64_t scalar_xor_aux_masks_u16(const uint16_t* cols, uint32_t cnt, uint64_t mk) noexcept { return scalar_xor_aux_masks_tmpl(cols, cnt, mk); }
+uint64_t scalar_xor_aux_masks_u32(const uint32_t* cols, uint32_t cnt, uint64_t mk) noexcept { return scalar_xor_aux_masks_tmpl(cols, cnt, mk); }
+
+void scalar_accum_sketch8_tags(
+    uint64_t* bkt_tag,
+    uint64_t* bkt_free,
+    const uint64_t* total_tag,
+    const uint64_t* total_free,
+    uint32_t c_beg,
+    uint32_t c_end,
+    uint64_t sketch_key,
+    bool has_free) noexcept
+{
+    for (uint32_t c = c_beg; c < c_end; ++c) {
+        const uint64_t h48 = wh3_cube8_sketch48(c, sketch_key);
+        const uint64_t tg  = total_tag[c];
+        if (!has_free) {
+            for (uint32_t bk = 0u; bk < 8u; ++bk) {
+                bkt_tag[bk * 64u + static_cast<uint32_t>((h48 >> (6u * bk)) & 63ULL)] ^= tg;
+            }
+        } else {
+            const uint64_t fr = total_free[c];
+            for (uint32_t bk = 0u; bk < 8u; ++bk) {
+                const uint32_t idx = bk * 64u + static_cast<uint32_t>((h48 >> (6u * bk)) & 63ULL);
+                bkt_tag[idx]  ^= tg;
+                bkt_free[idx] ^= fr;
+            }
+        }
+    }
+}
+
+template <typename ColIdx>
+void scalar_propagate_peel_64b_tmpl(
+    uint8_t* slab_buf,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges,
+    uint32_t t_start,
+    uint32_t p0_count,
+    const uint16_t* res_deg,
+    const ColIdx* res_edges,
+    uint32_t q_count,
+    uint64_t* work_bres,
+    uint32_t bwords,
+    uint32_t w_off,
+    uint32_t w_cnt) noexcept
+{
+    auto* s64 = reinterpret_cast<uint64_t*>(slab_buf);
+    const ColIdx* ep = peel_edges;
+    for (uint32_t t = t_start; t < p0_count; ++t) {
+        const uint32_t d = peel_deg[t];
+        uint64_t a0=0, a1=0, a2=0, a3=0, a4=0, a5=0, a6=0, a7=0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint64_t* sp = s64 + static_cast<size_t>(ep[i]) * 8u;
+            a0 ^= sp[0]; a1 ^= sp[1]; a2 ^= sp[2]; a3 ^= sp[3];
+            a4 ^= sp[4]; a5 ^= sp[5]; a6 ^= sp[6]; a7 ^= sp[7];
+        }
+        ep += d;
+        uint64_t* dp = s64 + static_cast<size_t>(piv_col[t]) * 8u;
+        dp[0] = a0; dp[1] = a1; dp[2] = a2; dp[3] = a3;
+        dp[4] = a4; dp[5] = a5; dp[6] = a6; dp[7] = a7;
+    }
+    const ColIdx* rp = res_edges;
+    for (uint32_t k = 0; k < q_count; ++k) {
+        const uint32_t d = res_deg[k];
+        uint64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint64_t* sp = s64 + static_cast<size_t>(rp[i]) * 8u;
+            for (uint32_t w = 0; w < w_cnt; ++w) a[w] ^= sp[w];
+        }
+        rp += d;
+        uint64_t* out = work_bres + static_cast<size_t>(k) * bwords + w_off;
+        for (uint32_t w = 0; w < w_cnt; ++w) out[w] = a[w];
+    }
+}
+
+void scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    scalar_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+void scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    scalar_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+
 constexpr Wh3KernelTable kScalarTable = {
     "SCALAR",
     WirehairV3Isa_Scalar,
@@ -367,7 +508,14 @@ constexpr Wh3KernelTable kScalarTable = {
     scalar_r0_gf8_matmul,
     scalar_r0_gf16_matmul,
     scalar_r0_gf32_matmul,
-    nullptr
+    nullptr,
+    scalar_sample_feistel_cands,
+    scalar_fpe_bijection_batch,
+    scalar_xor_aux_masks_u16,
+    scalar_xor_aux_masks_u32,
+    scalar_accum_sketch8_tags,
+    scalar_propagate_peel_64b_u16,
+    scalar_propagate_peel_64b_u32
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -462,6 +610,13 @@ void wh3_scalar_r0_gf32_mul_add(uint8_t* d, const uint8_t* s, uint32_t c, size_t
 void wh3_scalar_r0_gf8_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint8_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf8_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
 void wh3_scalar_r0_gf16_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint16_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf16_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
 void wh3_scalar_r0_gf32_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint32_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf32_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
+void wh3_scalar_sample_feistel_cands(uint32_t* o, uint32_t tc, uint32_t sc, uint32_t b, uint32_t wt, uint64_t fk) noexcept { scalar_sample_feistel_cands(o, tc, sc, b, wt, fk); }
+void wh3_scalar_fpe_bijection_batch(uint64_t* oy, const uint64_t* ix, const uint64_t* dom, const uint32_t* b, const uint64_t* k, uint32_t cnt) noexcept { scalar_fpe_bijection_batch(oy, ix, dom, b, k, cnt); }
+uint64_t wh3_scalar_xor_aux_masks_u16(const uint16_t* c, uint32_t n, uint64_t mk) noexcept { return scalar_xor_aux_masks_u16(c, n, mk); }
+uint64_t wh3_scalar_xor_aux_masks_u32(const uint32_t* c, uint32_t n, uint64_t mk) noexcept { return scalar_xor_aux_masks_u32(c, n, mk); }
+void wh3_scalar_accum_sketch8_tags(uint64_t* bt, uint64_t* bf, const uint64_t* tt, const uint64_t* tf, uint32_t cb, uint32_t ce, uint64_t sk, bool hf) noexcept { scalar_accum_sketch8_tags(bt, bf, tt, tf, cb, ce, sk, hf); }
+void wh3_scalar_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u16(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
+void wh3_scalar_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept { scalar_propagate_peel_64b_u32(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc); }
 
 const Wh3KernelTable& wh3_kernels_scalar() noexcept {
     return kScalarTable;

@@ -188,6 +188,69 @@ void neon_r0_gf8_matmul(
     }
 }
 
+template <typename ColIdx>
+void neon_propagate_peel_64b_tmpl(
+    uint8_t* slab_buf,
+    const ColIdx* piv_col,
+    const uint16_t* peel_deg,
+    const ColIdx* peel_edges,
+    uint32_t t_start,
+    uint32_t p0_count,
+    const uint16_t* res_deg,
+    const ColIdx* res_edges,
+    uint32_t q_count,
+    uint64_t* work_bres,
+    uint32_t bwords,
+    uint32_t w_off,
+    uint32_t w_cnt) noexcept
+{
+    const ColIdx* ep = peel_edges;
+    for (uint32_t t = t_start; t < p0_count; ++t) {
+        const uint32_t d = peel_deg[t];
+        uint64x2_t a0 = vdupq_n_u64(0), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint64_t* sp = reinterpret_cast<const uint64_t*>(slab_buf + static_cast<size_t>(ep[i]) * 64u);
+            a0 = veorq_u64(a0, vld1q_u64(sp + 0));
+            a1 = veorq_u64(a1, vld1q_u64(sp + 2));
+            a2 = veorq_u64(a2, vld1q_u64(sp + 4));
+            a3 = veorq_u64(a3, vld1q_u64(sp + 6));
+        }
+        ep += d;
+        uint64_t* dp = reinterpret_cast<uint64_t*>(slab_buf + static_cast<size_t>(piv_col[t]) * 64u);
+        vst1q_u64(dp + 0, a0);
+        vst1q_u64(dp + 2, a1);
+        vst1q_u64(dp + 4, a2);
+        vst1q_u64(dp + 6, a3);
+    }
+    alignas(16) uint64_t tmp[8];
+    const ColIdx* rp = res_edges;
+    for (uint32_t k = 0u; k < q_count; ++k) {
+        const uint32_t d = res_deg[k];
+        uint64x2_t a0 = vdupq_n_u64(0), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const uint64_t* sp = reinterpret_cast<const uint64_t*>(slab_buf + static_cast<size_t>(rp[i]) * 64u);
+            a0 = veorq_u64(a0, vld1q_u64(sp + 0));
+            a1 = veorq_u64(a1, vld1q_u64(sp + 2));
+            a2 = veorq_u64(a2, vld1q_u64(sp + 4));
+            a3 = veorq_u64(a3, vld1q_u64(sp + 6));
+        }
+        rp += d;
+        vst1q_u64(tmp + 0, a0);
+        vst1q_u64(tmp + 2, a1);
+        vst1q_u64(tmp + 4, a2);
+        vst1q_u64(tmp + 6, a3);
+        uint64_t* out = work_bres + static_cast<size_t>(k) * bwords + w_off;
+        for (uint32_t w = 0u; w < w_cnt; ++w) out[w] = tmp[w];
+    }
+}
+
+void neon_propagate_peel_64b_u16(uint8_t* sb, const uint16_t* pc, const uint16_t* pd, const uint16_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint16_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    neon_propagate_peel_64b_tmpl<uint16_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+void neon_propagate_peel_64b_u32(uint8_t* sb, const uint32_t* pc, const uint16_t* pd, const uint32_t* pe, uint32_t ts, uint32_t p0, const uint16_t* rd, const uint32_t* re, uint32_t qc, uint64_t* wb, uint32_t bw, uint32_t wo, uint32_t wc) noexcept {
+    neon_propagate_peel_64b_tmpl<uint32_t>(sb, pc, pd, pe, ts, p0, rd, re, qc, wb, bw, wo, wc);
+}
+
 constexpr Wh3KernelTable kNeonTable = {
     "NEON",
     WirehairV3Isa_NEON,
@@ -204,7 +267,14 @@ constexpr Wh3KernelTable kNeonTable = {
     neon_r0_gf8_matmul,
     wh3_scalar_r0_gf16_matmul,
     wh3_scalar_r0_gf32_matmul,
-    nullptr
+    nullptr,
+    wh3_scalar_sample_feistel_cands,
+    wh3_scalar_fpe_bijection_batch,
+    wh3_scalar_xor_aux_masks_u16,
+    wh3_scalar_xor_aux_masks_u32,
+    wh3_scalar_accum_sketch8_tags,
+    neon_propagate_peel_64b_u16,
+    neon_propagate_peel_64b_u32
 };
 
 } // namespace

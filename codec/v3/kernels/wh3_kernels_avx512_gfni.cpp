@@ -861,7 +861,14 @@ constexpr Wh3KernelTable kAvx512GfniTable = {
     avx512_gfni_r0_gf8_matmul,
     avx512_gfni_r0_gf16_matmul,
     avx512_gfni_r0_gf32_matmul,
-    avx512_gfni_r0_gf8_build_merged_cauchy
+    avx512_gfni_r0_gf8_build_merged_cauchy,
+    wh3_avx512_sample_feistel_cands,
+    wh3_avx512_fpe_bijection_batch,
+    wh3_avx512_xor_aux_masks_u16,
+    wh3_avx512_xor_aux_masks_u32,
+    wh3_avx512_accum_sketch8_tags,
+    wh3_avx512_propagate_peel_64b_u16,
+    wh3_avx512_propagate_peel_64b_u32
 };
 
 } // namespace
