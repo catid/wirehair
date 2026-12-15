@@ -253,6 +253,105 @@ void ssse3_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, siz
     }
 }
 
+// Shared-nibble 2-row x 64B (4-XMM) register-tiled SSSE3 GF(2^8) GEMM
+void ssse3_r0_gf8_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint8_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t len) noexcept
+{
+    if (len == 0u || n_rows == 0u) return;
+    if (n_cols == 0u) {
+        for (uint32_t r = 0; r < n_rows; ++r) std::memset(dst_ptrs[r] + dst_off, 0, len);
+        return;
+    }
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    uint32_t r = 0u;
+    for (; r + 2u <= n_rows; r += 2u) {
+        uint8_t* d0 = dst_ptrs[r + 0u] + dst_off;
+        uint8_t* d1 = dst_ptrs[r + 1u] + dst_off;
+        const uint8_t* cr0 = coeffs_rxc + static_cast<size_t>(r + 0u) * n_cols;
+        const uint8_t* cr1 = coeffs_rxc + static_cast<size_t>(r + 1u) * n_cols;
+        size_t off = 0u;
+        for (; off + 64u <= len; off += 64u) {
+            __m128i a0_0 = _mm_setzero_si128(), a0_1 = _mm_setzero_si128(), a0_2 = _mm_setzero_si128(), a0_3 = _mm_setzero_si128();
+            __m128i a1_0 = _mm_setzero_si128(), a1_1 = _mm_setzero_si128(), a1_2 = _mm_setzero_si128(), a1_3 = _mm_setzero_si128();
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                const uint8_t c0 = cr0[c], c1 = cr1[c];
+                if ((c0 | c1) == 0u) continue;
+                alignas(16) uint8_t l0_lo[16], l0_hi[16], l1_lo[16], l1_hi[16];
+                gf8_build_nibble_luts(c0, l0_lo, l0_hi);
+                gf8_build_nibble_luts(c1, l1_lo, l1_hi);
+                const __m128i t0_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(l0_lo));
+                const __m128i t0_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(l0_hi));
+                const __m128i t1_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(l1_lo));
+                const __m128i t1_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(l1_hi));
+                const uint8_t* sp = src_ptrs[c] + src_off + off;
+                auto step = [&](int k, __m128i& r0a, __m128i& r1a) {
+                    const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + k * 16));
+                    const __m128i lo = _mm_and_si128(v, mask0f);
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
+                    r0a = _mm_xor_si128(r0a, _mm_xor_si128(_mm_shuffle_epi8(t0_lo, lo), _mm_shuffle_epi8(t0_hi, hi)));
+                    r1a = _mm_xor_si128(r1a, _mm_xor_si128(_mm_shuffle_epi8(t1_lo, lo), _mm_shuffle_epi8(t1_hi, hi)));
+                };
+                step(0, a0_0, a1_0);
+                step(1, a0_1, a1_1);
+                step(2, a0_2, a1_2);
+                step(3, a0_3, a1_3);
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + off +  0), a0_0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + off + 16), a0_1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + off + 32), a0_2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + off + 48), a0_3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + off +  0), a1_0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + off + 16), a1_1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + off + 32), a1_2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + off + 48), a1_3);
+        }
+        if (off < len) {
+            std::memset(d0 + off, 0, len - off);
+            std::memset(d1 + off, 0, len - off);
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                if (cr0[c]) ssse3_r0_gf8_mul_add(d0 + off, src_ptrs[c] + src_off + off, cr0[c], len - off);
+                if (cr1[c]) ssse3_r0_gf8_mul_add(d1 + off, src_ptrs[c] + src_off + off, cr1[c], len - off);
+            }
+        }
+    }
+    for (; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        std::memset(dst, 0, len);
+        const uint8_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (cr[c]) ssse3_r0_gf8_mul_add(dst, src_ptrs[c] + src_off, cr[c], len);
+        }
+    }
+}
+
+void ssse3_r0_gf16_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint16_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t even_len) noexcept
+{
+    if (even_len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        std::memset(dst, 0, even_len);
+        const uint16_t* cr = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (cr[c]) ssse3_r0_gf16_mul_add(dst, src_ptrs[c] + src_off, cr[c], even_len);
+        }
+    }
+}
+
 constexpr Wh3KernelTable kSsse3Table = {
     "SSSE3",
     WirehairV3Isa_SSSE3,
@@ -265,7 +364,11 @@ constexpr Wh3KernelTable kSsse3Table = {
     ssse3_gf64_matvec_lanes,
     ssse3_r0_gf8_mul_add,
     ssse3_r0_gf16_mul_add,
-    wh3_scalar_r0_gf32_mul_add
+    wh3_scalar_r0_gf32_mul_add,
+    ssse3_r0_gf8_matmul,
+    ssse3_r0_gf16_matmul,
+    wh3_scalar_r0_gf32_matmul,
+    nullptr
 };
 
 } // namespace

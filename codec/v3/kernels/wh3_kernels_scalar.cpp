@@ -288,6 +288,69 @@ void scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, si
     }
 }
 
+void scalar_r0_gf8_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint8_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t len) noexcept
+{
+    if (len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        std::memset(dst, 0, len);
+        const uint8_t* crow = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (crow[c] != 0u) scalar_r0_gf8_mul_add(dst, src_ptrs[c] + src_off, crow[c], len);
+        }
+    }
+}
+
+void scalar_r0_gf16_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint16_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t even_len) noexcept
+{
+    if (even_len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        std::memset(dst, 0, even_len);
+        const uint16_t* crow = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (crow[c] != 0u) scalar_r0_gf16_mul_add(dst, src_ptrs[c] + src_off, crow[c], even_len);
+        }
+    }
+}
+
+void scalar_r0_gf32_matmul(
+    uint8_t* const* dst_ptrs,
+    size_t dst_off,
+    const uint8_t* const* src_ptrs,
+    size_t src_off,
+    const uint32_t* coeffs_rxc,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    size_t mult4_len) noexcept
+{
+    if (mult4_len == 0u || n_rows == 0u) return;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = dst_ptrs[r] + dst_off;
+        std::memset(dst, 0, mult4_len);
+        const uint32_t* crow = coeffs_rxc + static_cast<size_t>(r) * n_cols;
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            if (crow[c] != 0u) scalar_r0_gf32_mul_add(dst, src_ptrs[c] + src_off, crow[c], mult4_len);
+        }
+    }
+}
+
 constexpr Wh3KernelTable kScalarTable = {
     "SCALAR",
     WirehairV3Isa_Scalar,
@@ -300,7 +363,11 @@ constexpr Wh3KernelTable kScalarTable = {
     scalar_gf64_matvec_lanes,
     scalar_r0_gf8_mul_add,
     scalar_r0_gf16_mul_add,
-    scalar_r0_gf32_mul_add
+    scalar_r0_gf32_mul_add,
+    scalar_r0_gf8_matmul,
+    scalar_r0_gf16_matmul,
+    scalar_r0_gf32_matmul,
+    nullptr
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -392,6 +459,9 @@ void wh3_scalar_apply_tag64_table(uint8_t* d, uint64_t m, const uint8_t* t, size
 void wh3_scalar_gf64_matvec_lanes(uint8_t* o, const uint64_t* M, const uint8_t* r, uint32_t fr, uint32_t hc, size_t ls, size_t nl) noexcept { scalar_gf64_matvec_lanes(o, M, r, fr, hc, ls, nl); }
 void wh3_scalar_r0_gf16_mul_add(uint8_t* d, const uint8_t* s, uint16_t c, size_t l) noexcept { scalar_r0_gf16_mul_add(d, s, c, l); }
 void wh3_scalar_r0_gf32_mul_add(uint8_t* d, const uint8_t* s, uint32_t c, size_t l) noexcept { scalar_r0_gf32_mul_add(d, s, c, l); }
+void wh3_scalar_r0_gf8_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint8_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf8_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
+void wh3_scalar_r0_gf16_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint16_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf16_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
+void wh3_scalar_r0_gf32_matmul(uint8_t* const* dp, size_t doff, const uint8_t* const* sp, size_t soff, const uint32_t* cf, uint32_t nr, uint32_t nc, size_t l) noexcept { scalar_r0_gf32_matmul(dp, doff, sp, soff, cf, nr, nc, l); }
 
 const Wh3KernelTable& wh3_kernels_scalar() noexcept {
     return kScalarTable;
