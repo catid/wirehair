@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 
 namespace wirehair_v3 {
 
@@ -11,13 +14,18 @@ namespace wirehair_v3 {
 // Baseline-Clean Bit Utilities (Zero popcnt / tzcnt / lzcnt SIMD emission!)
 // ============================================================================
 
-inline uint32_t wh3_popcount32(uint32_t x) noexcept {
+inline constexpr uint32_t wh3_popcount32(uint32_t x) noexcept {
     x = x - ((x >> 1) & 0x55555555u);
     x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
     return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
 }
 
-inline uint32_t wh3_ctz32(uint32_t x) noexcept {
+inline constexpr uint32_t wh3_popcount64(uint64_t x) noexcept {
+    return wh3_popcount32(static_cast<uint32_t>(x)) +
+           wh3_popcount32(static_cast<uint32_t>(x >> 32));
+}
+
+inline constexpr uint32_t wh3_ctz32(uint32_t x) noexcept {
     if (x == 0u) return 32u;
     uint32_t n = 0u;
     if ((x & 0x0000FFFFu) == 0u) { n += 16u; x >>= 16; }
@@ -28,7 +36,13 @@ inline uint32_t wh3_ctz32(uint32_t x) noexcept {
     return n;
 }
 
-inline uint32_t wh3_bit_ceil32(uint32_t x) noexcept {
+inline constexpr uint32_t wh3_ctz64(uint64_t x) noexcept {
+    if (x == 0ULL) return 64u;
+    const uint32_t lo = static_cast<uint32_t>(x);
+    return (lo != 0u) ? wh3_ctz32(lo) : (32u + wh3_ctz32(static_cast<uint32_t>(x >> 32)));
+}
+
+inline constexpr uint32_t wh3_bit_ceil32(uint32_t x) noexcept {
     if (x <= 1u) return 1u;
     --x;
     x |= x >> 1;
@@ -39,13 +53,45 @@ inline uint32_t wh3_bit_ceil32(uint32_t x) noexcept {
     return x + 1u;
 }
 
-inline uint32_t wh3_floor_log2_u32(uint32_t x) noexcept {
+inline constexpr uint32_t wh3_ceil_log2_u32(uint32_t x) noexcept {
+    if (x <= 1u) return 1u;
     uint32_t r = 0u;
-    while (x > 1u) {
-        x >>= 1;
+    uint32_t v = x - 1u;
+    while (v > 0u) {
+        v >>= 1;
         ++r;
     }
     return r;
+}
+
+// ============================================================================
+// Portable Exact 128-Bit Unsigned Multiply-High (0% compiler divergence!)
+// ============================================================================
+
+inline constexpr uint64_t wh3_umul128_portable(uint64_t a, uint64_t b, uint64_t& out_hi) noexcept {
+    const uint64_t a0  = a & 0xFFFFFFFFULL;
+    const uint64_t a1  = a >> 32;
+    const uint64_t b0  = b & 0xFFFFFFFFULL;
+    const uint64_t b1  = b >> 32;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    out_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return (p00 & 0xFFFFFFFFULL) | (mid << 32);
+}
+
+inline uint64_t wh3_umul128(uint64_t a, uint64_t b, uint64_t& out_hi) noexcept {
+#if defined(__SIZEOF_INT128__)
+    const wh3_u128 prod = static_cast<wh3_u128>(a) * static_cast<wh3_u128>(b);
+    out_hi = static_cast<uint64_t>(prod >> 64);
+    return static_cast<uint64_t>(prod);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    return _umul128(a, b, &out_hi);
+#else
+    return wh3_umul128_portable(a, b, out_hi);
+#endif
 }
 
 // ============================================================================
@@ -64,7 +110,7 @@ struct Wh3Arena {
     static bool add_bytes_checked(size_t& total, size_t count, size_t elem_bytes, size_t align = 64u) noexcept {
         if (count == 0u || elem_bytes == 0u) return true;
         if (count > (~size_t(0)) / elem_bytes) return false;
-        const size_t bytes = count * elem_bytes;
+        const size_t bytes   = count * elem_bytes;
         const size_t aligned = align_up(total, align);
         if (aligned < total || bytes > (~size_t(0)) - aligned) return false;
         total = aligned + bytes;
@@ -72,9 +118,10 @@ struct Wh3Arena {
     }
 
     void* alloc_bytes(size_t n, size_t a = 64u) noexcept {
-        if (n == 0u) return base + used;
         const size_t off = align_up(used, a);
-        if (off < used || off > cap || n > cap - off) return nullptr;
+        if (off < used || off > cap) return nullptr;
+        if (n == 0u) return base + off;
+        if (n > cap - off) return nullptr;
         used = off + n;
         return base + off;
     }
@@ -88,85 +135,182 @@ struct Wh3Arena {
 };
 
 // ============================================================================
-// Deterministic PRNGs, Bijections, Keyed 6x64 Feistel Sketch & Keyed Rotor
+// Deterministic PRNGs, Bijections, 8x64 GF(2^24)* Cube Sketch & Keyed Rotor
 // ============================================================================
 
 struct Wh3SplitMix64 {
     uint64_t s;
     explicit constexpr Wh3SplitMix64(uint64_t seed = 1ULL) noexcept : s(seed) {}
 
-    inline uint64_t next() noexcept {
+    inline constexpr uint64_t next() noexcept {
         uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         return z ^ (z >> 31);
     }
 
-    // Exact 64-bit multiply-high Lemire reduction (0% 24-bit truncation bug at 4M!)
+    // Exact 64-bit multiply-high Lemire reduction (bit-exact across GCC, Clang, MSVC & 32-bit!)
     inline uint32_t bound(uint32_t range) noexcept {
         if (range <= 1u) return 0u;
-#if defined(__SIZEOF_INT128__)
-        return static_cast<uint32_t>((static_cast<wh3_u128>(next()) * static_cast<wh3_u128>(range)) >> 64);
-#else
-        return static_cast<uint32_t>(next() % range);
-#endif
+        uint64_t hi = 0ULL;
+        wh3_umul128(next(), static_cast<uint64_t>(range), hi);
+        return static_cast<uint32_t>(hi);
+    }
+
+    inline constexpr uint32_t bound_portable(uint32_t range) noexcept {
+        if (range <= 1u) return 0u;
+        uint64_t hi = 0ULL;
+        wh3_umul128_portable(next(), static_cast<uint64_t>(range), hi);
+        return static_cast<uint32_t>(hi);
     }
 };
 
-inline uint64_t wh3_rol64(uint64_t x, int r) noexcept {
-    return (x << r) | (x >> (64 - r));
-}
-
-inline void wh3_arx128(uint64_t id, uint64_t k0, uint64_t k1, uint64_t& a, uint64_t& b) noexcept {
-    a = (id ^ k0) + 0x9E3779B97F4A7C15ULL;
-    b = ((id << 1) ^ k1) + 0xBF58476D1CE4E5B9ULL;
-    for (int r = 0; r < 3; ++r) {
-        a += b;
-        b = wh3_rol64(b, 13) ^ a;
-        a = wh3_rol64(a, 32) + b;
-        b = wh3_rol64(b, 17) ^ a;
-        a += 0x94D049BB133111EBULL * static_cast<uint64_t>(r + 1);
-    }
-}
-
-// Fast 64-bit non-cryptographic payload fingerprint for duplicate-ID conflict detection
-inline uint64_t wh3_fingerprint_bytes(const void* data, size_t len, uint32_t packet_id) noexcept {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    uint64_t h0 = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(packet_id) * 0xBF58476D1CE4E5B9ULL);
-    uint64_t h1 = 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(len);
-    size_t i = 0;
-    for (; i + 8 <= len; i += 8) {
-        uint64_t w = 0;
-        std::memcpy(&w, p + i, 8);
-        h0 = wh3_rol64(h0 ^ w, 27) * 0x94D049BB133111EBULL;
-        h1 = (h1 + w) * 0xBF58476D1CE4E5B9ULL;
-    }
-    if (i < len) {
-        uint64_t tail = 0;
-        for (size_t k = i; k < len; ++k) {
-            tail |= static_cast<uint64_t>(p[k]) << (8u * (k - i));
-        }
-        h0 ^= tail;
-        h0 *= 0x94D049BB133111EBULL;
-    }
-    return (h0 ^ wh3_rol64(h1, 31) ^ (h0 >> 33));
-}
-
-// Certified E3b Keyed 36-bit 4-round balanced Feistel bijection (18+18 bits) -> 6x64 = 384 buckets
-inline uint64_t wh3_keyed_feistel36(uint32_t col, uint64_t key) noexcept {
-    uint32_t l = col & 0x3FFFFu;
-    uint32_t r = (col >> 18) & 0x3FFFFu;
+// 24-bit (12+12) 4-round balanced Feistel permutation on [0, 2^24)
+inline constexpr uint32_t wh3_feistel24(uint32_t x24, uint64_t key) noexcept {
+    uint32_t l = x24 & 0xFFFu;
+    uint32_t r = (x24 >> 12) & 0xFFFu;
     for (int rnd = 0; rnd < 4; ++rnd) {
-        uint64_t z = ((static_cast<uint64_t>(r) ^ (key >> (rnd * 11))) +
+        uint64_t z = ((static_cast<uint64_t>(r) ^ (key >> (rnd * 13))) +
                       0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(rnd + 1));
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        const uint32_t f  = static_cast<uint32_t>(z >> 27) & 0x3FFFFu;
+        const uint32_t f  = static_cast<uint32_t>(z >> 32) & 0xFFFu;
         const uint32_t nl = r;
         const uint32_t nr = l ^ f;
         l = nl;
         r = nr;
     }
-    return static_cast<uint64_t>(l) | (static_cast<uint64_t>(r) << 18);
+    return l | (r << 12);
+}
+
+// Strict bijection {0 .. 2^24 - 2} -> GF(2^24)^* = {1 .. 2^24 - 1}:
+// If pi(col + 1) == 0, redirects to pi(0) != 0 (guaranteed unused by any other x >= 1!).
+inline constexpr uint32_t wh3_feistel24_nz(uint32_t col, uint64_t key) noexcept {
+    uint32_t y = wh3_feistel24((col + 1u) & 0xFFFFFFu, key);
+    if (y == 0u) y = wh3_feistel24(0u, key);
+    return y;
+}
+
+// Multiplication in GF(2^24) = F_2[X] / (X^24 + X^4 + X^3 + X + 1) (0x100001B)
+inline constexpr uint32_t wh3_gf24_mul(uint32_t a, uint32_t b) noexcept {
+    a &= 0xFFFFFFu;
+    b &= 0xFFFFFFu;
+    uint32_t res = 0u;
+    for (int i = 0; i < 24; ++i) {
+        if ((b >> i) & 1u) res ^= a;
+        const uint32_t hi = (a >> 23) & 1u;
+        a = (a << 1) & 0xFFFFFFu;
+        if (hi) a ^= 0x1Bu;
+    }
+    return res;
+}
+
+// L5 Certified 8x64 (512-bucket, 32 KiB L1D) One-Hot GF(2^24)^* Cube Sketch (provable d_min >= 6!):
+// Packs 48-bit (v_c, v_c^3) in (GF(2^24)^*)^2 -> 8 x 6-bit bucket indices!
+inline constexpr uint64_t wh3_cube8_sketch48(uint32_t col, uint64_t sketch_key) noexcept {
+    const uint32_t v  = wh3_feistel24_nz(col, sketch_key);
+    const uint32_t v2 = wh3_gf24_mul(v, v);
+    const uint32_t v3 = wh3_gf24_mul(v2, v);
+    return static_cast<uint64_t>(v) | (static_cast<uint64_t>(v3) << 24);
+}
+
+inline constexpr uint32_t wh3_ceil_log2_u64(uint64_t x) noexcept {
+    if (x <= 1ULL) return 1u;
+    uint32_t r = 0u;
+    uint64_t v = x - 1ULL;
+    while (v > 0ULL) {
+        v >>= 1;
+        ++r;
+    }
+    return r;
+}
+
+// 64-bit generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 62)
+inline constexpr uint64_t wh3_feistel_u64(uint64_t x, uint32_t bits, uint64_t key) noexcept {
+    const uint32_t a_bits = bits >> 1;
+    const uint32_t b_bits = bits - a_bits;
+    const uint64_t a_mask = (1ULL << a_bits) - 1ULL;
+    const uint64_t b_mask = (1ULL << b_bits) - 1ULL;
+    uint64_t l = x & a_mask;
+    uint64_t r = (x >> a_bits) & b_mask;
+    for (int rnd = 0; rnd < 4; ++rnd) {
+        uint64_t z1 = (r ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
+        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBULL;
+        l ^= (z1 >> 32) & a_mask;
+
+        uint64_t z2 = (l ^ ((key >> 17) | (key << 47))) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
+        z2 = (z2 ^ (z2 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
+        r ^= (z2 >> 32) & b_mask;
+    }
+    return l | (r << a_bits);
+}
+
+// Exact Black-Rogaway cycle-walked Format-Preserving Bijection on [0, domain) (4 <= domain <= 2^62):
+// Maps every x in [0, domain) 1-to-1 and uniformly onto [0, domain) in < 2 expected iterations!
+inline constexpr uint64_t wh3_fpe_bijection_u64(uint64_t x, uint64_t domain, uint64_t key) noexcept {
+    const uint32_t bits = (domain <= 4ULL) ? 2u : wh3_ceil_log2_u64(domain);
+    uint64_t y = wh3_feistel_u64(x, bits, key);
+    while (y >= domain) {
+        y = wh3_feistel_u64(y, bits, key);
+    }
+    return y;
+}
+
+// Generalized balanced Feistel permutation on [0, 2^bits) (2 <= bits <= 20) for cycle-walked active sampling!
+inline constexpr uint32_t wh3_feistel_bits(uint32_t x, uint32_t bits, uint64_t key) noexcept {
+    const uint32_t a_bits = bits >> 1;
+    const uint32_t b_bits = bits - a_bits;
+    const uint32_t a_mask = (1u << a_bits) - 1u;
+    const uint32_t b_mask = (1u << b_bits) - 1u;
+    uint32_t l = x & a_mask;
+    uint32_t r = (x >> a_bits) & b_mask;
+    for (int rnd = 0; rnd < 4; ++rnd) {
+        // Alternate half widths cleanly: (l:a, r:b) -> (nl = r:b, nr = l ^ F(r):a) -> swap Roles!
+        uint64_t z1 = (static_cast<uint64_t>(r) ^ key) + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(2 * rnd + 1);
+        z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        l ^= static_cast<uint32_t>(z1 >> 32) & a_mask;
+
+        uint64_t z2 = (static_cast<uint64_t>(l) ^ (key >> 17)) + 0x94D049BB133111EBULL * static_cast<uint64_t>(2 * rnd + 2);
+        z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
+        r ^= static_cast<uint32_t>(z2 >> 32) & b_mask;
+    }
+    return l | (r << a_bits);
+}
+
+// Exact overflow-safe binomial coefficient C(n, k) for n <= 65,536 and k in {0..4}
+inline constexpr uint64_t wh3_binom_small(uint32_t n, uint32_t k) noexcept {
+    if (k == 0u) return 1ULL;
+    if (n < k)   return 0ULL;
+    uint64_t r = n;
+    if (k >= 2u) r = (r * (n - 1u)) / 2ULL;
+    if (k >= 3u) r = (r * (n - 2u)) / 3ULL;
+    if (k >= 4u) r = (r * (n - 3u)) / 4ULL;
+    return r;
+}
+
+// Exact integer colexicographic unranking of `rank in [0, C(n, k))` -> strictly ascending `out[0..k-1]` (k <= 4, n <= 65536)
+inline constexpr void wh3_unrank_small(uint64_t rank, uint32_t n, uint32_t k, uint32_t out_idx[4]) noexcept {
+    uint32_t hi_bound = n;
+    for (uint32_t rem_k = k; rem_k >= 1u; --rem_k) {
+        if (rem_k == 1u) {
+            out_idx[0] = static_cast<uint32_t>(rank);
+            break;
+        }
+        uint32_t lo = rem_k - 1u;
+        uint32_t hi = hi_bound - 1u;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi + 1u) >> 1;
+            if (wh3_binom_small(mid, rem_k) <= rank) {
+                lo = mid;
+            } else {
+                hi = mid - 1u;
+            }
+        }
+        out_idx[rem_k - 1u] = lo;
+        rank -= wh3_binom_small(lo, rem_k);
+        hi_bound = lo;
+    }
 }
 
 // Certified E1 Independent-Round Keyed Latin Rotor (Two-Partial-Round [q, q+2] Cross-Boundary Bound)
@@ -198,10 +342,24 @@ inline uint64_t wh3_col_aux_mask64(uint64_t mask_key, uint32_t col_or_dummy) noe
 }
 
 // ============================================================================
-// Exact Rabin-Certified S-TAIL Finite-Field Arithmetic (D in {40,48,56,72..112})
+// Portable Unconditional Wh3U128 S-TAIL Finite-Field Arithmetic (All 9 Moduli!)
 // ============================================================================
 
-inline uint32_t wh3_tail_low_poly(uint32_t tail_bytes) noexcept {
+struct Wh3U128 {
+    uint64_t lo;
+    uint64_t hi;
+
+    static constexpr Wh3U128 zero() noexcept { return {0ULL, 0ULL}; }
+    static constexpr Wh3U128 from_u64(uint64_t v) noexcept { return {v, 0ULL}; }
+    constexpr bool is_zero() const noexcept { return (lo | hi) == 0ULL; }
+    constexpr bool operator==(const Wh3U128& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    constexpr bool operator!=(const Wh3U128& o) const noexcept { return lo != o.lo || hi != o.hi; }
+    constexpr Wh3U128 operator^(const Wh3U128& o) const noexcept { return {lo ^ o.lo, hi ^ o.hi}; }
+    constexpr Wh3U128& operator^=(const Wh3U128& o) noexcept { lo ^= o.lo; hi ^= o.hi; return *this; }
+    constexpr Wh3U128 operator&(const Wh3U128& o) const noexcept { return {lo & o.lo, hi & o.hi}; }
+};
+
+inline constexpr uint32_t wh3_tail_low_poly(uint32_t tail_bytes) noexcept {
     switch (tail_bytes) {
         case  5u: return 0x039u; // x^40  + x^5 + x^4 + x^3 + 1
         case  6u: return 0x02Du; // x^48  + x^5 + x^3 + x^2 + 1
@@ -216,65 +374,102 @@ inline uint32_t wh3_tail_low_poly(uint32_t tail_bytes) noexcept {
     }
 }
 
-#if defined(__SIZEOF_INT128__)
-inline wh3_u128 wh3_tail_mask(uint32_t tail_bytes) noexcept {
+inline constexpr Wh3U128 wh3_tail_mask(uint32_t tail_bytes) noexcept {
     const uint32_t deg = tail_bytes * 8u;
-    return (static_cast<wh3_u128>(1) << deg) - static_cast<wh3_u128>(1);
+    if (deg < 64u)  return {(1ULL << deg) - 1ULL, 0ULL};
+    if (deg == 64u) return {~0ULL, 0ULL};
+    return {~0ULL, (1ULL << (deg - 64u)) - 1ULL};
 }
 
-inline wh3_u128 wh3_tail_load(const uint8_t* p, uint32_t tail_bytes) noexcept {
-    wh3_u128 v = 0;
-    for (uint32_t i = 0; i < tail_bytes; ++i) {
-        v |= static_cast<wh3_u128>(p[i]) << (8u * i);
+inline Wh3U128 wh3_tail_load(const uint8_t* p, uint32_t tail_bytes) noexcept {
+    Wh3U128 v{};
+    const uint32_t lo_n = (tail_bytes < 8u) ? tail_bytes : 8u;
+    for (uint32_t i = 0; i < lo_n; ++i) {
+        v.lo |= static_cast<uint64_t>(p[i]) << (8u * i);
+    }
+    for (uint32_t i = 8u; i < tail_bytes; ++i) {
+        v.hi |= static_cast<uint64_t>(p[i]) << (8u * (i - 8u));
     }
     return v;
 }
 
-inline void wh3_tail_store(uint8_t* p, wh3_u128 v, uint32_t tail_bytes) noexcept {
-    for (uint32_t i = 0; i < tail_bytes; ++i) {
-        p[i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+inline void wh3_tail_store(uint8_t* p, Wh3U128 v, uint32_t tail_bytes) noexcept {
+    const uint32_t lo_n = (tail_bytes < 8u) ? tail_bytes : 8u;
+    for (uint32_t i = 0; i < lo_n; ++i) {
+        p[i] = static_cast<uint8_t>((v.lo >> (8u * i)) & 0xFFu);
+    }
+    for (uint32_t i = 8u; i < tail_bytes; ++i) {
+        p[i] = static_cast<uint8_t>((v.hi >> (8u * (i - 8u))) & 0xFFu);
     }
 }
 
-inline wh3_u128 wh3_tail_mul(wh3_u128 a, wh3_u128 b, uint32_t tail_bytes) noexcept {
+inline constexpr Wh3U128 wh3_tail_xtime(Wh3U128 x, uint32_t deg, uint64_t poly) noexcept {
+    if (deg <= 64u) {
+        const uint64_t hi_bit = (x.lo >> (deg - 1u)) & 1ULL;
+        const uint64_t m = (deg == 64u) ? ~0ULL : ((1ULL << deg) - 1ULL);
+        x.lo = (x.lo << 1) & m;
+        x.hi = 0ULL;
+        if (hi_bit) x.lo ^= poly;
+        return x;
+    }
+    const uint64_t hi_bit = (x.hi >> (deg - 65u)) & 1ULL;
+    const uint64_t m_hi   = (1ULL << (deg - 64u)) - 1ULL;
+    x.hi = ((x.hi << 1) | (x.lo >> 63)) & m_hi;
+    x.lo <<= 1;
+    if (hi_bit) x.lo ^= poly;
+    return x;
+}
+
+inline constexpr Wh3U128 wh3_tail_mul(Wh3U128 a, Wh3U128 b, uint32_t tail_bytes) noexcept {
     const uint32_t deg  = tail_bytes * 8u;
-    const wh3_u128 mask = wh3_tail_mask(tail_bytes);
-    const wh3_u128 poly = static_cast<wh3_u128>(wh3_tail_low_poly(tail_bytes));
-    const wh3_u128 top  = static_cast<wh3_u128>(1) << (deg - 1u);
-    a &= mask;
-    b &= mask;
-    wh3_u128 res = 0;
-    while (b != 0) {
-        if (b & 1u) res ^= a;
-        b >>= 1;
-        const bool hi = (a & top) != 0;
-        a = (a << 1) & mask;
-        if (hi) a ^= poly;
+    const Wh3U128  mask = wh3_tail_mask(tail_bytes);
+    const uint64_t poly = wh3_tail_low_poly(tail_bytes);
+    a = a & mask;
+    b = b & mask;
+    if (a.is_zero() || b.is_zero()) return Wh3U128::zero();
+
+    Wh3U128 tab[16];
+    tab[0] = Wh3U128::zero();
+    tab[1] = a;
+    tab[2] = wh3_tail_xtime(tab[1], deg, poly);
+    tab[4] = wh3_tail_xtime(tab[2], deg, poly);
+    tab[8] = wh3_tail_xtime(tab[4], deg, poly);
+    for (uint32_t m = 3u; m < 16u; ++m) {
+        if ((m & (m - 1u)) != 0u) {
+            const uint32_t lsb = m & (0u - m);
+            tab[m] = tab[m ^ lsb] ^ tab[lsb];
+        }
+    }
+
+    const int num_nibs = static_cast<int>(tail_bytes * 2u);
+    Wh3U128 res{};
+    for (int nib = num_nibs - 1; nib >= 0; --nib) {
+        if (nib != num_nibs - 1) {
+            res = wh3_tail_xtime(wh3_tail_xtime(wh3_tail_xtime(wh3_tail_xtime(res, deg, poly), deg, poly), deg, poly), deg, poly);
+        }
+        const uint32_t bit_pos = static_cast<uint32_t>(nib) * 4u;
+        const uint32_t idx = (bit_pos < 64u)
+            ? static_cast<uint32_t>((b.lo >> bit_pos) & 0xFULL)
+            : static_cast<uint32_t>((b.hi >> (bit_pos - 64u)) & 0xFULL);
+        res ^= tab[idx];
     }
     return res;
 }
 
-inline wh3_u128 wh3_tail_inv(wh3_u128 a, uint32_t tail_bytes) noexcept {
-    const wh3_u128 mask = wh3_tail_mask(tail_bytes);
-    a &= mask;
-    if (a == 0) return 0;
-    // a^(2^deg - 2) = prod_{i=1}^{deg-1} a^(2^i)
+inline constexpr Wh3U128 wh3_tail_inv(Wh3U128 a, uint32_t tail_bytes) noexcept {
+    a = a & wh3_tail_mask(tail_bytes);
+    if (a.is_zero()) return Wh3U128::zero();
     const uint32_t deg = tail_bytes * 8u;
-    wh3_u128 r  = 1;
-    wh3_u128 sq = a;
-    for (uint32_t i = 1; i < deg; ++i) {
+    Wh3U128 r  = Wh3U128::from_u64(1ULL);
+    Wh3U128 sq = a;
+    for (uint32_t i = 1u; i < deg; ++i) {
         sq = wh3_tail_mul(sq, sq, tail_bytes);
         r  = wh3_tail_mul(r, sq, tail_bytes);
     }
     return r;
 }
-#endif
 
 // Compute exact sparse lane decomposition for arbitrary unpadded block_bytes S >= 7:
-//   - S == 7           : 0 u64 lanes, 1 tail lane of 7 B (D = 56 > 52)
-//   - S >= 8, S%8 == 0 : S/8 u64 lanes, 0 tail lanes
-//   - S >  8, S%8 == 7 : S/8 u64 lanes, 1 tail lane of 7 B (D = 56 > 52)
-//   - S >  8, S%8 in 1..6: (S/8 - 1) u64 lanes, 1 tail lane of (8 + S%8) in 9..14 B (D = 72..112 > 52)
 inline void wh3_split_sparse_lanes(
     uint32_t block_bytes,
     uint32_t& out_num_u64_lanes,
@@ -337,22 +532,21 @@ struct Wh3DecoderBase {
     uint8_t*                 extra_blocks;
     bool                     uses_external_output;
 
-    // Per-systematic-ID state & repair hash table
+    // Per-systematic-ID state & unified full-pool free-slot stack [0 .. pool_capacity - 1]
     uint64_t*                sys_received_bits; // ceil(K / 64) words
-    uint32_t*                vacant_sys_stack;  // vacant slots in [0..K-1] available to stage repairs
-    uint32_t                 vacant_top;
-    uint32_t                 extra_used;
+    uint32_t*                free_slot_stack;   // [pool_capacity] — recycles ALL slots < pool_capacity!
+    uint32_t                 free_top;
+    uint32_t                 displaced_count;   // number of slot_state == 3u (multi-reserved async ring)
 
     // Reserved/committed slot metadata (capacity = K + max_extra_repairs)
     uint32_t                 pool_capacity;
-    uint8_t*                 slot_state;        // 0 = free, 1 = reserved, 2 = committed
+    uint8_t*                 slot_state;        // 0 = free, 1 = reserved, 2 = committed, 3 = displaced_sys
     uint32_t*                slot_pkt_id;
-    uint64_t*                slot_fingerprint;
 
-    // Open-addressing hash table for committed repair IDs >= K (size = hash_cap = power of 2)
+    // Open-addressing hash table for committed repair IDs >= K (size = hash_cap = power of 2):
+    // Sentinel occupancy is `hash_rx_pos[h] == UINT32_MAX` (supports packet_id == 0xFFFFFFFFu!)
     uint32_t                 hash_cap;
-    uint32_t*                hash_pkt_id;       // UINT32_MAX = empty
-    uint32_t*                hash_slot;
+    uint32_t*                hash_rx_pos;       // UINT32_MAX = empty, else index into rx_ids/rx_slots
 
     // Committed packet list [0 .. committed_count - 1]
     uint32_t*                rx_ids;
@@ -368,52 +562,49 @@ inline constexpr uint32_t WH3_ENCODER_MAGIC = 0x57483345u; // "WH3E"
 inline constexpr uint32_t WH3_DECODER_MAGIC = 0x57483344u; // "WH3D"
 
 // R0 Cauchy MDS entry points (wh3_r0_cauchy.cpp)
-bool wh3_r0_encoder_size(uint32_t K, uint32_t S, WirehairV3SourcePolicy pol, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r0_encoder_init(Wh3EncoderBase* enc, Wh3Arena& arena) noexcept;
+bool wh3_r0_encoder_layout(uint32_t K, uint32_t S, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r0_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r0_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out) noexcept;
 
-bool wh3_r0_decoder_size(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r0_decoder_init(Wh3DecoderBase* dec, Wh3Arena& arena) noexcept;
+bool wh3_r0_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
 // R1 Flat uint16_t entry points (wh3_r1_flat.cpp)
-bool wh3_r1_encoder_size(uint32_t K, uint32_t S, WirehairV3SourcePolicy pol, uint32_t max_workers, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r1_encoder_init(Wh3EncoderBase* enc, Wh3Arena& arena) noexcept;
+bool wh3_r1_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r1_encoder_encode(Wh3EncoderBase* enc) noexcept;
-WirehairV3Result wh3_r1_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out) noexcept;
+WirehairV3Result wh3_r1_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
 
-bool wh3_r1_decoder_size(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r1_decoder_init(Wh3DecoderBase* dec, Wh3Arena& arena) noexcept;
+bool wh3_r1_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r1_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
 // R2 Circular Ring entry points (wh3_r2_ring.cpp)
-bool wh3_r2_encoder_size(uint32_t K, uint32_t S, WirehairV3SourcePolicy pol, uint32_t max_workers, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r2_encoder_init(Wh3EncoderBase* enc, Wh3Arena& arena) noexcept;
+bool wh3_r2_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r2_encoder_encode(Wh3EncoderBase* enc) noexcept;
-WirehairV3Result wh3_r2_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out) noexcept;
+WirehairV3Result wh3_r2_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
 
-bool wh3_r2_decoder_size(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, size_t& out_bytes) noexcept;
-WirehairV3Result wh3_r2_decoder_init(Wh3DecoderBase* dec, Wh3Arena& arena) noexcept;
+bool wh3_r2_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
 WirehairV3Result wh3_r2_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
-// Helper to read pointer to source block `c` (0 <= c < K) on encoder
+// Strictly read-only (`const uint8_t*`) source block pointer!
+// `prepared_last_block` MUST be pre-populated once sequentially inside `encode_block` (0 data races!)
 inline const uint8_t* wh3_encoder_source_block_ptr(
     const Wh3EncoderBase* enc,
     uint32_t c,
-    uint8_t* temp_last_block) noexcept
+    const uint8_t* prepared_last_block) noexcept
 {
     const uint8_t* base = (enc->owned_msg != nullptr) ? enc->owned_msg : enc->borrowed_msg;
-    if (c + 1u < enc->K || enc->final_block_bytes == enc->block_bytes) {
+    if (c + 1u < enc->K || enc->final_block_bytes == enc->block_bytes || enc->owned_msg != nullptr) {
         return base + static_cast<size_t>(c) * enc->block_bytes;
     }
-    // Partial final block: copy only meaningful bytes [0..final_block_bytes) and zero-pad
-    if (enc->owned_msg != nullptr) {
-        return enc->owned_msg + static_cast<size_t>(c) * enc->block_bytes;
+    return prepared_last_block;
+}
+
+inline void wh3_prepare_encoder_last_block(const Wh3EncoderBase* enc, uint8_t* pad_last_dst) noexcept {
+    if (enc->owned_msg == nullptr && enc->borrowed_msg != nullptr && enc->final_block_bytes < enc->block_bytes) {
+        const uint8_t* last_src = enc->borrowed_msg + static_cast<size_t>(enc->K - 1u) * enc->block_bytes;
+        std::memcpy(pad_last_dst, last_src, enc->final_block_bytes);
+        std::memset(pad_last_dst + enc->final_block_bytes, 0, enc->block_bytes - enc->final_block_bytes);
     }
-    std::memcpy(temp_last_block, base + static_cast<size_t>(c) * enc->block_bytes, enc->final_block_bytes);
-    std::memset(temp_last_block + enc->final_block_bytes, 0, enc->block_bytes - enc->final_block_bytes);
-    return temp_last_block;
 }
 
 } // namespace wirehair_v3

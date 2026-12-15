@@ -247,15 +247,23 @@ def configure_library(library):
                    [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
         _prototype(library, "wirehair_v3_encoder_emit_repair",
                    [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
+        _prototype(library, "wirehair_v3_encoder_emit_repair_batch",
+                   [codec, u32p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_uint32], result)
         _prototype(library, "wirehair_v3_decoder_requirements",
                    [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], result)
         _prototype(library, "wirehair_v3_decoder_init",
                    [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, codecpp], result)
+        _prototype(library, "wirehair_v3_decoder_reserve_slot",
+                   [codec, u32p, ctypes.POINTER(ctypes.c_void_p), u32p], result)
+        _prototype(library, "wirehair_v3_decoder_commit_slot",
+                   [codec, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32], result)
         _prototype(library, "wirehair_v3_decoder_push_packet",
                    [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32], result)
         _prototype(library, "wirehair_v3_decoder_try_decode", [codec], result)
         _prototype(library, "wirehair_v3_decoder_recover",
                    [codec, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)], result)
+        _prototype(library, "wirehair_v3_decoder_recover_block",
+                   [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
         library._wirehair_v3_available = True
     else:
         library._wirehair_v3_available = False

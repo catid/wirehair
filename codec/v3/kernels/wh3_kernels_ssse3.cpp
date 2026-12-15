@@ -119,33 +119,33 @@ void ssse3_plane_0transpose_mul_theta(
         for (; off + 16 <= strip_bytes; off += 16) {
             const __m128i b7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 7 * strip_bytes + off));
             const __m128i hi = _mm_srli_epi64(b7, 56);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 0 * strip_bytes + off),
-                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 0 * strip_bytes + off)), _mm_shuffle_epi8(b7, shuf_rol8)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 1 * strip_bytes + off),
-                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 1 * strip_bytes + off)),
-                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 0 * strip_bytes + off))), hi));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 2 * strip_bytes + off),
-                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 2 * strip_bytes + off)),
-                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 1 * strip_bytes + off))));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 3 * strip_bytes + off),
-                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 3 * strip_bytes + off)),
-                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 2 * strip_bytes + off))), hi));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 4 * strip_bytes + off),
-                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 4 * strip_bytes + off)),
-                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 3 * strip_bytes + off))), hi));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 5 * strip_bytes + off),
-                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 5 * strip_bytes + off)),
-                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 4 * strip_bytes + off))));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 6 * strip_bytes + off),
-                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 6 * strip_bytes + off)),
-                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 5 * strip_bytes + off))));
+            // Reverse plane order 7..0 guarantees R == A and R == B in-place safety!
             _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 7 * strip_bytes + off),
                 _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 7 * strip_bytes + off)),
                               _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 6 * strip_bytes + off))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 6 * strip_bytes + off),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 6 * strip_bytes + off)),
+                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 5 * strip_bytes + off))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 5 * strip_bytes + off),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 5 * strip_bytes + off)),
+                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 4 * strip_bytes + off))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 4 * strip_bytes + off),
+                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 4 * strip_bytes + off)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 3 * strip_bytes + off))), hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 3 * strip_bytes + off),
+                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 3 * strip_bytes + off)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 2 * strip_bytes + off))), hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 2 * strip_bytes + off),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 2 * strip_bytes + off)),
+                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 1 * strip_bytes + off))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 1 * strip_bytes + off),
+                _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 1 * strip_bytes + off)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + 0 * strip_bytes + off))), hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(R + 0 * strip_bytes + off),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + 0 * strip_bytes + off)), _mm_shuffle_epi8(b7, shuf_rol8)));
         }
         if (off < strip_bytes) {
-            wh3_kernels_scalar().plane_0transpose_mul_theta(R_planes, A_planes, B_planes, num_blocks8, strip_bytes);
-            return;
+            wh3_scalar_plane_0transpose_tail(R, A, B, strip_bytes, off);
         }
     }
 }
@@ -253,11 +253,7 @@ void ssse3_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, siz
     }
 }
 
-void ssse3_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept {
-    wh3_kernels_scalar().r0_gf32_mul_add(dst, src, coeff, mult4_len);
-}
-
-const Wh3KernelTable kSsse3Table = {
+constexpr Wh3KernelTable kSsse3Table = {
     "SSSE3",
     WirehairV3Isa_SSSE3,
     ssse3_xor_buf,
@@ -269,7 +265,7 @@ const Wh3KernelTable kSsse3Table = {
     ssse3_gf64_matvec_lanes,
     ssse3_r0_gf8_mul_add,
     ssse3_r0_gf16_mul_add,
-    ssse3_r0_gf32_mul_add
+    wh3_scalar_r0_gf32_mul_add
 };
 
 } // namespace

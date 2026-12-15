@@ -295,4 +295,34 @@ const Wh3KernelTable& wh3_kernels_avx512() noexcept;
 const Wh3KernelTable& wh3_kernels_avx512_gfni() noexcept;
 const Wh3KernelTable& wh3_kernels_neon() noexcept;
 
+// Shared leaf building blocks for zero-__cxa_guard constexpr kernel tables & tail cleanups:
+void wh3_scalar_plane_0transpose_tail(
+    uint8_t* R,
+    const uint8_t* A,
+    const uint8_t* B,
+    size_t strip_bytes,
+    size_t start_off) noexcept;
+void wh3_scalar_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_scalar_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_scalar_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
+void wh3_scalar_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, uint16_t coeff, size_t even_len) noexcept;
+void wh3_scalar_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, uint32_t coeff, size_t mult4_len) noexcept;
+
+#if defined(__x86_64__) || defined(_M_X64)
+void wh3_avx2_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
+void wh3_avx2_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
+void wh3_avx2_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
+void wh3_avx2_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx2_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx2_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
+void wh3_avx2_gf64_matvec_lanes(uint8_t* out_strips, const uint64_t* M_fxh, const uint8_t* rhs_strips, uint32_t f_rows, uint32_t h_cols, size_t lane_stride, size_t num_u64_lanes) noexcept;
+
+void wh3_avx512_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept;
+void wh3_avx512_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
+void wh3_avx512_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t count, size_t len) noexcept;
+void wh3_avx512_build_tag64_table(uint8_t* table_8x256, const uint8_t* aux64, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx512_apply_tag64_table(uint8_t* dst, uint64_t mask64, const uint8_t* table_8x256, size_t strip_stride, size_t strip_len) noexcept;
+void wh3_avx512_plane_0transpose_mul_theta(uint8_t* R_planes, const uint8_t* A_planes, const uint8_t* B_planes, uint32_t num_blocks8, size_t strip_bytes) noexcept;
+#endif
+
 } // namespace wirehair_v3

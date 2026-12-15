@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict Per-TU SIMD Isolation, -fno-lto & Multi-Version ABI Auditor for Wirehair V3."""
+"""Strict Per-TU SIMD Isolation, -fno-lto, 0-__cxa_guard & Multi-Version ABI Auditor for Wirehair V3."""
 
 import argparse
 import json
@@ -9,11 +9,20 @@ import sys
 from pathlib import Path
 
 FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
-    r"^(v[a-z0-9]+|gf2p8[a-z0-9]*|pclmulqdq|pshufb|palignr|pinsr[bdq]|pextr[bdq]|"
-    r"blendv?[pd]|pmuldq|popcnt|tzcnt|lzcnt)$"
+    r"^(v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(1|256)[a-z0-9]*|"
+    r"pshufb|palignr|pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|"
+    r"popcnt|tzcnt|lzcnt)$"
 )
 FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
-FORBIDDEN_ARM_NEON_BASE = re.compile(r"^(eor3|rax1|xar|bcax)$")
+# Note: 128-bit VEX `vpclmul* %xmm` is Sandy-Bridge AVX+PCLMUL (-mavx -mpclmul);
+# 256-bit/512-bit `vpclmul* %ymm/%zmm` is the VPCLMULQDQ extension (-mvpclmulqdq)!
+FORBIDDEN_VPCLMUL256_512_RE = re.compile(r"^vpclmul[a-z0-9]*\s+.*%(ymm|zmm)")
+# Post-Zen4 / post-IceLake AVX512 extensions forbidden even inside avx512_gfni:
+FORBIDDEN_POST_ICELAKE_AVX512 = re.compile(r"^(vp2intersect[qd]|vcvtne2ps2bf16|vdpbf16ps)$")
+FORBIDDEN_ARM_NEON_BASE = re.compile(
+    r"^(eor3|rax1|xar|bcax|pmull2?|aese|aesd|aesmc|aesimc|sha1[a-z0-9]*|sha256[a-z0-9]*|"
+    r"sha512[a-z0-9]*|sdot|udot|ldadd[a-z]*|swp[a-z]*|cas[a-z]*|whilelo|ptrue)$"
+)
 
 
 def audit_compile_commands(build_dir: Path) -> list[str]:
@@ -61,28 +70,85 @@ def disassemble_obj(obj_path: Path) -> tuple[list[str], str]:
     return mnemonics, "\n".join(operands_lines)
 
 
+def audit_obj_hygiene(obj_path: Path) -> list[str]:
+    errors: list[str] = []
+    sec = subprocess.run(
+        ["objdump", "-h", str(obj_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if ".init_array" in sec.stdout or ".ctors" in sec.stdout:
+        errors.append(f"{obj_path}: forbidden static constructor section (.init_array/.ctors)")
+
+    undef = subprocess.run(
+        ["nm", "-u", str(obj_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for line in undef.stdout.splitlines():
+        if any(sym in line for sym in ("__cxa_", "__gxx_personality", "_Znw", "_Znam", "_Zdl", "_Zda")):
+            errors.append(f"{obj_path}: forbidden C++ runtime symbol dependency '{line.strip()}'")
+    return errors
+
+
+ZMM_STACK_SPILL_RE = re.compile(r"^vmov(dqa|dqu|aps|ups|apd|upd)[0-9]*\s+.*%zmm.*(\(%rsp\)|\(%rbp\))")
+
+
 def audit_objects(build_dir: Path) -> tuple[int, list[str]]:
     errors: list[str] = []
-    v3_objs = sorted(build_dir.rglob("*wh3_*.cpp.o"))
+    v3_root = build_dir / "codec" / "v3"
+    search_root = v3_root if v3_root.exists() else build_dir
+    v3_objs = sorted(search_root.rglob("*wh3_*.cpp.o"))
     if not v3_objs:
         return 0, [f"No wh3_*.cpp.o object files found under {build_dir}"]
 
     for obj in v3_objs:
         name = obj.name
+        errors.extend(audit_obj_hygiene(obj))
         mnemonics, asm = disassemble_obj(obj)
         if "avx512_gfni" in name:
-            continue
-        elif "avx512" in name:
-            bad = next((m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m)), None)
+            bad = next((m for m in mnemonics if FORBIDDEN_POST_ICELAKE_AVX512.match(m)), None)
             if bad:
-                errors.append(f"{obj}: GFNI leak '{bad}' in non-GFNI AVX512 TU")
+                errors.append(f"{obj}: post-IceLake/Zen4 instruction '{bad}' in AVX512_GFNI TU")
+            for line in asm.splitlines():
+                if ZMM_STACK_SPILL_RE.match(line):
+                    errors.append(f"{obj}: ZMM stack spill detected: '{line}'")
+                    break
+        elif "avx512" in name:
+            bad = next(
+                (
+                    m
+                    for m in mnemonics
+                    if FORBIDDEN_GFNI_MNEMONIC.match(m) or FORBIDDEN_POST_ICELAKE_AVX512.match(m)
+                ),
+                None,
+            )
+            if bad:
+                errors.append(f"{obj}: GFNI leak '{bad}' in Skylake-X-compatible AVX512 TU")
+            for line in asm.splitlines():
+                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in Skylake-X AVX512 TU: '{line}'")
+                    break
+                if ZMM_STACK_SPILL_RE.match(line):
+                    errors.append(f"{obj}: ZMM stack spill detected: '{line}'")
+                    break
         elif "avx2_gfni" in name:
             if "%zmm" in asm:
                 errors.append(f"{obj}: ZMM leak in AVX2_GFNI TU")
+            for line in asm.splitlines():
+                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in AVX2_GFNI TU: '{line}'")
+                    break
         elif "avx2" in name:
             bad = next((m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m)), None)
             if bad or "%zmm" in asm:
                 errors.append(f"{obj}: ZMM/GFNI leak '{bad or '%zmm'}' in AVX2 TU")
+            for line in asm.splitlines():
+                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in AVX2 TU: '{line}'")
+                    break
         elif "ssse3" in name:
             bad = next(
                 (m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m) or m.startswith("v")),
@@ -92,8 +158,8 @@ def audit_objects(build_dir: Path) -> tuple[int, list[str]]:
                 errors.append(f"{obj}: AVX/GFNI leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
         elif "neon" in name:
             bad = next((m for m in mnemonics if FORBIDDEN_ARM_NEON_BASE.match(m)), None)
-            if bad:
-                errors.append(f"{obj}: ARMv8.2 SHA3/EOR3 leak '{bad}' in portable NEON TU")
+            if bad or "z0." in asm:
+                errors.append(f"{obj}: post-ARMv8.0-A leak '{bad or 'SVE'}' in portable NEON TU")
         else:
             bad = next(
                 (
@@ -173,8 +239,9 @@ def main() -> int:
         return 1
 
     print(
-        f"PASS: audited {n_objs} codec/v3 object(s) — 0 baseline SIMD leaks, "
-        f"strict C++20 -fno-exceptions -fno-rtti -fno-lto, 53 WIREHAIR_2.0 + 20 WIREHAIR_3.0 exports."
+        f"PASS: audited {n_objs} codec/v3 object(s) — 0 baseline SIMD leaks, 0 ZMM spills, "
+        f"0 .init_array/__cxa_guard, strict C++20 -fno-exceptions -fno-rtti -fno-lto, "
+        f"53 WIREHAIR_2.0 + 20 WIREHAIR_3.0 exports."
     )
     return 0
 
