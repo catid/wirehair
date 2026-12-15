@@ -993,6 +993,20 @@ void avx512_gfni_accum_sketch8_tags(
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
+inline void avx512_gfni_scatter_sk32(uint8_t* strip_buckets, size_t bkt_stride, const uint8_t* sp, uint64_t h48) noexcept {
+    const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+    #define WH3_GFNI_SK32(bk) do { \
+        uint8_t* bp = strip_buckets + static_cast<size_t>((bk) * 64u + static_cast<uint32_t>((h48 >> (6u * (bk))) & 63ULL)) * bkt_stride; \
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp)), vs)); \
+    } while (0)
+    WH3_GFNI_SK32(0); WH3_GFNI_SK32(1); WH3_GFNI_SK32(2); WH3_GFNI_SK32(3);
+    WH3_GFNI_SK32(4); WH3_GFNI_SK32(5); WH3_GFNI_SK32(6); WH3_GFNI_SK32(7);
+    #undef WH3_GFNI_SK32
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
 inline void avx512_gfni_scatter_sk64(uint8_t* strip_buckets, size_t bkt_stride, const uint8_t* sp, uint64_t h48) noexcept {
     const __m512i vs = _mm512_loadu_si512(sp);
     #define WH3_GFNI_SK64(bk) do { \
@@ -1048,6 +1062,32 @@ void avx512_gfni_accum_sketch8_strip(
                 }
             }
             c += tn;
+        }
+        if (c < c_end) {
+            wh3_avx512_accum_sketch8_strip(strip_buckets, bkt_stride, col_base, col_stride, c, c_end, sketch_key, strip_len);
+        }
+        return;
+    }
+    if (strip_len == 32u) {
+        const uint32_t f0_val = wh3_feistel24(0u, sketch_key);
+        uint32_t c = c_beg;
+        for (; c + 8u <= c_end; c += 8u) {
+            if (c + 24u < c_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(col_base + static_cast<size_t>(c + 24u) * col_stride), _MM_HINT_T0);
+            }
+            const __m512i vh = avx512_gfni_cube8_sketch48_x8(c, sketch_key, f0_val);
+            const __m128i x0 = _mm512_castsi512_si128(vh);
+            const __m128i x1 = _mm512_extracti32x4_epi32(vh, 1);
+            const __m128i x2 = _mm512_extracti32x4_epi32(vh, 2);
+            const __m128i x3 = _mm512_extracti32x4_epi32(vh, 3);
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 0u) * col_stride, static_cast<uint64_t>(_mm_cvtsi128_si64(x0)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 1u) * col_stride, static_cast<uint64_t>(_mm_extract_epi64(x0, 1)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 2u) * col_stride, static_cast<uint64_t>(_mm_cvtsi128_si64(x1)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 3u) * col_stride, static_cast<uint64_t>(_mm_extract_epi64(x1, 1)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 4u) * col_stride, static_cast<uint64_t>(_mm_cvtsi128_si64(x2)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 5u) * col_stride, static_cast<uint64_t>(_mm_extract_epi64(x2, 1)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 6u) * col_stride, static_cast<uint64_t>(_mm_cvtsi128_si64(x3)));
+            avx512_gfni_scatter_sk32(strip_buckets, bkt_stride, col_base + static_cast<size_t>(c + 7u) * col_stride, static_cast<uint64_t>(_mm_extract_epi64(x3, 1)));
         }
         if (c < c_end) {
             wh3_avx512_accum_sketch8_strip(strip_buckets, bkt_stride, col_base, col_stride, c, c_end, sketch_key, strip_len);

@@ -43,6 +43,28 @@ inline constexpr uint32_t wh3_ctz64(uint64_t x) noexcept {
     return (lo != 0u) ? wh3_ctz32(lo) : (32u + wh3_ctz32(static_cast<uint32_t>(x >> 32)));
 }
 
+inline constexpr uint32_t wh3_popcnt64(uint64_t x) noexcept {
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x  = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x  = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return static_cast<uint32_t>((x * 0x0101010101010101ULL) >> 56);
+}
+
+inline constexpr uint32_t wh3_msb32(uint32_t x) noexcept {
+    uint32_t n = 0u;
+    if ((x & 0xFFFF0000u) != 0u) { n += 16u; x >>= 16; }
+    if ((x & 0x0000FF00u) != 0u) { n +=  8u; x >>=  8; }
+    if ((x & 0x000000F0u) != 0u) { n +=  4u; x >>=  4; }
+    if ((x & 0x0000000Cu) != 0u) { n +=  2u; x >>=  2; }
+    if ((x & 0x00000002u) != 0u) { n +=  1u; }
+    return n;
+}
+
+inline constexpr uint32_t wh3_msb64(uint64_t x) noexcept {
+    const uint32_t hi = static_cast<uint32_t>(x >> 32);
+    return (hi != 0u) ? (32u + wh3_msb32(hi)) : wh3_msb32(static_cast<uint32_t>(x));
+}
+
 inline constexpr uint32_t wh3_bit_ceil32(uint32_t x) noexcept {
     if (x <= 1u) return 1u;
     --x;
@@ -132,6 +154,138 @@ struct Wh3Arena {
         if (count == 0u) return nullptr;
         if (count > (~size_t(0)) / sizeof(T)) return nullptr;
         return static_cast<T*>(alloc_bytes(count * sizeof(T), a));
+    }
+};
+
+// ============================================================================
+// Checked 8-Phase Lifetime-Union Arena Planner (`requirements == init` exact!)
+// ============================================================================
+
+inline constexpr uint32_t WH3_PH_P0     = 1u << 0; // Receive pool & post-decode state
+inline constexpr uint32_t WH3_PH_P1     = 1u << 1; // Seed-fixed static code tables
+inline constexpr uint32_t WH3_PH_S10    = 1u << 2; // Check CSR init & Stage 1.0 packet CSR
+inline constexpr uint32_t WH3_PH_S11A   = 1u << 3; // Stage 1.1 reverse-CSR zero-rescan peeler
+inline constexpr uint32_t WH3_PH_S11B   = 1u << 4; // Stage 1.1b linear peel/res edge packing
+inline constexpr uint32_t WH3_PH_S12    = 1u << 5; // Stage 1.2 symbolic slab, M4RI LU/bsub & tags
+inline constexpr uint32_t WH3_PH_S13    = 1u << 6; // Stage 1.3 closure Gauss-Jordan solve
+inline constexpr uint32_t WH3_PH_S2     = 1u << 7; // Stage 2 payload strips & streamed DecOut
+inline constexpr uint32_t WH3_PH_COUNT  = 8u;
+inline constexpr uint32_t WH3_PH_ALL    = (1u << WH3_PH_COUNT) - 1u;
+// Survives all NeedMore retries (S10..S13); dead once S13 succeeds and S2 irrevocably runs!
+inline constexpr uint32_t WH3_PH_PRE_S2 = WH3_PH_ALL & ~WH3_PH_S2;
+
+struct Wh3LayoutPlanner {
+    struct AuditRecord {
+        size_t   off;
+        size_t   len;
+        uint32_t mask;
+    };
+
+    uint8_t*    base                       = nullptr;
+    size_t      cap                        = 0u;
+    size_t      phase_cur[WH3_PH_COUNT]{};
+    size_t      peak_bytes                 = 0u;
+    bool        ok                         = true;
+    uint32_t    rec_count                  = 0u;
+    AuditRecord recs[128]{};
+
+    explicit Wh3LayoutPlanner(uint8_t* arena_base = nullptr, size_t arena_cap = 0u) noexcept
+        : base(arena_base), cap(arena_cap) {}
+
+    bool alloc_raw(void** ptr_out, size_t count, size_t elem_bytes, uint32_t phase_mask, size_t align = 64u) noexcept {
+        if (ptr_out != nullptr) *ptr_out = nullptr;
+        if (!ok || phase_mask == 0u || (phase_mask & ~WH3_PH_ALL) != 0u) {
+            ok = false;
+            return false;
+        }
+        if (count == 0u || elem_bytes == 0u) return true;
+        if (count > (~size_t(0)) / elem_bytes) {
+            ok = false;
+            return false;
+        }
+        const size_t bytes = count * elem_bytes;
+        const size_t eff_align = (align == 0u) ? 1u : align;
+        size_t start_off = 0u;
+        for (;;) {
+            if (bytes > (~size_t(0)) - start_off) {
+                ok = false;
+                return false;
+            }
+            const size_t cand_end = start_off + bytes;
+            bool bumped = false;
+            for (uint32_t i = 0u; i < rec_count; ++i) {
+                if ((recs[i].mask & phase_mask) == 0u) continue;
+                const size_t r0 = recs[i].off;
+                const size_t r1 = r0 + recs[i].len;
+                if (start_off < r1 && r0 < cand_end) {
+                    const size_t next_off = Wh3Arena::align_up(r1, eff_align);
+                    if (next_off < r1) {
+                        ok = false;
+                        return false;
+                    }
+                    start_off = next_off;
+                    bumped    = true;
+                    break;
+                }
+            }
+            if (!bumped) break;
+        }
+        const size_t end_off = start_off + bytes;
+        if (base != nullptr && end_off > cap) {
+            ok = false;
+            return false;
+        }
+        for (uint32_t ph = 0u; ph < WH3_PH_COUNT; ++ph) {
+            if ((phase_mask & (1u << ph)) != 0u && end_off > phase_cur[ph]) {
+                phase_cur[ph] = end_off;
+            }
+        }
+        if (end_off > peak_bytes) peak_bytes = end_off;
+        if (rec_count >= 128u) {
+            ok = false;
+            return false;
+        }
+        recs[rec_count++] = AuditRecord{start_off, bytes, phase_mask};
+        if (base != nullptr && ptr_out != nullptr) {
+            *ptr_out = base + start_off;
+        }
+        return true;
+    }
+
+    template <typename T>
+    bool alloc(T** ptr_out, size_t count, uint32_t phase_mask, size_t align = 64u) noexcept {
+        void* raw = nullptr;
+        if (!alloc_raw(ptr_out ? &raw : nullptr, count, sizeof(T), phase_mask, align)) return false;
+        if (ptr_out != nullptr) *ptr_out = static_cast<T*>(raw);
+        return true;
+    }
+
+    size_t phase_mark(uint32_t phase_mask) const noexcept {
+        size_t m = 0u;
+        for (uint32_t ph = 0u; ph < WH3_PH_COUNT; ++ph) {
+            if ((phase_mask & (1u << ph)) != 0u && phase_cur[ph] > m) m = phase_cur[ph];
+        }
+        return m;
+    }
+
+    bool finalize(size_t& out_aligned_bytes) const noexcept {
+        if (!ok) return false;
+        // Unconditional O(N^2) pairwise phase-lifetime disjointness audit:
+        for (uint32_t i = 0u; i < rec_count; ++i) {
+            const size_t a0 = recs[i].off;
+            const size_t a1 = a0 + recs[i].len;
+            for (uint32_t j = i + 1u; j < rec_count; ++j) {
+                if ((recs[i].mask & recs[j].mask) == 0u) continue;
+                const size_t b0 = recs[j].off;
+                const size_t b1 = b0 + recs[j].len;
+                if (a0 < b1 && b0 < a1) return false;
+            }
+        }
+        const size_t aligned = Wh3Arena::align_up(peak_bytes, WIREHAIR_V3_ARENA_ALIGNMENT);
+        if (aligned < peak_bytes) return false;
+        if (base != nullptr && aligned > cap) return false;
+        out_aligned_bytes = aligned;
+        return true;
     }
 };
 
@@ -549,38 +703,89 @@ struct Wh3DecoderBase {
     uint8_t*                 output_blocks;
     uint8_t*                 extra_blocks;
     bool                     uses_external_output;
+    bool                     small_pool;        // true when pool_capacity < 65535 (16-bit indices!)
 
-    // Per-systematic-ID state & unified full-pool free-slot stack [0 .. pool_capacity - 1]
+    // Per-systematic-ID state, 1-bit free-slot bitmap & 2-bit slot state [0 .. pool_capacity - 1]
     uint64_t*                sys_received_bits; // ceil(K / 64) words
-    uint32_t*                free_slot_stack;   // [pool_capacity] — recycles ALL slots < pool_capacity!
-    uint32_t                 free_top;
+    uint64_t*                free_slot_bits;    // ceil(pool_capacity / 64) words (1 = free, 0 = non-free)
+    uint64_t*                slot_state_2b;     // ceil(pool_capacity / 32) words (2 bits/slot: 0..3)
+    uint32_t                 free_words;
+    uint32_t                 free_extra_hi;     // word cursor for extra slots >= K (top-down)
+    uint32_t                 free_sys_hi;       // word cursor for systematic slots < K (top-down)
     uint32_t                 displaced_count;   // number of slot_state == 3u (multi-reserved async ring)
 
     // Reserved/committed slot metadata (capacity = K + max_extra_repairs)
     uint32_t                 pool_capacity;
-    uint8_t*                 slot_state;        // 0 = free, 1 = reserved, 2 = committed, 3 = displaced_sys
-    uint32_t*                slot_pkt_id;
+    uint16_t*                slot_rx_pos16;     // WH3_PH_PRE_S2 (survives retries, aliases Stage 2!)
+    uint32_t*                slot_rx_pos32;
 
-    // Open-addressing hash table for committed repair IDs >= K (size = hash_cap = power of 2):
-    // Sentinel occupancy is `hash_rx_pos[h] == UINT32_MAX` (supports packet_id == 0xFFFFFFFFu!)
+    // Non-power-of-2 Lemire-mulhi open-addressing hash table for committed repair IDs >= K (WH3_PH_PRE_S2):
     uint32_t                 hash_cap;
-    uint32_t*                hash_rx_pos;       // UINT32_MAX = empty, else index into rx_ids/rx_slots
+    uint16_t*                hash_rx_pos16;     // 0xFFFFu = empty (WH3_PH_PRE_S2)
+    uint32_t*                hash_rx_pos32;     // UINT32_MAX = empty (WH3_PH_PRE_S2)
+    uint32_t*                extra_pkt_ids;     // [max_extra_repairs] post-decode extra-slot repair IDs (WH3_PH_ALL, 64B!)
 
     // Committed packet list [0 .. committed_count - 1]
     uint32_t*                rx_ids;
-    uint32_t*                rx_slots;
+    uint16_t*                rx_slots16;
+    uint32_t*                rx_slots32;
     uint32_t                 committed_count;
     uint32_t                 sys_received_count;
     bool                     decoded_ready;
 
     void*                    regime_state;
+
+    inline uint8_t get_slot_state(uint32_t s) const noexcept {
+        return static_cast<uint8_t>((slot_state_2b[s >> 5] >> ((s & 31u) * 2u)) & 3ULL);
+    }
+    inline void set_slot_state(uint32_t s, uint8_t st) noexcept {
+        const uint32_t sh = (s & 31u) * 2u;
+        slot_state_2b[s >> 5] = (slot_state_2b[s >> 5] & ~(3ULL << sh)) | (static_cast<uint64_t>(st & 3u) << sh);
+    }
+    inline uint32_t get_rx_slot(uint32_t r) const noexcept {
+        return small_pool ? static_cast<uint32_t>(rx_slots16[r]) : rx_slots32[r];
+    }
+    inline void set_rx_slot(uint32_t r, uint32_t s) noexcept {
+        if (small_pool) rx_slots16[r] = static_cast<uint16_t>(s);
+        else            rx_slots32[r] = s;
+    }
+    inline uint32_t get_slot_rx_pos(uint32_t s) const noexcept {
+        return small_pool ? static_cast<uint32_t>(slot_rx_pos16[s]) : slot_rx_pos32[s];
+    }
+    inline void set_slot_rx_pos(uint32_t s, uint32_t r) noexcept {
+        if (small_pool) slot_rx_pos16[s] = static_cast<uint16_t>(r);
+        else            slot_rx_pos32[s] = r;
+    }
+    inline uint32_t get_hash_pos(uint32_t h) const noexcept {
+        if (small_pool) {
+            const uint16_t v = hash_rx_pos16[h];
+            return (v == 0xFFFFu) ? UINT32_MAX : static_cast<uint32_t>(v);
+        }
+        return hash_rx_pos32[h];
+    }
+    inline void set_hash_pos(uint32_t h, uint32_t r) noexcept {
+        if (small_pool) hash_rx_pos16[h] = static_cast<uint16_t>(r);
+        else            hash_rx_pos32[h] = r;
+    }
+    inline void mark_slot_free_bit(uint32_t s) noexcept {
+        const uint32_t w = s >> 6;
+        free_slot_bits[w] |= (1ULL << (s & 63u));
+        if (s >= K) {
+            if (w > free_extra_hi) free_extra_hi = w;
+        } else {
+            if (w > free_sys_hi) free_sys_hi = w;
+        }
+    }
+    inline void clear_slot_free_bit(uint32_t s) noexcept {
+        free_slot_bits[s >> 6] &= ~(1ULL << (s & 63u));
+    }
 };
 
 inline constexpr uint32_t WH3_ENCODER_MAGIC = 0x57483345u; // "WH3E"
 inline constexpr uint32_t WH3_DECODER_MAGIC = 0x57483344u; // "WH3D"
 
 // R0 Cauchy MDS entry points (wh3_r0_cauchy.cpp)
-bool wh3_r0_encoder_layout(uint32_t K, uint32_t S, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
+bool wh3_r0_encoder_layout(uint32_t K, uint32_t S, Wh3LayoutPlanner& plan, Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r0_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r0_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out) noexcept;
 WirehairV3Result wh3_r0_encoder_emit_repair_batch(
@@ -589,25 +794,25 @@ WirehairV3Result wh3_r0_encoder_emit_repair_batch(
     void* const* repairs_out,
     uint32_t count) noexcept;
 
-bool wh3_r0_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
+bool wh3_r0_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3LayoutPlanner& plan, Wh3DecoderBase* dec) noexcept;
 WirehairV3Result wh3_r0_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
 // R1 Flat uint16_t entry points (wh3_r1_flat.cpp)
-bool wh3_r1_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
+bool wh3_r1_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3LayoutPlanner& plan, Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r1_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r1_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
 WirehairV3Result wh3_r1_encoder_emit_repair_batch(const Wh3EncoderBase* enc, const uint32_t* repair_ids, void* const* repairs_out, uint32_t count) noexcept;
 
-bool wh3_r1_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
+bool wh3_r1_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3LayoutPlanner& plan, Wh3DecoderBase* dec) noexcept;
 WirehairV3Result wh3_r1_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
 // R2 Circular Ring entry points (wh3_r2_ring.cpp)
-bool wh3_r2_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3Arena* arena, Wh3EncoderBase* enc, size_t& total_bytes) noexcept;
+bool wh3_r2_encoder_layout(uint32_t K, uint32_t S, uint32_t max_workers, Wh3LayoutPlanner& plan, Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r2_encoder_encode(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_r2_encoder_emit_repair(const Wh3EncoderBase* enc, uint32_t repair_id, uint8_t* out, uint32_t out_bytes) noexcept;
 WirehairV3Result wh3_r2_encoder_emit_repair_batch(const Wh3EncoderBase* enc, const uint32_t* repair_ids, void* const* repairs_out, uint32_t count) noexcept;
 
-bool wh3_r2_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3Arena* arena, Wh3DecoderBase* dec, size_t& total_bytes) noexcept;
+bool wh3_r2_decoder_layout(uint32_t K, uint32_t S, uint32_t max_extra, uint32_t max_workers, Wh3LayoutPlanner& plan, Wh3DecoderBase* dec) noexcept;
 WirehairV3Result wh3_r2_decoder_solve(Wh3DecoderBase* dec) noexcept;
 
 // Strictly read-only (`const uint8_t*`) source block pointer!
