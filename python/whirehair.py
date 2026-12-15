@@ -224,6 +224,42 @@ def configure_library(library):
                [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
     _prototype(library, "wirehair_decoder_becomes_encoder", [codec], result)
     _prototype(library, "wirehair_free", [codec], None)
+
+    # Optional WIREHAIR_3.0 prototype registration (backward-compatible when
+    # loading an older WIREHAIR_2.0-only shared library or mock test stub).
+    if hasattr(library, "wirehair_v3_descriptor_init"):
+        _prototype(library, "wirehair_v3_result_string", [result], ctypes.c_char_p)
+        _prototype(library, "wirehair_v3_active_isa_name", [ctypes.c_int32], ctypes.c_char_p)
+        _prototype(library, "wirehair_v3_descriptor_init",
+                   [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32], result)
+        _prototype(library, "wirehair_v3_descriptor_serialize",
+                   [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t], result)
+        _prototype(library, "wirehair_v3_descriptor_validate",
+                   [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p], result)
+        _prototype(library, "wirehair_v3_encoder_requirements",
+                   [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], result)
+        _prototype(library, "wirehair_v3_encoder_init",
+                   [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_size_t, codecpp], result)
+        _prototype(library, "wirehair_v3_encoder_encode_block", [codec], result)
+        _prototype(library, "wirehair_v3_encoder_detach_input", [codec], result)
+        _prototype(library, "wirehair_v3_encoder_emit_packet",
+                   [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
+        _prototype(library, "wirehair_v3_encoder_emit_repair",
+                   [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, u32p], result)
+        _prototype(library, "wirehair_v3_decoder_requirements",
+                   [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], result)
+        _prototype(library, "wirehair_v3_decoder_init",
+                   [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, codecpp], result)
+        _prototype(library, "wirehair_v3_decoder_push_packet",
+                   [codec, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32], result)
+        _prototype(library, "wirehair_v3_decoder_try_decode", [codec], result)
+        _prototype(library, "wirehair_v3_decoder_recover",
+                   [codec, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)], result)
+        library._wirehair_v3_available = True
+    else:
+        library._wirehair_v3_available = False
+
     library._wirehair_configured = True
     return library
 
