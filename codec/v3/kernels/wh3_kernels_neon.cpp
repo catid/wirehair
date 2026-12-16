@@ -29,6 +29,10 @@ inline uint8x16_t neon_veor3_v80(uint8x16_t a, uint8x16_t b, uint8x16_t c) noexc
     return neon_xor128(neon_xor128(a, b), c);
 }
 
+inline uint64x2_t neon_xor128_u64(uint64x2_t a, uint64x2_t b) noexcept {
+    return vreinterpretq_u64_u8(neon_xor128(vreinterpretq_u8_u64(a), vreinterpretq_u8_u64(b)));
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define WH3_NEON_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -80,10 +84,10 @@ void neon_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t co
         uint8x16_t a3 = vld1q_u8(srcs[0] + i + 48);
         for (uint32_t k = 1u; k < count; ++k) {
             const uint8_t* sk = srcs[k] + i;
-            a0 = veorq_u8(a0, vld1q_u8(sk +  0));
-            a1 = veorq_u8(a1, vld1q_u8(sk + 16));
-            a2 = veorq_u8(a2, vld1q_u8(sk + 32));
-            a3 = veorq_u8(a3, vld1q_u8(sk + 48));
+            a0 = neon_xor128(a0, vld1q_u8(sk +  0));
+            a1 = neon_xor128(a1, vld1q_u8(sk + 16));
+            a2 = neon_xor128(a2, vld1q_u8(sk + 32));
+            a3 = neon_xor128(a3, vld1q_u8(sk + 48));
         }
         vst1q_u8(dst + i +  0, a0);
         vst1q_u8(dst + i + 16, a1);
@@ -92,7 +96,7 @@ void neon_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t co
     }
     for (; i + 16 <= len; i += 16) {
         uint8x16_t a0 = vld1q_u8(srcs[0] + i);
-        for (uint32_t k = 1u; k < count; ++k) a0 = veorq_u8(a0, vld1q_u8(srcs[k] + i));
+        for (uint32_t k = 1u; k < count; ++k) a0 = neon_xor128(a0, vld1q_u8(srcs[k] + i));
         vst1q_u8(dst + i, a0);
     }
     for (; i < len; ++i) {
@@ -112,10 +116,10 @@ void neon_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t cou
         uint8x16_t a3 = vld1q_u8(dst + i + 48);
         for (uint32_t k = 0u; k < count; ++k) {
             const uint8_t* sk = srcs[k] + i;
-            a0 = veorq_u8(a0, vld1q_u8(sk +  0));
-            a1 = veorq_u8(a1, vld1q_u8(sk + 16));
-            a2 = veorq_u8(a2, vld1q_u8(sk + 32));
-            a3 = veorq_u8(a3, vld1q_u8(sk + 48));
+            a0 = neon_xor128(a0, vld1q_u8(sk +  0));
+            a1 = neon_xor128(a1, vld1q_u8(sk + 16));
+            a2 = neon_xor128(a2, vld1q_u8(sk + 32));
+            a3 = neon_xor128(a3, vld1q_u8(sk + 48));
         }
         vst1q_u8(dst + i +  0, a0);
         vst1q_u8(dst + i + 16, a1);
@@ -124,7 +128,7 @@ void neon_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t cou
     }
     for (; i + 16 <= len; i += 16) {
         uint8x16_t a0 = vld1q_u8(dst + i);
-        for (uint32_t k = 0u; k < count; ++k) a0 = veorq_u8(a0, vld1q_u8(srcs[k] + i));
+        for (uint32_t k = 0u; k < count; ++k) a0 = neon_xor128(a0, vld1q_u8(srcs[k] + i));
         vst1q_u8(dst + i, a0);
     }
     for (; i < len; ++i) {
@@ -470,10 +474,10 @@ void neon_propagate_peel_64b_tmpl(
         uint64x2_t a0 = vdupq_n_u64(0), a1 = a0, a2 = a0, a3 = a0;
         for (uint32_t i = 0; i < d; ++i) {
             const uint64_t* sp = reinterpret_cast<const uint64_t*>(slab_buf + static_cast<size_t>(ep[i]) * 64u);
-            a0 = veorq_u64(a0, vld1q_u64(sp + 0));
-            a1 = veorq_u64(a1, vld1q_u64(sp + 2));
-            a2 = veorq_u64(a2, vld1q_u64(sp + 4));
-            a3 = veorq_u64(a3, vld1q_u64(sp + 6));
+            a0 = neon_xor128_u64(a0, vld1q_u64(sp + 0));
+            a1 = neon_xor128_u64(a1, vld1q_u64(sp + 2));
+            a2 = neon_xor128_u64(a2, vld1q_u64(sp + 4));
+            a3 = neon_xor128_u64(a3, vld1q_u64(sp + 6));
         }
         ep += d;
         uint64_t* dp = reinterpret_cast<uint64_t*>(slab_buf + static_cast<size_t>(piv_col[t]) * 64u);
@@ -488,10 +492,10 @@ void neon_propagate_peel_64b_tmpl(
         uint64x2_t a0 = vdupq_n_u64(0), a1 = a0, a2 = a0, a3 = a0;
         for (uint32_t i = 0; i < d; ++i) {
             const uint64_t* sp = reinterpret_cast<const uint64_t*>(slab_buf + static_cast<size_t>(rp[i]) * 64u);
-            a0 = veorq_u64(a0, vld1q_u64(sp + 0));
-            a1 = veorq_u64(a1, vld1q_u64(sp + 2));
-            a2 = veorq_u64(a2, vld1q_u64(sp + 4));
-            a3 = veorq_u64(a3, vld1q_u64(sp + 6));
+            a0 = neon_xor128_u64(a0, vld1q_u64(sp + 0));
+            a1 = neon_xor128_u64(a1, vld1q_u64(sp + 2));
+            a2 = neon_xor128_u64(a2, vld1q_u64(sp + 4));
+            a3 = neon_xor128_u64(a3, vld1q_u64(sp + 6));
         }
         rp += d;
         uint64_t* out = work_bres + static_cast<size_t>(k) * bwords + w_off;
@@ -541,10 +545,10 @@ void neon_exec_peel_stage2_tmpl(
             }
             for (uint32_t i = 0u; i < d; ++i) {
                 const uint8_t* sp = col_base + static_cast<size_t>(ep[i]) * col_stride;
-                a0 = veorq_u8(a0, vld1q_u8(sp +  0));
-                a1 = veorq_u8(a1, vld1q_u8(sp + 16));
-                a2 = veorq_u8(a2, vld1q_u8(sp + 32));
-                a3 = veorq_u8(a3, vld1q_u8(sp + 48));
+                a0 = neon_xor128(a0, vld1q_u8(sp +  0));
+                a1 = neon_xor128(a1, vld1q_u8(sp + 16));
+                a2 = neon_xor128(a2, vld1q_u8(sp + 32));
+                a3 = neon_xor128(a3, vld1q_u8(sp + 48));
             }
             ep += d;
             uint8_t* dp = col_base + static_cast<size_t>(piv_col[t]) * col_stride;

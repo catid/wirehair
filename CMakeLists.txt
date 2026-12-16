@@ -485,6 +485,22 @@ if (BUILD_TESTS)
     enable_testing()
     find_package(OpenMP QUIET)
 
+    set(WIREHAIR_INTERNAL_LIBRARY wirehair)
+    if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+        if(TARGET wirehair_static)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
+        else()
+            # Shared libraries expose only the 73 versioned C ABI symbols.
+            # White-box unit tests and offline seed generators use internal C++
+            # codec helpers, so link them against a non-installed static archive.
+            add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
+            wirehair_configure_library(wirehair_internal_support STATIC)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+        endif()
+    endif()
+
     add_executable(unit_test ${UNIT_TEST_SOURCE_FILES})
     wirehair_apply_project_options(unit_test)
     target_link_libraries(unit_test wirehair)
@@ -508,7 +524,7 @@ if (BUILD_TESTS)
     # Fault injection is confined to this non-installed test library.
     add_library(wirehair_test_support STATIC
         ${LIB_SOURCE_FILES}
-        ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
+        ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
     target_include_directories(wirehair_test_support PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_compile_definitions(wirehair_test_support
         PRIVATE WIREHAIR_TESTING=1 WIREHAIR_BUILDING=1
@@ -789,7 +805,10 @@ if (BUILD_TESTS)
     set_target_properties(test_wh3 PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     wirehair_apply_project_options(test_wh3)
-    target_link_libraries(test_wh3 PRIVATE wirehair Threads::Threads)
+    if(MSVC)
+        target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
+    endif()
+    target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
     add_test(NAME test_wh3 COMMAND test_wh3)
     set_tests_properties(test_wh3 PROPERTIES LABELS "v3;e2e;isa;megascale" TIMEOUT 180)
 
@@ -921,21 +940,18 @@ endif()
 
 # These targets remain directly buildable even when excluded from `all`.
 find_package(OpenMP QUIET)
-set(WIREHAIR_INTERNAL_LIBRARY wirehair)
-if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
-    if(TARGET wirehair_static)
-        set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
-    else()
-        # Shared libraries expose the public C ABI only.  V2 and offline
-        # generators use internal C++ codec types, so give those targets an
-        # explicit static implementation rather than relying on leaked DSO
-        # symbols.  It stays out of routine builds unless an internal target
-        # needs it.
-        add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
-            ${LIB_SOURCE_FILES}
-            ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
-        wirehair_configure_library(wirehair_internal_support STATIC)
-        set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+if(NOT DEFINED WIREHAIR_INTERNAL_LIBRARY)
+    set(WIREHAIR_INTERNAL_LIBRARY wirehair)
+    if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+        if(TARGET wirehair_static)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
+        else()
+            add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
+            wirehair_configure_library(wirehair_internal_support STATIC)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+        endif()
     endif()
 endif()
 
@@ -947,7 +963,7 @@ set(WIREHAIR_PUBLIC_FUZZ_LIBRARY wirehair)
 if(BUILD_TESTS AND BUILD_CODEC_V2 AND WIREHAIR_ENABLE_LIBFUZZER)
     add_library(wirehair_public_fuzz_support STATIC EXCLUDE_FROM_ALL
         ${LIB_SOURCE_FILES}
-        ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
+        ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
     wirehair_configure_library(wirehair_public_fuzz_support STATIC)
     target_compile_options(wirehair_public_fuzz_support PRIVATE
         -fsanitize=fuzzer-no-link)

@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -58,7 +60,9 @@ void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
+#if defined(__SIZEOF_INT128__)
 __extension__ using test_u128 = unsigned __int128;
+#endif
 
 struct AlignedBuf {
     void*    raw = nullptr;
@@ -618,6 +622,7 @@ struct Audited63TWorkerPool {
     void*                 task_ctx   = nullptr;
     std::atomic<uint32_t> next_idx{0u};
     std::atomic<uint32_t> done_workers{0u};
+    std::atomic<uint64_t> audited_worker_calls{0u};
 
     static void* worker_main(void* varg) {
         auto* sl = static_cast<WorkerSlot*>(varg);
@@ -636,6 +641,7 @@ struct Audited63TWorkerPool {
             for (;;) {
                 const uint32_t idx = pool->next_idx.fetch_add(1u, std::memory_order_relaxed);
                 if (idx >= pool->task_count) break;
+                pool->audited_worker_calls.fetch_add(1u, std::memory_order_relaxed);
                 pool->fn(pool->task_ctx, idx);
             }
             pool->done_workers.fetch_add(1u, std::memory_order_release);
@@ -770,10 +776,10 @@ void test_stack_budget() {
         Audited63TWorkerPool pool63;
         WirehairV3Exec ex63 = pool63.make_exec();
 
-        auto run_mt_shape = [&](uint32_t K, uint32_t S, uint32_t rep_base) {
+        auto run_mt_shape = [&](uint32_t K, uint32_t S, uint32_t rep_base, uint32_t drop_mask, bool require_worker_solve) {
             const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
             WirehairV3Descriptor d{};
-            WH3_REQUIRE(wirehair_v3_descriptor_init(&d, 0ULL, msg_bytes, S, 0x6363u ^ K) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_descriptor_init(&d, 0ULL, msg_bytes, S, 0x6363u ^ K ^ drop_mask) == WirehairV3_Success);
             WirehairV3EncoderOptions eo{};
             eo.struct_bytes    = sizeof(eo);
             eo.options_version = WIREHAIR_V3_API_VERSION;
@@ -787,8 +793,6 @@ void test_stack_budget() {
             dopts.struct_bytes          = sizeof(dopts);
             dopts.options_version       = WIREHAIR_V3_API_VERSION;
             dopts.max_extra_repairs     = 16u;
-            // At 50% loss (130 > 16 missing blocks for K=260), 114 repairs sit displaced in `ext_out` (`state == 3u`),
-            // exercising `r0_decode_worker`'s in-place `alias_buf` path across all 63 worker threads!
             dopts.external_output_buf   = ext_out.ptr;
             dopts.external_output_bytes = msg_bytes;
             dopts.exec                  = ex63;
@@ -817,7 +821,7 @@ void test_stack_budget() {
             AlignedBuf pkt(S);
             uint32_t fed = 0u;
             for (uint32_t id = 0u; fed < K; ++id) {
-                if (id < K && (id & 1u) == 0u) continue;
+                if (id < K && (id & drop_mask) == 0u) continue;
                 const uint32_t pid = (id < K) ? id : (rep_base + (id - K));
                 uint32_t plen = 0u;
                 WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, pid, pkt.ptr, S, &plen) == WirehairV3_Success);
@@ -828,6 +832,7 @@ void test_stack_budget() {
                 WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl, pid, plen) == WirehairV3_NeedMore);
                 ++fed;
             }
+            const uint64_t calls_before = pool63.audited_worker_calls.load(std::memory_order_relaxed);
             WirehairV3Result drs = wirehair_v3_decoder_try_decode(dec);
             uint32_t extra = K;
             while (drs == WirehairV3_NeedMore) {
@@ -842,12 +847,18 @@ void test_stack_budget() {
                 drs = wirehair_v3_decoder_try_decode(dec);
             }
             WH3_REQUIRE(drs == WirehairV3_Success);
+            if (require_worker_solve) {
+                WH3_REQUIRE(pool63.audited_worker_calls.load(std::memory_order_relaxed) > calls_before);
+            }
             WH3_REQUIRE(std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
         };
 
-        run_mt_shape(260u,   1408u, 100000u); // R0 GF(2^32) + aliased output!
-        run_mt_shape(1024u,  1408u, 1024u);   // R1 Flat
-        run_mt_shape(60001u,   64u, 60001u);  // R2 Ring
+        // D-P1-4: K=260, drop_mask=3 (e=65 <= batch_cap=80, extra=16 => n_alias=49 > 0, rep_base=100,000 GF32)
+        // dispatches `r0_aliased_strip_worker -> avx512_gfni_r0_gf32_matmul` directly onto `Audited63TWorkerPool`!
+        run_mt_shape(260u,   1408u, 100000u, 3u, true);
+        run_mt_shape(260u,   1408u, 100000u, 1u, false); // Multi-batch R0 GF(2^32) (e=130 > batch_cap=80)
+        run_mt_shape(1024u,  1408u, 1024u,   1u, true);  // R1 Flat
+        run_mt_shape(60001u,   64u, 60001u,  1u, true);  // R2 Ring
         max_worker_raw = pool63.join_and_max_worker_stack();
     }
     const size_t max_worker_net = (max_worker_raw > worker_baseline) ? (max_worker_raw - worker_baseline) : max_worker_raw;
@@ -1081,6 +1092,7 @@ void test_phase0_rng_and_stail_portability() {
     // 2. Native `__int128` reference vs portable `Wh3U128` across ALL 9 Rabin-irreducible S-TAIL widths!
     {
         const uint32_t kAllTails[9] = {5u, 6u, 7u, 9u, 10u, 11u, 12u, 13u, 14u};
+#if defined(__SIZEOF_INT128__)
         auto ref_mul128 = [](test_u128 a, test_u128 b, uint32_t tb) -> test_u128 {
             const uint32_t deg = tb * 8u;
             const test_u128 mask = (static_cast<test_u128>(1u) << deg) - 1u;
@@ -1096,6 +1108,7 @@ void test_phase0_rng_and_stail_portability() {
             }
             return res;
         };
+#endif
 
         wirehair_v3::Wh3SplitMix64 rng(0xCAFEBABE12345678ULL);
         for (uint32_t tb : kAllTails) {
@@ -1104,10 +1117,14 @@ void test_phase0_rng_and_stail_portability() {
                 const wirehair_v3::Wh3U128 a = wirehair_v3::Wh3U128{rng.next(), rng.next()} & m;
                 const wirehair_v3::Wh3U128 b = wirehair_v3::Wh3U128{rng.next(), rng.next()} & m;
                 const wirehair_v3::Wh3U128 p = wirehair_v3::wh3_tail_mul(a, b, tb);
+#if defined(__SIZEOF_INT128__)
                 const test_u128 na = static_cast<test_u128>(a.lo) | (static_cast<test_u128>(a.hi) << 64);
                 const test_u128 nb = static_cast<test_u128>(b.lo) | (static_cast<test_u128>(b.hi) << 64);
                 const test_u128 np = ref_mul128(na, nb, tb);
                 WH3_REQUIRE(p.lo == static_cast<uint64_t>(np) && p.hi == static_cast<uint64_t>(np >> 64));
+#else
+                (void)p;
+#endif
 
                 if (!a.is_zero()) {
                     const wirehair_v3::Wh3U128 inv_a = wirehair_v3::wh3_tail_inv(a, tb);
@@ -2024,8 +2041,8 @@ void test_review_p0_p1_regressions() {
         }
     }
 
-    // 2. P1-1: Synthetic x86 CPUID mask tests (missing POPCNT or missing AVX2 must NEVER select AVX-512 TUs!)
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    // 2. P1-1: Synthetic 64-bit x86 CPUID mask tests (missing POPCNT or missing AVX2 must NEVER select AVX-512 TUs! D-P2-10)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
     {
         using namespace wirehair_v3;
         const uint32_t base_sse = WH3_X86_CAP_SSSE3 | WH3_X86_CAP_SSE41 | WH3_X86_CAP_PCLMUL | WH3_X86_CAP_VPCLMUL;
@@ -2120,6 +2137,238 @@ void test_review_p0_p1_regressions() {
                                WirehairV3Isa_Auto, WirehairV3Isa_Auto, &seq_ex, (K == 60001u));
             run_roundtrip_case(K, 64u, 64u, DropMode::IID_LOSS_PCT, 50u, 0u, 0x5E0200u ^ K, 0u,
                                WirehairV3Isa_Auto, WirehairV3Isa_Auto, &starved_ex, false);
+        }
+
+        // D-P2-16: Explicit R2 (K = 60001) `BorrowedImmutable` `detach_input()` + source-poisoning verification!
+        {
+            constexpr uint32_t K_r2 = 60001u, S_r2 = 64u;
+            WirehairV3Descriptor d_r2{};
+            WH3_REQUIRE(wirehair_v3_descriptor_init(&d_r2, 0ULL, static_cast<uint64_t>(K_r2) * S_r2, S_r2, 0xD260001u) == WirehairV3_Success);
+            WirehairV3EncoderOptions eo_r2{};
+            eo_r2.struct_bytes    = sizeof(eo_r2);
+            eo_r2.options_version = WIREHAIR_V3_API_VERSION;
+            eo_r2.source_policy   = WirehairV3Source_BorrowedImmutable;
+            WirehairV3Requirements er_r2{};
+            WH3_REQUIRE(wirehair_v3_encoder_requirements(&d_r2, &eo_r2, &er_r2) == WirehairV3_Success);
+            AlignedBuf msg_r2(static_cast<size_t>(K_r2) * S_r2), ea_r2(er_r2.arena_bytes), s0_ref(S_r2), r0_ref(S_r2), s0_det(S_r2), r0_det(S_r2);
+            fill_pattern(msg_r2.ptr, msg_r2.len, 0x77760001ULL);
+            WirehairV3Encoder* enc_r2 = nullptr;
+            WH3_REQUIRE(wirehair_v3_encoder_init(&d_r2, msg_r2.ptr, &eo_r2, ea_r2.ptr, ea_r2.len, &enc_r2) == WirehairV3_Success);
+            uint32_t plen = 0u;
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc_r2, 0u, s0_ref.ptr, S_r2, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc_r2, K_r2, r0_ref.ptr, S_r2, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_encoder_detach_input(enc_r2) == WirehairV3_Success);
+            std::memset(msg_r2.ptr, 0xFF, msg_r2.len);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc_r2, 0u, s0_det.ptr, S_r2, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc_r2, K_r2, r0_det.ptr, S_r2, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(s0_ref.ptr, s0_det.ptr, S_r2) == 0);
+            WH3_REQUIRE(std::memcmp(r0_ref.ptr, r0_det.ptr, S_r2) == 0);
+        }
+    }
+
+    // 5. Carbon §6.2 / Astra §5.2 Delta Witnesses:
+    //    - [P0-WH3-DISPLACED-01]: Displaced `pid = K - 1` parked in missing `dslot = K - 2 < K` while `state(K - 1) == 1u`
+    //      across ALL 3 regimes (K in {4, 288, 60001}), with BOTH free and repair-saturated `extra_blocks`!
+    //    - [P1-WH3-RESERVED-CLOBBER-01] / D-P1-2: Pre-filled valid duplicate packet written into `state == 1u` `< K` slot
+    //      (both missing S_miss and displaced-home S_disp) before `try_decode()`, committed post-decode -> `Success`!
+    //    - [P1-WH3-INPLACE-RECOVER-01] / D-P0-1: Post-DMA in-place `recover(dec, ext_out, ...)` &
+    //      `recover_block(dec, s, ext_out + s * S, ...)` restoring backed-up plaintext into `ext_out`!
+    //    - D-P2-2: Duplicate `packet_id != slot` settlement returning immediate `WirehairV3_Success`!
+    for (uint32_t K : {4u, 288u, 60001u}) {
+        constexpr uint32_t S = 64u;
+        const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
+        WirehairV3Descriptor d{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&d, 0ULL, msg_bytes, S, 0x62000u ^ K) == WirehairV3_Success);
+        WirehairV3Requirements er{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&d, nullptr, &er) == WirehairV3_Success);
+        AlignedBuf msg(static_cast<size_t>(msg_bytes)), ea(er.arena_bytes), pkt(S), out(static_cast<size_t>(msg_bytes));
+        fill_pattern(msg.ptr, msg.len, 0x62111ULL ^ K);
+        WirehairV3Encoder* enc = nullptr;
+        WH3_REQUIRE(wirehair_v3_encoder_init(&d, msg.ptr, nullptr, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+
+        // 5a. [P0-WH3-DISPLACED-01] with BOTH `saturate_extra = false` (Step A free-extra copy) and `true` (Step A repair swap!)
+        for (bool saturate_extra : {false, true}) {
+            const uint32_t extra_cap = (K == 4u) ? 2u : 8u;
+            if (saturate_extra && K == 4u) {
+                // At K=4, extra_cap=2: 1 slot backs up reserved K-1, 1 slot holds repair!
+            }
+            AlignedBuf ext_out(static_cast<size_t>(msg_bytes));
+            WirehairV3DecoderOptions dopts{};
+            dopts.struct_bytes          = sizeof(dopts);
+            dopts.options_version       = WIREHAIR_V3_API_VERSION;
+            dopts.max_extra_repairs     = extra_cap;
+            dopts.external_output_buf   = ext_out.ptr;
+            dopts.external_output_bytes = msg_bytes;
+            WirehairV3Requirements dr{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, &dopts, &dr) == WirehairV3_Success);
+            AlignedBuf da(dr.arena_bytes);
+            WirehairV3Decoder* dec = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_init(&d, &dopts, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+            // Reserve `extra_cap + 2` slots -> `sl_ext[0..extra_cap-1]` (>= K), `sl_km1 == K - 1`, `sl_km2 == K - 2`:
+            uint32_t sl_ext[8]{};
+            uint32_t sl_km1 = 0u, sl_km2 = 0u, cap = 0u;
+            void *p_km1 = nullptr, *p_km2 = nullptr, *p_tmp = nullptr;
+            for (uint32_t i = 0u; i < extra_cap; ++i) {
+                WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_ext[i], &p_tmp, &cap) == WirehairV3_Success);
+                WH3_REQUIRE(sl_ext[i] >= K);
+            }
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_km1, &p_km1, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_km2, &p_km2, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(sl_km1 == K - 1u && sl_km2 == K - 2u);
+
+            // Commit systematic packet `K - 1` into `sl_km2 == K - 2` while `sl_km1 == K - 1` stays reserved (`state == 1u`)!
+            uint32_t plen = 0u;
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, K - 1u, p_km2, S, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_km2, K - 1u, S) == WirehairV3_NeedMore);
+
+            // Pre-fill valid duplicate packet `0` into `p_km1` (`state == 1u`, S_disp!) before decode!
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, 0u, p_km1, S, &plen) == WirehairV3_Success);
+
+            if (!saturate_extra) {
+                for (uint32_t i = 0u; i < extra_cap; ++i) {
+                    WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_ext[i], K + 900u, S - 1u) == WirehairV3_InvalidSize);
+                }
+            } else {
+                // Commit repairs directly into ALL `extra_cap` extra slots so Step A MUST swap `dslot < K` with a `state == 2u` repair!
+                for (uint32_t i = 0u; i < extra_cap; ++i) {
+                    void* ep = reinterpret_cast<wirehair_v3::Wh3DecoderBase*>(dec)->extra_blocks + static_cast<size_t>(sl_ext[i] - K) * S;
+                    WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, K + 100u + i, ep, S, &plen) == WirehairV3_Success);
+                    WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_ext[i], K + 100u + i, S) == WirehairV3_NeedMore);
+                }
+            }
+
+            // Feed systematic blocks `0 .. K - (saturate_extra ? extra_cap + 1 : 3)` (leaving `K - 2` missing!) + repairs until solved!
+            const uint32_t sys_end = saturate_extra ? (K - extra_cap - 1u) : (K - 2u);
+            bool solved = false;
+            for (uint32_t id = 0u; id < sys_end; ++id) {
+                WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, id, pkt.ptr, S, &plen) == WirehairV3_Success);
+                const WirehairV3Result pr = wirehair_v3_decoder_push_packet(dec, id, pkt.ptr, plen);
+                if (pr == WirehairV3_Success) { solved = true; break; }
+                WH3_REQUIRE(pr == WirehairV3_NeedMore);
+            }
+            if (!solved) {
+                solved = (wirehair_v3_decoder_try_decode(dec) == WirehairV3_Success);
+            }
+            for (uint32_t rid = K; !solved && rid < K + 32u; ++rid) {
+                WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, rid, pkt.ptr, S, &plen) == WirehairV3_Success);
+                const WirehairV3Result pr = wirehair_v3_decoder_push_packet(dec, rid, pkt.ptr, plen);
+                if (pr == WirehairV3_Success) { solved = true; break; }
+                WH3_REQUIRE(pr == WirehairV3_NeedMore);
+            }
+            WH3_REQUIRE(solved);
+
+            // Separate-buffer `recover` MUST already have exact `blk[K-2]` AND `blk[K-1]` (NOT `blk[K-1] == blk[K-2]`)!
+            uint64_t rbytes = 0ULL;
+            WH3_REQUIRE(wirehair_v3_decoder_recover(dec, out.ptr, msg_bytes, &rbytes) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(out.ptr, msg.ptr, msg.len) == 0);
+
+            // AND `p_km1` (`state == 1u`) still holds our pre-filled valid duplicate packet `0`, so committing it returns `Success`!
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_km1, 0u, S) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
+        }
+
+        // 5b. [P1-WH3-RESERVED-CLOBBER-01] (missing S_miss) + [P1-WH3-INPLACE-RECOVER-01] (in-place recover/recover_block) + D-P2-2:
+        {
+            constexpr uint32_t extra_cap = 4u;
+            AlignedBuf ext_out(static_cast<size_t>(msg_bytes));
+            WirehairV3DecoderOptions dopts{};
+            dopts.struct_bytes          = sizeof(dopts);
+            dopts.options_version       = WIREHAIR_V3_API_VERSION;
+            dopts.max_extra_repairs     = extra_cap;
+            dopts.external_output_buf   = ext_out.ptr;
+            dopts.external_output_bytes = msg_bytes;
+            WirehairV3Requirements dr{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, &dopts, &dr) == WirehairV3_Success);
+            AlignedBuf da(dr.arena_bytes);
+            WirehairV3Decoder* dec = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_init(&d, &dopts, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+            uint32_t sl_ext[4]{}, sl_m1 = 0u, sl_m2 = 0u, cap = 0u;
+            void *p_m1 = nullptr, *p_m2 = nullptr, *p_tmp = nullptr;
+            for (uint32_t i = 0u; i < extra_cap; ++i) {
+                WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_ext[i], &p_tmp, &cap) == WirehairV3_Success);
+            }
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_m1, &p_m1, &cap) == WirehairV3_Success); // K - 1
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_m2, &p_m2, &cap) == WirehairV3_Success); // K - 2
+            for (uint32_t i = 0u; i < extra_cap; ++i) {
+                WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_ext[i], K + 900u, S - 1u) == WirehairV3_InvalidSize);
+            }
+
+            // Pre-write valid duplicate packet `0` into missing reserved slot `sl_m1` (`state == 1u`, S_miss!) BEFORE solve:
+            uint32_t plen = 0u;
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, 0u, p_m1, S, &plen) == WirehairV3_Success);
+
+            // Solve with `K - 1` and `K - 2` missing (both in S_miss!):
+            bool solved = false;
+            for (uint32_t id = 0u; id < K + 16u; ++id) {
+                if (id == sl_m1 || id == sl_m2) continue;
+                WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, id, pkt.ptr, S, &plen) == WirehairV3_Success);
+                const WirehairV3Result pr = wirehair_v3_decoder_push_packet(dec, id, pkt.ptr, plen);
+                if (pr == WirehairV3_Success) { solved = true; break; }
+                WH3_REQUIRE(pr == WirehairV3_NeedMore);
+            }
+            WH3_REQUIRE(solved);
+
+            // Check 1 ([P1-WH3-RESERVED-CLOBBER-01] / D-P1-2): committing pre-filled duplicate packet `0` on S_miss slot `sl_m1` MUST succeed!
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_m1, 0u, S) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(ext_out.ptr + static_cast<size_t>(sl_m1) * S,
+                                    msg.ptr     + static_cast<size_t>(sl_m1) * S, S) == 0);
+
+            // Check 2 ([P1-WH3-INPLACE-RECOVER-01] / D-P0-1): DMA scribbles into still-reserved `sl_m2`, then in-place `recover_block` & `recover`!
+            std::memset(p_m2, 0xEE, S);
+            uint32_t blen = 0u;
+            WH3_REQUIRE(wirehair_v3_decoder_recover_block(dec, sl_m2, ext_out.ptr + static_cast<size_t>(sl_m2) * S, S, &blen) == WirehairV3_Success);
+            WH3_REQUIRE(blen == S && std::memcmp(ext_out.ptr + static_cast<size_t>(sl_m2) * S,
+                                                 msg.ptr     + static_cast<size_t>(sl_m2) * S, S) == 0);
+            std::memset(p_m2, 0xCC, S);
+            uint64_t rbytes = 0ULL;
+            WH3_REQUIRE(wirehair_v3_decoder_recover(dec, ext_out.ptr, msg_bytes, &rbytes) == WirehairV3_Success);
+            WH3_REQUIRE(rbytes == msg_bytes && std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
+
+            // Abort DMA on `sl_m2` via invalid length -> seals `sl_m2` cleanly with plaintext intact!
+            std::memset(p_m2, 0x99, S);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_m2, K + 55u, S - 1u) == WirehairV3_InvalidSize);
+            WH3_REQUIRE(std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
+        }
+
+        // 5c. D-P2-2: Alternate `packet_id != slot` duplicate settlement returning immediate `WirehairV3_Success`!
+        if (K == 4u) {
+            WirehairV3DecoderOptions dopts{};
+            dopts.struct_bytes      = sizeof(dopts);
+            dopts.options_version   = WIREHAIR_V3_API_VERSION;
+            dopts.max_extra_repairs = 2u;
+            WirehairV3Requirements dr{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, &dopts, &dr) == WirehairV3_Success);
+            AlignedBuf da(dr.arena_bytes);
+            WirehairV3Decoder* dec = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_init(&d, &dopts, da.ptr, da.len, &dec) == WirehairV3_Success);
+            uint32_t e0 = 0u, e1 = 0u, s3 = 0u, cap = 0u;
+            void *pe0 = nullptr, *pe1 = nullptr, *ps3 = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &e0, &pe0, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &e1, &pe1, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &s3, &ps3, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(s3 == 3u);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, e0, 99u, S - 1u) == WirehairV3_InvalidSize);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, e1, 99u, S - 1u) == WirehairV3_InvalidSize);
+            // Push blocks 0, 1, 2 (home) and 3 (displaced into extra slot because s3 == 3 is reserved, so committed_count == 4):
+            // Use reserve+commit for block 3 so `push_packet` doesn't auto-call `try_decode`:
+            for (uint32_t id = 0u; id < 3u; ++id) {
+                uint32_t plen = 0u;
+                WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, id, pkt.ptr, S, &plen) == WirehairV3_Success);
+                WH3_REQUIRE(wirehair_v3_decoder_push_packet(dec, id, pkt.ptr, plen) == WirehairV3_NeedMore);
+            }
+            uint32_t sl_b3 = 0u, plen = 0u;
+            void* p_b3 = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl_b3, &p_b3, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, 3u, p_b3, S, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl_b3, 3u, S) == WirehairV3_NeedMore); // displaced_count == 1
+            // Now commit duplicate packet `0` (`packet_id != s3`) into `s3`: settles displaced block 3 -> immediate `WirehairV3_Success`!
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, 0u, ps3, S, &plen) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, s3, 0u, S) == WirehairV3_Success);
+            uint64_t rbytes = 0ULL;
+            WH3_REQUIRE(wirehair_v3_decoder_recover(dec, out.ptr, msg_bytes, &rbytes) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(out.ptr, msg.ptr, msg.len) == 0);
         }
     }
 }

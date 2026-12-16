@@ -34,7 +34,9 @@ FORBIDDEN_ARM_NEON_MNEMONIC = re.compile(
     r"(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)[a-z]*|swp[a-z]*|cas[a-z]*|whilelo|ptrue)$"
 )
 FORBIDDEN_ARM_CRYPTO_PMULL_RE = re.compile(r"^pmull2?(?:\.(?:1q|2d)\b|\s+.*\.(?:1q|2d)\b)")
-FORBIDDEN_ARM_FP16_RE = re.compile(r"^(?:f[a-z0-9]+|scvtf|ucvtf)(?:\.(?:4h|8h)\b|\s+.*\.(?:4h|8h)\b)")
+FORBIDDEN_ARM_FP16_RE = re.compile(
+    r"^(?:f[a-z0-9]+|scvtf|ucvtf)(?:\.(?:4h|8h)\b|\s+.*(?:\.(?:4h|8h)\b|\bh(?:[0-9]|[12][0-9]|3[01])\b))"
+)
 FORBIDDEN_ARM_SVE_REG_RE = re.compile(r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za)\b")
 ARM_Q_STACK_SPILL_RE = re.compile(r"^(str|stp|stur|ldr|ldp|ldur)\s+q[0-9]+\b.*\[(?:sp|x29|fp)\b")
 ZMM_STACK_SPILL_RE = re.compile(r"^vmov(dqa|dqu|aps|ups|apd|upd)[0-9]*\s+.*%zmm.*(\(%rsp\)|\(%rbp\))")
@@ -57,7 +59,9 @@ def parse_disassembly_text(text: str) -> tuple[list[str], str, dict[str, list[st
     cur_fn = "<top>"
     fn_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<?([A-Za-z0-9_$.:@~<>(), *&\[\]-]+)>?:\s*$")
     addr_line_re = re.compile(r"^\s*[0-9a-fA-F]+:")
-    hex_word_re = re.compile(r"^[0-9a-fA-F]+(?:\s+[0-9a-fA-F]+)*$")
+    # Raw machine-code encoding in a tabbed column is either an 8-hex-digit 32-bit word (ARM64)
+    # or space-separated 2-hex-digit bytes (x86 GNU/LLVM) — NEVER a 4-letter mnemonic like `fadd` (D-P1-5)!
+    raw_bytes_re = re.compile(r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)$")
 
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -72,8 +76,11 @@ def parse_disassembly_text(text: str) -> tuple[list[str], str, dict[str, list[st
         if "\t" not in raw:
             continue
         parts = [p.strip() for p in raw.split("\t") if p.strip()]
-        # parts[0] is 'addr:'; parts[1] is the hex encoding column when len(parts) >= 3
-        idx = 2 if (len(parts) >= 3 and hex_word_re.match(parts[1])) else 1
+        # Structural column dispatch (D-P1-5):
+        # - In `llvm-objdump -d`, `parts[0]` is `'0: 4e421420'` (inline hex after ':') -> `parts[1]` is ALWAYS mnemonic (`idx = 1`).
+        # - In GNU `objdump -d` (or tabbed hex), `parts[0]` ends with `':'` and `parts[1]` matches `raw_bytes_re` -> `idx = 2`.
+        has_inline_bytes = not parts[0].endswith(":")
+        idx = 1 if has_inline_bytes else (2 if (len(parts) >= 3 and raw_bytes_re.match(parts[1])) else 1)
         if idx >= len(parts):
             continue
         # Join ALL remaining columns (`mnemonic` + `operands`, whether 3-col GNU or 4-col llvm-objdump!)
@@ -137,8 +144,10 @@ def run_parser_selftest() -> None:
         ("macho_eor3", "_f:\n       0:\tce020820\teor3.16b\tv0, v1, v2, v3\n"),
         ("elf_crypto_pmull", "0000000000000000 <f>:\n   0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n"),
         ("macho_crypto_pmull", "_f:\n   0:\t0ee1e000\tpmull.1q\tv0, v0, v1\n"),
-        ("fp16_vec", "0000000000000000 <f>:\n   0:\t0e411400\tfadd\tv0.8h, v0.8h, v1.8h\n"),
-        ("fp16_scvtf", "0000000000000000 <f>:\n   0:\t0f00e400\tscvtf\tv0.8h, v0.8h\n"),
+        ("fp16_vec_tab", "0000000000000000 <f>:\n   0:\t0e411400\tfadd\tv0.8h, v0.8h, v1.8h\n"),
+        ("fp16_vec_llvm20", "0000000000000000 <f>:\n       0: 4e421420     \tfadd\tv0.8h, v1.8h, v2.8h\n"),
+        ("fp16_scalar_h", "0000000000000000 <f>:\n       0: 1e612800     \tfadd\th0, h1, h2\n"),
+        ("fp16_scvtf", "0000000000000000 <f>:\n       0: 0f00e400     \tscvtf\tv0.8h, v0.8h\n"),
         ("rcpc2_ldapur", "0000000000000000 <f>:\n   0:\td9400000\tldapur\tx0, [x0]\n"),
         ("sve_zreg", "0000000000000000 <f>:\n   0:\t04a13000\teor\tz0.d, z0.d, z1.d\n"),
         ("sve_bare_z", "0000000000000000 <f>:\n   0:\t85804000\tldr\tz0, [x0]\n"),
@@ -169,6 +178,9 @@ def audit_compile_commands(build_dir: Path) -> tuple[list[Path], list[str]]:
             if tok == "-o" and idx + 1 < len(tokens):
                 out_tok = tokens[idx + 1]
                 break
+            if tok.startswith("-o") and len(tok) > 2:
+                out_tok = tok[2:]
+                break
         if out_tok:
             op = Path(out_tok)
             if not op.is_absolute():
@@ -180,20 +192,32 @@ def audit_compile_commands(build_dir: Path) -> tuple[list[Path], list[str]]:
                 cand = (bdir / op).resolve()
                 op = cand if cand.exists() else (build_dir / op).resolve()
             expected_objs.append(op)
+        else:
+            errors.append(f"{f}: missing output object (-o) in compile_commands.json")
 
-        # Verify effective (last-winning) exception / RTTI / LTO / ISA flags (P2-18):
+        # Verify effective (last-winning) exception / RTTI / LTO / C++20 / baseline ISA flags (P2-18 / D-P2-12):
         exc_flags = [t for t in tokens if t in ("-fexceptions", "-fno-exceptions")]
         rtti_flags = [t for t in tokens if t in ("-frtti", "-fno-rtti")]
         lto_flags = [t for t in tokens if t == "-fno-lto" or t.startswith("-flto")]
+        std_flags = [t for t in tokens if t.startswith("-std=") or t.startswith("/std:")]
         if not exc_flags or exc_flags[-1] != "-fno-exceptions":
             errors.append(f"{f}: effective exception flag is not -fno-exceptions ({exc_flags})")
         if not rtti_flags or rtti_flags[-1] != "-fno-rtti":
             errors.append(f"{f}: effective RTTI flag is not -fno-rtti ({rtti_flags})")
         if not lto_flags or lto_flags[-1] != "-fno-lto":
             errors.append(f"{f}: effective LTO flag is not -fno-lto ({lto_flags})")
+        if not std_flags or ("c++20" not in std_flags[-1] and "gnu++20" not in std_flags[-1]):
+            errors.append(f"{f}: effective C++ standard flag is not C++20 ({std_flags})")
+        f_norm = f.replace("\\", "/")
+        if "/kernels/" not in f_norm or f_norm.endswith("/wh3_kernels_scalar.cpp"):
+            bad_isa_flags = [
+                t
+                for t in tokens
+                if t.startswith(("-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni", "-mpclmul", "-mvpclmul", "-mpopcnt"))
+            ]
+            if bad_isa_flags:
+                errors.append(f"{f}: forbidden SIMD compiler flags on baseline TU: {bad_isa_flags}")
         cmd = " ".join(tokens)
-        if "c++20" not in cmd and "gnu++20" not in cmd:
-            errors.append(f"{f}: missing C++20 standard flag")
         if "msse2avx" in cmd:
             errors.append(f"{f}: forbidden -Wa,-msse2avx flag found")
     return expected_objs, errors
@@ -255,6 +279,12 @@ def audit_arm64_neon_obj(obj_path: Path) -> list[str]:
     errors: list[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
+    fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr.stdout, re.IGNORECASE)
+    fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
+    if not any(k in fmt_str for k in ("aarch64", "arm64")):
+        return [f"{obj_path}: expected AArch64/arm64 object format for --arm64-obj, got '{fmt_str or '?'}'"]
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     mnemonics, asm, _ = disassemble_obj(obj_path, use_llvm=True)
     errors.extend(check_arm64_disassembly_rules(str(obj_path), mnemonics, asm))
@@ -486,6 +516,9 @@ def main() -> int:
     for arm_obj in args.arm64_obj:
         n_objs += 1
         errs.extend(audit_arm64_neon_obj(arm_obj))
+
+    if args.require_shared and not verified_shared:
+        errs.append("--require-shared specified, but no shared library was audited")
 
     if errs:
         for e in errs:
