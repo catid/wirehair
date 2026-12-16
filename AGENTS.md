@@ -171,7 +171,7 @@ python3 -B scripts/verify_github_math.py README.md docs/BENCHMARKS.md math.md ma
 ## Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** `WIREHAIR_3.0` (`K = 2..262,144`) is 100% pure-binary `GF(2)` 5-XOR DSU peeling + 3-bucket tag scatter + `8x8` M4RI bit-panels + 48-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip); `WIREHAIR_2.0` (`53` exports, `0x14D`) is frozen untouched.
+- **Core Invariants:** `WIREHAIR_3.0` (`K = 2..262,144`) is 100% pure-binary `GF(2)` sparse-XOR DSU peeling (`deg = 6` for `K <= 1,024`, `deg = 5` for `K > 1,024`) + 3-bucket tag scatter + `8x8` M4RI bit-panels + adaptive `h in {24, 32, 48}`-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip); `WIREHAIR_2.0` (`53` exports, `0x14D`) is frozen untouched.
 - **Banned Regressions:** Zero `GF(2^8)`/`GF(2^16)`/`GF(2^32)` math in V3, zero dense `O(h^3)` per-strip `GF(2^64)` matvecs, zero `< 64 B` AVX-512 strips, zero `< 100%` `L99` missing-source support cache caps, zero single-strip `63T` spin barriers, zero ARMv8 Crypto `pmull .1q`/SVE/`eor3` in baseline NEON.
 - **Primary Floors:** `1T` & `MT` encode/decode `>= max(WH1, WH2)` across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); `73` ABI exports (`53` V2 + `20` V3); `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
 

@@ -96,3 +96,15 @@ experiments/precode/results/*.err
 !experiments/precode/results/*.err
 .claude/worktrees/
 experiments/tiling/rowop_tiling
+
+# Language bindings build outputs & test caches
+**/.pytest_cache/
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/go/native/
+bindings/python/wirehair_v3/_libwirehair_v3*.so
+bindings/python/wirehair_v3/_libwirehair_v3*.dylib
+bindings/python/wirehair_v3/_libwirehair_v3*.pyd
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/

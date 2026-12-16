@@ -1010,15 +1010,6 @@ install(TARGETS ${WIREHAIR_INSTALL_TARGETS}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-# The ctypes binding cannot use a static archive.  Install it only when this
-# package also contains a shared library that it can load at runtime.
-if(BUILD_SHARED_LIBS OR WIREHAIR_BUILD_BOTH)
-    install(FILES python/whirehair.py DESTINATION python)
-    install(DIRECTORY python/wirehair DESTINATION python
-        FILES_MATCHING
-        PATTERN "*.py"
-        PATTERN "__pycache__" EXCLUDE)
-endif()
 
 set(WIREHAIR_PACKAGE_INSTALL_DIR
     "${CMAKE_INSTALL_LIBDIR}/cmake/wirehair")
@@ -2179,7 +2170,6 @@ if(BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
                 -DTEST_NM=${CMAKE_NM}
                 -DTEST_PKG_CONFIG=${PKG_CONFIG_EXECUTABLE}
                 -DTEST_PROJECT_VERSION=${PROJECT_VERSION}
-                -DTEST_PYTHON_EXECUTABLE=${Python3_EXECUTABLE}
                 -P ${PROJECT_SOURCE_DIR}/test/package/RunPackageE2E.cmake)
         set_tests_properties(package_${_wirehair_package_variant}_e2e
             PROPERTIES

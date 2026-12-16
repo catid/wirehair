@@ -123,19 +123,9 @@ function(assert_install_manifest prefix label)
         LIST_DIRECTORIES FALSE
         RELATIVE "${prefix}"
         "${prefix}/python/*")
-    list(SORT python_artifacts)
-    if(expect_shared)
-        set(expected_python_artifacts
-            "python/whirehair.py;python/wirehair/__init__.py")
-        if(NOT "${python_artifacts}" STREQUAL
-           "${expected_python_artifacts}")
-            message(FATAL_ERROR
-                "${label}: shared/dual install must contain both standard and "
-                "compatibility Python imports; found '${python_artifacts}'")
-        endif()
-    elseif(python_artifacts)
+    if(python_artifacts)
         message(FATAL_ERROR
-            "${label}: static-only install contains unusable Python artifacts: "
+            "${label}: install unexpectedly contains legacy Python artifacts: "
             "${python_artifacts}")
     endif()
 
@@ -198,11 +188,6 @@ function(assert_metadata_in_install_manifest prefix label)
         "${prefix}/include/wirehair/wirehair_v3.h"
         "${prefix}/share/doc/wirehair/SMALL_WIRE_PROFILES.md"
         "${prefix}/include/wirehair/wirehair.hpp")
-    if(expect_shared)
-        list(APPEND expected
-            "${prefix}/python/whirehair.py"
-            "${prefix}/python/wirehair/__init__.py")
-    endif()
     foreach(path IN LISTS expected)
         set(found OFF)
         foreach(manifest IN LISTS manifests)
@@ -255,28 +240,6 @@ function(assert_installed_elf_exports prefix label)
         "-DMANIFEST=${PROJECT_SOURCE_DIR}/abi/wirehair.map"
         "-DNM=${TEST_NM}"
         -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckElfExports.cmake")
-endfunction()
-
-function(run_installed_python_e2e prefix label)
-    if(NOT TEST_PYTHON_EXECUTABLE OR
-       TEST_PYTHON_EXECUTABLE MATCHES "-NOTFOUND$")
-        message(FATAL_ERROR
-            "${label}: Python is required for shared-package validation")
-    endif()
-    find_installed_shared_library("${prefix}" library)
-    run_checked("${label} automatic Python library discovery"
-        "${CMAKE_COMMAND}" -E env
-        "WIREHAIR_LIBRARY="
-        "WIREHAIR_PREFIX="
-        "WIREHAIR_EXPECT_PREFIX=${prefix}"
-        "PYTHONPATH=${prefix}/python"
-        "${TEST_PYTHON_EXECUTABLE}" -c
-        "import os, pathlib, wirehair, whirehair; assert wirehair.Encoder is whirehair.Encoder; assert wirehair.__version__ == '${TEST_PROJECT_VERSION}'; native = wirehair.initialize(); pathlib.Path(native._name).resolve().relative_to(pathlib.Path(os.environ['WIREHAIR_EXPECT_PREFIX']).resolve())")
-    run_checked("${label} native Python E2E"
-        "${TEST_PYTHON_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/ci/python_native_test.py"
-        --module-dir "${prefix}/python"
-        --library "${library}")
 endfunction()
 
 function(run_pkg_config_consumer prefix label mode)
@@ -388,10 +351,6 @@ assert_installed_elf_exports("${component_prefix}" "default-component install")
 file(RENAME "${original_prefix}" "${relocated_prefix}")
 assert_install_manifest("${relocated_prefix}" "relocated install")
 assert_installed_elf_exports("${relocated_prefix}" "relocated install")
-if(expect_shared)
-    run_installed_python_e2e("${relocated_prefix}" "relocated install")
-    run_installed_python_e2e("${component_prefix}" "default-component install")
-endif()
 run_pkg_config_consumer("${relocated_prefix}" "relocated install" shared)
 run_pkg_config_consumer("${relocated_prefix}" "relocated install" static)
 run_checked("consumer configure"

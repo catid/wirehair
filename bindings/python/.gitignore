@@ -1,0 +1,9 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+wirehair_v3/_libwirehair_v3*.so
+wirehair_v3/_libwirehair_v3*.dylib
+wirehair_v3/_libwirehair_v3*.pyd

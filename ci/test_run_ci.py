@@ -12,37 +12,12 @@ import unittest
 from unittest import mock
 
 try:
-    from . import python_package_test, run_ci
+    from . import run_ci
 except ImportError:
-    import python_package_test
     import run_ci
 
 
 class RunnerTests(unittest.TestCase):
-    def test_python_package_work_directory_cannot_remove_inputs(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            source = root / "source"
-            prefix = root / "native-prefix"
-            library = prefix / "lib" / "libwirehair.so"
-            source.mkdir()
-            library.parent.mkdir(parents=True)
-            library.write_bytes(b"native")
-            args = mock.Mock(
-                source_dir=source,
-                library=library,
-                native_prefix=prefix,
-                work_dir=root,
-            )
-            with mock.patch.object(
-                    python_package_test, "parse_args", return_value=args), \
-                    mock.patch.object(
-                        python_package_test.shutil, "rmtree") as remove, \
-                    self.assertRaisesRegex(
-                        RuntimeError, "refusing to remove work directory"):
-                python_package_test.main()
-            remove.assert_not_called()
-
     def test_find_executable_supports_single_and_multi_config_layouts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -58,12 +33,9 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(
                 multi.resolve(), run_ci.find_executable(root, "unit_test", "Debug"))
 
-    def test_find_installed_python_and_shared_libraries(self):
+    def test_find_installed_shared_libraries(self):
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary)
-            module = prefix / "python" / "whirehair.py"
-            module.parent.mkdir(parents=True)
-            module.write_text("", encoding="ascii")
             linux_library = prefix / "lib" / "libwirehair.so.2"
             linux_library.parent.mkdir()
             linux_library.write_bytes(b"")
@@ -71,7 +43,6 @@ class RunnerTests(unittest.TestCase):
             windows_library.parent.mkdir()
             windows_library.write_bytes(b"")
 
-            self.assertEqual(module.resolve(), run_ci.find_python_module(prefix))
             self.assertEqual(
                 linux_library.resolve(),
                 run_ci.find_shared_library(prefix, platform="linux"),
@@ -305,18 +276,13 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "ctest") as ctest, \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports"), \
-                mock.patch.object(run_ci, "package_consumer"), \
-                mock.patch.object(
-                    run_ci, "python_distribution_test") as distribution, \
-                mock.patch.object(run_ci, "python_native_test") as native:
+                mock.patch.object(run_ci, "package_consumer"):
             run_ci.run_matrix(args)
         python_tests.assert_called_once_with()
         configure.assert_called_once_with(
             args, shared=True, explicit_tools=False)
         smoke.assert_not_called()
         ctest.assert_called_once_with(args)
-        distribution.assert_called_once_with(args)
-        native.assert_not_called()
 
     def test_repository_gate_owner_requires_loadable_shared_library(self):
         args = mock.Mock(
@@ -328,47 +294,6 @@ class RunnerTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "shared-library cell"):
             run_ci.run_matrix(args)
         python_tests.assert_not_called()
-
-    def test_python_distribution_gate_uses_installed_library_and_logs(self):
-        args = mock.Mock(
-            build_dir=Path("build/ci-gcc-shared"),
-            install_dir=Path("build/install-gcc-shared"),
-        )
-        library = Path("build/install-gcc-shared/lib/libwirehair.so")
-        with mock.patch.object(
-                run_ci, "find_shared_library", return_value=library), \
-                mock.patch.object(run_ci, "run") as run:
-            run_ci.python_distribution_test(args)
-        run.assert_called_once_with([
-            sys.executable,
-            str(run_ci.ROOT / "ci" / "python_package_test.py"),
-            "--source-dir", run_ci.ROOT,
-            "--library", library,
-            "--native-prefix", args.install_dir,
-            "--work-dir", args.build_dir / "python-package-e2e",
-        ], log_path=args.build_dir / "ci-logs" / "python-package-e2e.log")
-
-    def test_python_native_gate_checks_automatic_then_explicit_discovery(self):
-        args = mock.Mock(install_dir=Path("build/install-gcc-shared"))
-        module = args.install_dir / "python" / "whirehair.py"
-        library = args.install_dir / "lib" / "libwirehair.so"
-        environment = {"LD_LIBRARY_PATH": str(args.install_dir / "lib")}
-        with mock.patch.object(
-                run_ci, "find_python_module", return_value=module), \
-                mock.patch.object(
-                    run_ci, "find_shared_library", return_value=library), \
-                mock.patch.object(
-                    run_ci, "runtime_env", return_value=environment), \
-                mock.patch.object(run_ci, "run") as run:
-            run_ci.python_native_test(args)
-        self.assertEqual(2, run.call_count)
-        automatic, explicit = run.call_args_list
-        self.assertEqual([sys.executable, "-I", "-c"], automatic.args[0][:3])
-        self.assertEqual(module.parent, automatic.args[0][-2])
-        self.assertEqual(library, automatic.args[0][-1])
-        self.assertNotIn("WIREHAIR_LIBRARY", automatic.kwargs["env"])
-        self.assertEqual(
-            str(library), explicit.kwargs["env"]["WIREHAIR_LIBRARY"])
 
     def test_msvc_strict_shared_matrix_validates_installed_dll_exports(self):
         args = mock.Mock(
@@ -387,8 +312,7 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "ctest"), \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports") as exports, \
-                mock.patch.object(run_ci, "package_consumer"), \
-                mock.patch.object(run_ci, "python_native_test"):
+                mock.patch.object(run_ci, "package_consumer"):
             run_ci.run_matrix(args)
         exports.assert_called_once_with(args)
 
@@ -520,9 +444,11 @@ class RunnerTests(unittest.TestCase):
             "\tDLL Name: KERNEL32.dll\n\tDLL Name: libstdc++-6.dll\n"))
 
     def test_export_map_is_versioned_header_abi_source_of_truth(self):
-        version, symbols = run_ci.load_wirehair_export_map()
-        self.assertEqual("WIREHAIR_2.0", version)
-        self.assertEqual(run_ci.WIREHAIR_ABI_VERSION, version)
+        versions, symbols = run_ci.load_wirehair_export_map()
+        self.assertEqual(("WIREHAIR_2.0", "WIREHAIR_3.0"), versions)
+        self.assertEqual(73, len(symbols))
+        self.assertEqual(run_ci.WIREHAIR_ABI_VERSIONS, versions)
+        self.assertEqual("WIREHAIR_3.0", run_ci.WIREHAIR_ABI_VERSION)
         self.assertEqual(run_ci.WIREHAIR_C_API_EXPORTS, symbols)
         self.assertEqual(symbols, run_ci.load_wirehair_header_exports())
 
@@ -534,6 +460,10 @@ class RunnerTests(unittest.TestCase):
              "wirehair_decode; local: *; };"),
             ("WIREHAIR_2.0 { global: wirehair_encode; "
              "wirehair_decode; local: *; };"),
+            ("WIREHAIR_2.0 { global: wirehair_decode; local: *; }; "
+             "WIREHAIR_3.0 { global: wirehair_decode; } WIREHAIR_2.0;"),
+            ("WIREHAIR_2.0 { global: wirehair_decode; local: *; }; "
+             "WIREHAIR_3.0 { global: wirehair_v3_result_string; } WIREHAIR_9.0;"),
         )
         with tempfile.TemporaryDirectory() as temporary:
             manifest = Path(temporary) / "wirehair.map"

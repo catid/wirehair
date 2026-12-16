@@ -1,0 +1,12 @@
+[package]
+name = "wirehair"
+version = "3.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Safe, idiomatic Rust bindings for Wirehair V3 (WIREHAIR_3.0) erasure coding"
+
+[workspace]
+members = ["wirehair-sys"]
+
+[dependencies]
+wirehair-sys = { path = "wirehair-sys" }
