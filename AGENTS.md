@@ -168,6 +168,24 @@ Before committing or pushing **any** edit to `README.md`, `BENCHMARKS.md`, `math
 python3 -B scripts/verify_github_math.py README.md docs/BENCHMARKS.md math.md math_details.md docs/math
 ```
 
+## Spec Fidelity, Performance Non-Regression & Release Gates
+
+### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
+- **Core Invariants:** `WIREHAIR_3.0` (`K = 2..262,144`) is 100% pure-binary `GF(2)` 5-XOR DSU peeling + 3-bucket tag scatter + `8x8` M4RI bit-panels + 48-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip); `WIREHAIR_2.0` (`53` exports, `0x14D`) is frozen untouched.
+- **Banned Regressions:** Zero `GF(2^8)`/`GF(2^16)`/`GF(2^32)` math in V3, zero dense `O(h^3)` per-strip `GF(2^64)` matvecs, zero `< 64 B` AVX-512 strips, zero `< 100%` `L99` missing-source support cache caps, zero single-strip `63T` spin barriers, zero ARMv8 Crypto `pmull .1q`/SVE/`eor3` in baseline NEON.
+- **Primary Floors:** `1T` & `MT` encode/decode `>= max(WH1, WH2)` across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); `73` ABI exports (`53` V2 + `20` V3); `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
+
+### Mandatory Anti-Regression Rules (No Exceptions)
+1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.
+2. **Fail-Closed Pre-Push Gates (`exit != 0` Blocks Push) + Post-Push SHA Check:**
+   - **Performance Gate (`scripts/verify_perf_gates.py`):** Must exit `0` on idle pinned-core CSVs across the **full** `(K, payload, loss/erasure, 1T & MT, cold & warm)` matrix before any `main`/`master` push (if missing for a touched engine, add it first — never skip). Requires `>= 1.00x` `max(incumbents)` on new-engine primary cells, `<= 5%` noise band strictly vs the pinned `main`/`master` CSV (never cumulative commit-to-commit drift), and no tail/loss cliff (`L99 >= 0.70x L10`).
+   - **Math & Live GitHub HTML Gate:** Require `verify_github_math.py` `exit 0` (`local_errs=0, gfm_errs=0, mathjax_tex_errs=0`) **before** push, then fetch `https://github.com/catid/wirehair/blob/<pushed-sha>/README.md` (and touched math pages) immediately post-push to confirm `0` `<pre lang="math">` blocks and `0` unrendered math tokens (hotfix/revert immediately if non-zero).
+3. **No Zero-Payload Pivots or Extreme-Scale Bleed:** Never replace a working engine or freeze a wire format from `0`-payload symbolic simulations. Win a real-payload shootout at core operating points first, and never let extreme-scale regimes (e.g., `K > 60K` / `1M+`) degrade core-regime algorithms, strip widths (`>= 64 B` on AVX-512), or support caches (`100%` `L99` cached).
+4. **Separation of Powers & Self-Activating Pillar 0 Review:**
+   - **Ratchet-Only Harness:** Engine authors may run — **never loosen floors, delete grid rows, or re-pair `warm` vs `cold` metrics in** — `bench/*` or `scripts/verify_perf_gates.py`; harness/floor edits belong to independent QA/reviewers and require explicit user approval to loosen.
+   - **Pillar 0 First (Even If Omitted From Brief):** Every review (`Astra` / `Carbon` / `#613`) must enforce **Pillar 0 (Spec Anchor Fidelity in Hot-Path Code + Full-Matrix `verify_perf_gates.py` `exit == 0`)** even if the review prompt omitted it. Any unapproved spec drift or red cell is an automatic **`P0 HOLD`**.
+5. **Hard Stop-and-Ask on Tradeoffs (Overrides Any "Push to Finish" Rule):** Secondary goals (RAM caps, wider `K`, new ISAs, stack limits) must **never** regress primary `1T` or `MT` throughput below incumbent or `> 5%` below pinned `main`/`master`. If a tradeoff seems unavoidable, **STOP unpushed and ask the user with the exact before/after table** — never rationalize a slowdown as an "honest tradeoff" in docs or push without explicit user sign-off (`User-Approved-Tradeoff: <delta>` in commit message).
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:7510c1e2 -->
 ## Beads Issue Tracker
 
@@ -192,7 +210,7 @@ bd close <id>         # Complete work
 
 ## Session Completion
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
+**When ending a work session**, complete ALL steps below — **SUBJECT TO Anti-Regression Rule 5 above: NEVER push to `master` if any quality, math, or performance gate is red; stopping unpushed and reporting the exact before/after table IS required completion.**
 
 **MANDATORY WORKFLOW:**
 
@@ -210,8 +228,6 @@ bd close <id>         # Complete work
 7. **Hand off** - Provide context for next session
 
 **CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
+- Push only after ALL tests, `audit_isa.py`, `verify_perf_gates.py`, and `verify_github_math.py` pass (`exit == 0`); stopping unpushed on a red gate overrides pushing!
+- Once all gates are green, do not leave finished work stranded locally — push cleanly and verify live SHA HTML.
 <!-- END BEADS INTEGRATION -->
