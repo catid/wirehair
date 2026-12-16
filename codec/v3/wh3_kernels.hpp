@@ -7,8 +7,9 @@
 //   - Standard-layout POD types only (<cstddef>, <cstdint> — zero STL headers).
 //   - ZERO GF(2^8) / GF(2^16) / GF(2^32) tables or Cauchy matrices anywhere.
 //   - Zero inline function definitions in this header (zero weak/COMDAT leaks).
-//   - Per-ISA TUs export ONLY `get_wh3_kernels_<isa>()` returning a pointer to a
-//     compile-time `const Wh3KernelTable` in `.rodata` (zero `.init_array` / `__cxa_guard`).
+//   - Per-ISA TUs export ONLY `get_wh3_kernels_<isa>()` and `get_wh3_test_hooks_<isa>()`
+//     returning pointers to compile-time `const` tables in `.rodata`
+//     (zero `.init_array` / `__cxa_guard`).
 
 #ifndef WIREHAIR_V3_KERNELS_HPP
 #define WIREHAIR_V3_KERNELS_HPP
@@ -56,32 +57,41 @@ struct Wh3PencilSchedule {
 
 struct Wh3PencilGfniPanels {
     static constexpr uint32_t kMaxBlk = 6u;  // 48 / 8
+    static constexpr uint32_t kMaxChainMaps = 4u;
 
     uint8_t  valid;
-    uint8_t  h_blk;  // ceil(h_rows / 8) <= 6
-    uint8_t  f_blk;  // ceil(f_cols / 8) <= 6
-    uint8_t  m_blk;  // ceil(core_dim / 8) <= 6
-    uint8_t  pad[4];
+    uint8_t  h_blk;           // ceil(h_rows / 8) <= 6
+    uint8_t  f_blk;           // ceil(f_cols / 8) <= 6
+    uint8_t  m_blk;           // ceil(core_dim / 8) <= 6
+    uint8_t  num_chain_maps;  // count of populated chain_mul_gfni[0..num_chain_maps-1] (<= 4, for chains ci = 1..num_chain_maps)
+    uint8_t  pad[3];
 
     uint64_t L_core_gfni[kMaxBlk * kMaxBlk];  // m_blk x h_blk
     uint64_t W_core_gfni[kMaxBlk * kMaxBlk];  // f_blk x m_blk
     uint64_t orig_A_gfni[kMaxBlk * kMaxBlk];  // h_blk x f_blk
     uint64_t orig_B_gfni[kMaxBlk * kMaxBlk];  // h_blk x f_blk
+    // Precomputed 64x64 GF(2)-linear maps for Krylov chains ci in 1..num_chain_maps (OPT-01):
+    //   chain_mul_gfni[ci - 1][out_byte * 8 + in_byte] packs the 8x8 GFNI matrix block
+    //   (same convention as L_core_gfni / panel_matvec_64: vgf2p8affineqb(in_vec, mat, 0))
+    //   mapping input byte `in_byte` (0..7) of a 64-bit GF(2^64) lane x to output byte
+    //   `out_byte` (0..7) of (x * chains[ci].p_theta_inv) mod (x^64 + x^4 + x^3 + x + 1).
+    uint64_t chain_mul_gfni[kMaxChainMaps][64];
 };
 
 // Parameterized support rule so SIMD retry-0 samplers support ALL K in 2..262,144
 // with zero hardcoded `if (k == 1024)` branches.
+// Note: d0_p <= 5 and d1_p <= 5 (e.g. Regime B-lo uses 2a + 4p).
 struct Wh3SupportRule {
     uint32_t a;             // active column count [0 .. a-1] (a >= 6)
     uint32_t p;             // permanent-inactive hub count [a .. a+p-1] (p >= 4)
     uint32_t draw_w;        // 20 (for max_supp_deg==6) or 24 (for max_supp_deg==5)
     uint32_t max_supp_deg;  // 5 or 6
-    uint8_t  sel_t0;        // sel < sel_t0 -> (d0_a, d0_p)
-    uint8_t  sel_t1;        // sel < sel_t1 -> (d1_a, d1_p), else (d2_a, 0)
+    uint8_t  sel_t0;        // sel < sel_t0 -> (d0_a, d0_p), where d0_p <= 5
+    uint8_t  sel_t1;        // sel < sel_t1 -> (d1_a, d1_p), where d1_p <= 5; else (d2_a, 0)
     uint8_t  d0_a;
-    uint8_t  d0_p;
+    uint8_t  d0_p;          // <= 5
     uint8_t  d1_a;
-    uint8_t  d1_p;
+    uint8_t  d1_p;          // <= 5
     uint8_t  d2_a;
     uint8_t  pad0;
 };
@@ -90,7 +100,7 @@ template <typename ColIdx>
 struct Wh3SparseStripPlanT {
     uint32_t n;
     uint32_t s;
-    uint32_t h;              // 48
+    uint32_t h;              // 24, 32, or 48 (always a multiple of 8)
     uint32_t p0;             // n - u
     uint32_t u;
     uint32_t q;              // M - p0
@@ -105,7 +115,7 @@ struct Wh3SparseStripPlanT {
     uint32_t f_blk;          // (free_f + 7) / 8
     uint32_t chk_blk;        // (q_chk + 7) / 8
     uint32_t m3_blk;         // (3 * m + 7) / 8
-    uint32_t h2_blk;         // (2 * h) / 8 == 12
+    uint32_t h2_blk;         // (2 * h) / 8 (6, 8, or 12)
     uint32_t num_piv_runs;
     uint8_t  reindexed_d_stripe;
     uint8_t  pad_reidx[3];
@@ -133,42 +143,54 @@ struct Wh3SparseStripPlanT {
     const Wh3PencilGfniPanels* pencil_panels;
     const uint64_t*            orig_A;
     const uint64_t*            orig_B;
+
+    // Pass #1 optional fastpath pointers (nullptr when inactive):
+    // 1. WH3-OPT-DEG6: packed 5-neighbor pivot tape & 6-column residual tape when all
+    //    support rows have exact degree 6 (no 0xFFFF sentinels; uses same piv_run_lens).
+    const ColIdx*   piv5_cols;
+    const ColIdx*   res6_cols;
+    // 2. OPT-02 (K <= 64 && q_chk == 0): precomputed composed RHS GFNI panels mapping
+    //    bit-transposed input packets b[0..pkt_count-1] (k_blk = (pkt_count + 7) / 8):
+    //      - composed_W_panels: r_blk x k_blk (nullptr if r_blk == 0), produces transposed w_buf
+    //      - composed_Z_panels: h2_blk x k_blk, produces transposed [rhs_A; rhs_B] (transpose out to ab_buf)
+    const uint64_t* composed_W_panels;
+    const uint64_t* composed_Z_panels;
+    // 3. OPT-05 (<= 64 KiB precomputed pshufb/vtbl nibble LUTs for non-GFNI SIMD ISAs, S >= 128 B):
+    //    Each 8x8 block cell (bi * in_blocks + bj) occupies 32 B:
+    //      bytes [0..15]  = lo16 LUT for (byte & 0x0F),
+    //      bytes [16..31] = hi16 LUT for ((byte >> 4) & 0x0F)
+    //    (identical to lo128/hi128 in avx2_affine_luts(gfni_mat)).
+    //      - R_lut32      : (h2_blk * m3_blk) * 32 B
+    //      - Y_lut32      : (r_blk * f_blk) * 32 B
+    //      - pencil_lut32 : 4 * 36 * 32 B = 4,608 B at fixed 1,152 B (36-cell) sub-panel offsets:
+    //                         +0    : L_core (m_blk x h_blk, row stride h_blk)
+    //                         +1152 : W_core (f_blk x m_blk, row stride m_blk)
+    //                         +2304 : orig_A (h_blk x f_blk, row stride f_blk)
+    //                         +3456 : orig_B (h_blk x f_blk, row stride f_blk)
+    const uint8_t*  R_lut32;
+    const uint8_t*  Y_lut32;
+    const uint8_t*  pencil_lut32;
 };
 
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 
+// Production kernel dispatch table: strictly 17 slots, EVERY slot indirectly called
+// via `kt->slot(...)` / `kt.slot(...)` in non-test production `codec/v3/` code.
 struct Wh3KernelTable {
     const char* name;
     uint32_t    isa_id;
     uint32_t    pad0;
 
-    // 1. Row & 64B Payload Primitives
+    // 1. Row Payload Primitives
     void (*xor_row)(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept;
     void (*xor_row_copy)(uint8_t* dst, const uint8_t* a, const uint8_t* b, size_t bytes) noexcept;
-    void (*xor_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
-    uint64_t (*or_reduce_64)(const uint8_t* src64) noexcept;
 
-    // 2. 8x64 Bit-Transpose & 8x8 Binary Panel Matvecs
-    void (*transpose_8x64)(uint8_t* rows_8x64) noexcept;
-    void (*panel_matvec_64)(uint8_t* dst_transposed,
-                            const uint8_t* src_transposed,
-                            const uint64_t* gfni_blocks,
-                            uint32_t out_blocks,
-                            uint32_t in_blocks) noexcept;
-    void (*panel_matvec_xor_64)(uint8_t* dst_transposed,
-                                const uint8_t* src_transposed,
-                                const uint64_t* gfni_blocks,
-                                uint32_t out_blocks,
-                                uint32_t in_blocks) noexcept;
-
-    // 3. GF(2^64) (0x1B, theta = 2) Companion Primitives
+    // 2. GF(2^64) (0x1B, theta = 2) Companion Primitives
     void (*gf64_mul_64)(uint8_t* dst64, const uint8_t* src64, uint64_t scalar) noexcept;
     void (*gf64_xt_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
-    void (*gf64_xt_xor_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
-    void (*gf64_xor_xt_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
 
-    // 4. Batched SipHash-2-4 & Retry-0 Support Samplers (u16 for K<=60000, u32 for K>60000)
+    // 3. Batched SipHash-2-4 & Retry-0 Support Samplers (u16 for K<=60000, u32 for K>60000)
     void (*siphash24_batch)(uint64_t k0,
                             uint64_t k1,
                             const uint64_t* msgs,
@@ -198,7 +220,12 @@ struct Wh3KernelTable {
                                          uint32_t* out_reject_indices,
                                          size_t* out_reject_count) noexcept;
 
-    // 5. Slabbed Symbolic F & H, M4RI RREF, Reverse Tag Prop & 48-Row Krylov Pencil
+    // 4. Slabbed Symbolic F & H, M4RI RREF, and Reverse Tag Propagation
+    // Contract for symbolic_f_and_h_u{16,32} (OPT-03):
+    //   Caller pre-zeros ONLY the `u` inactive identity rows `F_slab[C[p0..n-1] * sw + 0..sw-1]`
+    //   and seeds their `[w0 .. w0 + sw*64)` identity bits, plus pre-zeros `H_aug`'s `[w0..w0+sw)`
+    //   column slice. The kernel MUST overwrite every active pivot row `F_slab[piv * sw + 0..sw-1]`
+    //   directly with the XOR sum of its non-pivot neighbors (never reading prior `F_slab[piv]`!).
     void (*symbolic_f_and_h_u16)(const Wh3SparseStripPlanU16* plan,
                                  uint64_t* F_slab,
                                  uint64_t* H_aug,
@@ -230,22 +257,10 @@ struct Wh3KernelTable {
                                     const Wh3Tag96* tag_R,
                                     Wh3Tag96* TT) noexcept;
 
-    bool (*execute_pencil_64)(const Wh3PencilSchedule* sched,
-                              const uint64_t* orig_A,
-                              const uint64_t* orig_B,
-                              const uint8_t* rhs_h_x64,
-                              uint8_t* out_x_f_x64,
-                              uint8_t* scratch64) noexcept;
-
-    bool (*execute_pencil_64_panels)(const Wh3PencilSchedule* sched,
-                                     const Wh3PencilGfniPanels* panels,
-                                     const uint64_t* orig_A,
-                                     const uint64_t* orig_B,
-                                     const uint8_t* rhs_h_x64,
-                                     uint8_t* out_x_f_x64,
-                                     uint8_t* scratch64) noexcept;
-
-    // 6. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
+    // 5. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
+    // Note (BUG-11): `dst_ptrs` is `void* const*` (each entry points to an output buffer
+    // base cast to `uint8_t*` inside the kernel) so callers may pass `void* const*`
+    // directly without strict-aliasing-violating pointer-array casts.
     bool (*solve_strip_64_u16)(const Wh3SparseStripPlanU16* plan,
                                const uint8_t* const* input_ptrs,
                                size_t off,
@@ -268,7 +283,7 @@ struct Wh3KernelTable {
                                const uint32_t* dst_indices,
                                size_t count,
                                uint32_t max_supp_deg,
-                               uint8_t* const* dst_ptrs,
+                               void* const* dst_ptrs,
                                uint8_t* dst_base,
                                size_t dst_stride,
                                size_t off,
@@ -278,16 +293,62 @@ struct Wh3KernelTable {
                                const uint32_t* dst_indices,
                                size_t count,
                                uint32_t max_supp_deg,
-                               uint8_t* const* dst_ptrs,
+                               void* const* dst_ptrs,
                                uint8_t* dst_base,
                                size_t dst_stride,
                                size_t off,
                                size_t strip_len) noexcept;
 };
 
-// Runtime ISA selector (`isa_override == 0` -> Auto best compiled & supported ISA;
-// `1..7` -> explicit WirehairV3IsaOverride; returns nullptr if unavailable on host).
+// Intra-TU leaf helper hooks exposed strictly for cross-ISA differential unit testing
+// (`test/Wh3Test.cpp`) so `Wh3KernelTable` contains zero dead/uncalled production slots.
+struct Wh3IsaTestHooks {
+    const char* name;
+    uint32_t    isa_id;
+    uint32_t    pad0;
+
+    void (*xor_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
+    uint64_t (*or_reduce_64)(const uint8_t* src64) noexcept;
+
+    void (*transpose_8x64)(uint8_t* rows_8x64) noexcept;
+    void (*panel_matvec_64)(uint8_t* dst_transposed,
+                            const uint8_t* src_transposed,
+                            const uint64_t* gfni_blocks,
+                            uint32_t out_blocks,
+                            uint32_t in_blocks) noexcept;
+    void (*panel_matvec_xor_64)(uint8_t* dst_transposed,
+                                const uint8_t* src_transposed,
+                                const uint64_t* gfni_blocks,
+                                uint32_t out_blocks,
+                                uint32_t in_blocks) noexcept;
+
+    void (*gf64_xt_xor_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
+    void (*gf64_xor_xt_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
+
+    bool (*execute_pencil_64)(const Wh3PencilSchedule* sched,
+                              const uint64_t* orig_A,
+                              const uint64_t* orig_B,
+                              const uint8_t* rhs_h_x64,
+                              uint8_t* out_x_f_x64,
+                              uint8_t* scratch64) noexcept;
+
+    bool (*execute_pencil_64_panels)(const Wh3PencilSchedule* sched,
+                                     const Wh3PencilGfniPanels* panels,
+                                     const uint64_t* orig_A,
+                                     const uint64_t* orig_B,
+                                     const uint8_t* rhs_h_x64,
+                                     uint8_t* out_x_f_x64,
+                                     uint8_t* scratch64) noexcept;
+};
+
+// Runtime ISA selector:
+//   - `isa_override == 0` -> Auto best compiled & host-supported ISA.
+//   - `isa_override in 1..7` -> Explicit `WirehairV3IsaOverride`; falls back gracefully
+//     to `&kScalarTable` / `&kScalarTestHooks` when the requested ISA is not compiled in
+//     or not supported on the current CPU (`selected->isa_id` reflects the actual table).
+//   - `isa_override > 7` -> Invalid enum value; returns `nullptr`.
 const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept;
+const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept;
 
 const Wh3KernelTable* get_wh3_kernels_scalar() noexcept;
 const Wh3KernelTable* get_wh3_kernels_ssse3() noexcept;
@@ -296,6 +357,14 @@ const Wh3KernelTable* get_wh3_kernels_avx2_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_avx512() noexcept;
 const Wh3KernelTable* get_wh3_kernels_avx512_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept;
+
+const Wh3IsaTestHooks* get_wh3_test_hooks_scalar() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_avx2() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_avx2_gfni() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept;
 
 }  // namespace v3
 }  // namespace wirehair

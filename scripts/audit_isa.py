@@ -13,9 +13,92 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Frozen exact ABI symbol manifests (prevents synchronized rename/deletion in abi/wirehair.map!)
+FROZEN_WIREHAIR_2_0_EXPORTS: FrozenSet[str] = frozenset({
+    "wirehair_decode",
+    "wirehair_decoder_becomes_encoder",
+    "wirehair_decoder_create",
+    "wirehair_decoder_create_ex",
+    "wirehair_decoder_create_profile_ex",
+    "wirehair_encode",
+    "wirehair_encoder_create",
+    "wirehair_encoder_create_ex",
+    "wirehair_encoder_create_owned",
+    "wirehair_encoder_create_owned_ex",
+    "wirehair_encoder_create_profile_ex",
+    "wirehair_encoder_detach_input",
+    "wirehair_free",
+    "wirehair_init_",
+    "wirehair_k6_decode",
+    "wirehair_k6_decoder_create",
+    "wirehair_k6_encode",
+    "wirehair_k6_encoder_create",
+    "wirehair_k6_encoder_create_profile",
+    "wirehair_k6_encoder_detach_input",
+    "wirehair_k6_free",
+    "wirehair_k6_profile_validate",
+    "wirehair_k6_recover",
+    "wirehair_recover",
+    "wirehair_recover_block",
+    "wirehair_recover_block_ex",
+    "wirehair_result_string",
+    "wirehair_small_decode",
+    "wirehair_small_decoder_create",
+    "wirehair_small_encode",
+    "wirehair_small_encoder_create",
+    "wirehair_small_encoder_create_profile",
+    "wirehair_small_encoder_detach_input",
+    "wirehair_small_free",
+    "wirehair_small_profile_validate",
+    "wirehair_small_recover",
+    "wirehair_v2_decode",
+    "wirehair_v2_decoder_create",
+    "wirehair_v2_encode",
+    "wirehair_v2_encoder_create",
+    "wirehair_v2_encoder_create_profile",
+    "wirehair_v2_encoder_create_profile_id",
+    "wirehair_v2_encoder_create_profile_id_with_options",
+    "wirehair_v2_encoder_create_profile_with_options",
+    "wirehair_v2_encoder_create_with_options",
+    "wirehair_v2_encoder_detach_input",
+    "wirehair_v2_free",
+    "wirehair_v2_profile_deserialize",
+    "wirehair_v2_profile_serialize",
+    "wirehair_v2_profile_validate",
+    "wirehair_v2_recover",
+    "wirehair_v2_result_string",
+    "wirehair_wire_profile_init",
+})
+
+FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
+    "wirehair_v3_active_isa_name",
+    "wirehair_v3_decoder_commit_slot",
+    "wirehair_v3_decoder_init",
+    "wirehair_v3_decoder_push_packet",
+    "wirehair_v3_decoder_recover",
+    "wirehair_v3_decoder_recover_block",
+    "wirehair_v3_decoder_requirements",
+    "wirehair_v3_decoder_reserve_slot",
+    "wirehair_v3_decoder_try_decode",
+    "wirehair_v3_descriptor_init",
+    "wirehair_v3_descriptor_serialize",
+    "wirehair_v3_descriptor_validate",
+    "wirehair_v3_encoder_detach_input",
+    "wirehair_v3_encoder_emit_packet",
+    "wirehair_v3_encoder_emit_repair",
+    "wirehair_v3_encoder_emit_repair_batch",
+    "wirehair_v3_encoder_encode_block",
+    "wirehair_v3_encoder_init",
+    "wirehair_v3_encoder_requirements",
+    "wirehair_v3_result_string",
+})
+
+assert len(FROZEN_WIREHAIR_2_0_EXPORTS) == 53
+assert len(FROZEN_WIREHAIR_3_0_EXPORTS) == 20
 
 FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
     r"^(v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(1|256)[a-z0-9]*|"
@@ -138,6 +221,50 @@ def scan_avx512_hot_loop_zmm_spills(
     return spills
 
 
+def scan_avx512_gfni_pencil_vpclmul(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
+    max_per_fn: int = 2,
+) -> List[Tuple[str, str]]:
+    """Enforce BUG-05 / OPT-01: <= max_per_fn (default 2) vpclmulqdq per 64B strip in AVX-512+GFNI pencil solvers,
+    and ZERO vpclmulqdq inside any back-edge loop of execute_pencil_64_panels / solve_strip_64."""
+    violations: List[Tuple[str, str]] = []
+    for fn_name, insns in func_insns:
+        if not insns:
+            continue
+        if not any(tag in fn_name for tag in ("execute_pencil_64_panels", "solve_strip_64")):
+            continue
+        vpcl_insns = [ins for ins in insns if ins[1].startswith("vpclmul")]
+        if len(vpcl_insns) > max_per_fn:
+            violations.append(
+                (fn_name, f"found {len(vpcl_insns)} vpclmulqdq instructions (limit <= {max_per_fn}/strip)")
+            )
+            continue
+        if not vpcl_insns:
+            continue
+        # Verify none of those vpclmulqdq instructions sit inside a per-chain back-edge loop!
+        fn_lo = insns[0][0]
+        fn_hi = insns[-1][0]
+        addr_set = {ins[0] for ins in insns}
+        for addr, mnem, _code, raw_code, _orig in insns:
+            if not mnem.startswith("j"):
+                continue
+            mb = X86_BRANCH_TARGET_RE.match(raw_code)
+            if not mb:
+                continue
+            tgt = int(mb.group(1), 16)
+            if fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
+                loop_vpcl = [v for v in vpcl_insns if tgt <= v[0] <= addr]
+                if loop_vpcl:
+                    violations.append(
+                        (
+                            fn_name,
+                            f"vpclmulqdq inside back-edge loop [0x{tgt:x}..0x{addr:x}]: '{loop_vpcl[0][4]}'",
+                        )
+                    )
+                    break
+    return violations
+
+
 def parse_x86_objdump_funcs(obj_path: Path) -> List[Tuple[str, List[Tuple[int, str, str, str, str]]]]:
     res = subprocess.run(["objdump", "-d", "-C", str(obj_path)], check=True, capture_output=True, text=True)
     funcs: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
@@ -205,26 +332,44 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
         if idx >= len(parts):
             continue
         inst = " ".join(" ".join(parts[idx:]).split())
-        inst_clean = re.split(r"\s+(?://|;)\s*", inst, maxsplit=1)[0]
-        inst_clean = re.sub(r"<[^>]*>", "", inst_clean).strip()
-        if not inst_clean:
+        inst_no_comment = re.split(r"\s+(?://|;)\s*", inst, maxsplit=1)[0].strip()
+        if not inst_no_comment:
             continue
-        toks = inst_clean.split()
-        raw_mnem = toks[0]
-        base_mnem = raw_mnem.split(".")[0]
+        first_tok = inst_no_comment.split()[0]
+        first_low = first_tok.lower()
+        # BUG-09 fix: detect `<unknown>`, `(bad)`, and directive pseudo-ops (`.inst`, `.word`, `.byte`, etc.)
+        # BEFORE stripping `<...>` annotations or splitting on `.`!
+        if first_low in ("<unknown>", "(bad)") or first_low.startswith("."):
+            base_mnem = first_low
+            inst_clean = inst_no_comment
+        else:
+            inst_clean = re.sub(r"<[^>]*>", "", inst_no_comment).strip()
+            if not inst_clean:
+                continue
+            toks = inst_clean.split()
+            raw_mnem = toks[0]
+            base_mnem = raw_mnem.split(".")[0]
         mnemonics.append(base_mnem)
         operands_lines.append(inst_clean)
         fn_mnemonics.setdefault(cur_fn, []).append(base_mnem)
     return mnemonics, "\n".join(operands_lines), fn_mnemonics
 
 
-def check_arm64_disassembly_rules(label: str, mnemonics: List[str], asm: str) -> List[str]:
+def check_arm64_disassembly_rules(
+    label: str,
+    mnemonics: List[str],
+    asm: str,
+    *,
+    check_q_spills: bool = True,
+) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
         return [f"{label}: disassembly produced 0 instructions"]
     for m in mnemonics:
         ml = m.lower()
-        if ml in ("(bad)", "<unknown>", "udf", ".inst", ".word", ".byte"):
+        if ml in ("(bad)", "<unknown>", "udf") or ml.startswith(
+            (".inst", ".word", ".byte", ".short", ".long", ".quad", ".2byte", ".4byte", ".8byte")
+        ):
             errors.append(f"{label}: invalid/undefined ARM64 instruction '{m}'")
             break
         if FORBIDDEN_ARM_NEON_MNEMONIC.match(ml):
@@ -236,7 +381,7 @@ def check_arm64_disassembly_rules(label: str, mnemonics: List[str], asm: str) ->
         if not toks:
             continue
         raw_m = toks[0]
-        base_m = raw_m.split(".")[0]
+        base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
 
         # Strict 8-bit baseline ARMv8.0-A pmull/pmull2 check (forbids 64-bit Crypto .1q/.2d in BOTH ELF & Mach-O!)
@@ -266,13 +411,13 @@ def check_arm64_disassembly_rules(label: str, mnemonics: List[str], asm: str) ->
         if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
             errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
             break
-        if ARM_Q_STACK_SPILL_RE.match(line):
+        if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
             errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
             break
     return errors
 
 
-def audit_arm64_neon_obj(obj_path: Path) -> List[str]:
+def audit_arm64_neon_obj(obj_path: Path, *, check_q_spills: bool = True) -> List[str]:
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
@@ -284,7 +429,7 @@ def audit_arm64_neon_obj(obj_path: Path) -> List[str]:
         return [f"{obj_path}: expected AArch64/arm64 object format for --arm64-obj, got '{fmt_str or '?'}'"]
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     mnemonics, asm, _ = disassemble_obj(obj_path, use_llvm=True)
-    errors.extend(check_arm64_disassembly_rules(str(obj_path), mnemonics, asm))
+    errors.extend(check_arm64_disassembly_rules(str(obj_path), mnemonics, asm, check_q_spills=check_q_spills))
     return errors
 
 
@@ -381,11 +526,61 @@ def run_parser_selftest() -> None:
         ("frintts", "0000000000000000 <f>:\n   0:\t1e68c020\tfrint32x\td0, d1\n"),
         ("sve_zreg", "0000000000000000 <f>:\n   0:\t04a13000\teor\tz0.d, z0.d, z1.d\n"),
         ("sve_bare_z", "0000000000000000 <f>:\n   0:\t85804000\tldr\tz0, [x0]\n"),
+        ("llvm_unknown_op", "0000000000000000 <f>:\n       0: 00000000     \t<unknown>\n"),
+        ("gnu_dot_inst", "0000000000000000 <f>:\n   0:\t00000000\t.inst\t0x00000000 ; undefined\n"),
+        ("gnu_dot_word", "0000000000000000 <f>:\n   0:\t00000000\t.word\t0x00000000\n"),
+        ("arm_udf", "0000000000000000 <f>:\n   0:\t00000001\tudf\t#1\n"),
+        ("lse_cas", "0000000000000000 <f>:\n   0:\t88a17c02\tcas\tw1, w2, [x0]\n"),
     ]
     for name, txt in bad_fixtures:
         mn, asmt, _ = parse_disassembly_text(txt)
         errs = check_arm64_disassembly_rules(name, mn, asmt)
         assert errs, f"selftest failed to catch forbidden ARM64 fixture '{name}' (parsed: {asmt!r})"
+    # Also confirm baseline ARM64 TUs (check_q_spills=False) STILL catch Crypto pmull.1q, FP16, eor3, <unknown>, .word:
+    for name, txt in (
+        ("base_crypto_pmull", "0000000000000000 <f>:\n   0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n"),
+        ("base_fp16", "0000000000000000 <f>:\n   0:\t1ee70000\tfmov\th0, w0\n"),
+        ("base_unknown", "0000000000000000 <f>:\n       0: 00000000     \t<unknown>\n"),
+    ):
+        mn, asmt, _ = parse_disassembly_text(txt)
+        assert check_arm64_disassembly_rules(name, mn, asmt, check_q_spills=False), f"baseline ARM64 missed {name}"
+
+    # BUG-05 / OPT-01 vpclmulqdq per-strip ceiling fixtures:
+    bad_4_vpcl = [
+        (
+            "avx512_gfni_execute_pencil_64_panels",
+            [
+                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
+                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
+                (0x20, "vpclmulqdq", "vpclmulqdq $0x10,%zmm1,%zmm0,%zmm4", "vpclmulqdq", "20: c2"),
+                (0x28, "vpclmulqdq", "vpclmulqdq $0x01,%zmm1,%zmm0,%zmm5", "vpclmulqdq", "28: c3"),
+            ],
+        )
+    ]
+    assert scan_avx512_gfni_pencil_vpclmul(bad_4_vpcl, max_per_fn=2), "missed 4-vpclmulqdq BUG-05 regression"
+    bad_loop_vpcl = [
+        (
+            "avx512_gfni_solve_strip_64_u16",
+            [
+                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
+                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
+                (0x20, "jne", "jne 10", "jne 10 <avx512_gfni_solve_strip_64_u16+0x10>", "20: loop"),
+            ],
+        )
+    ]
+    assert scan_avx512_gfni_pencil_vpclmul(bad_loop_vpcl, max_per_fn=2), "missed loop-resident vpclmulqdq"
+    good_2_vpcl = [
+        (
+            "avx512_gfni_execute_pencil_64_panels",
+            [
+                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
+                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
+                (0x20, "vgf2p8affineqb", "vgf2p8affineqb $0,%zmm4,%zmm5,%zmm6", "vgf2p8affineqb", "20: gfni_chain2"),
+                (0x28, "jne", "jne 20", "jne 20 <avx512_gfni_execute_pencil_64_panels+0x20>", "28: chain_loop"),
+            ],
+        )
+    ]
+    assert not scan_avx512_gfni_pencil_vpclmul(good_2_vpcl, max_per_fn=2), "good 2-vpclmulqdq falsely flagged"
 
     # Innermost-loop %zmm spill scanner fixtures (direct, indexed %rsp/%rbp store & reload, outer-loop clean, multi-backedge):
     indexed_spill_fixture = [
@@ -437,6 +632,20 @@ def run_parser_selftest() -> None:
     assert FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8mulb"), "missed vgf2p8mulb"
     assert FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineinvqb"), "missed vgf2p8affineinvqb"
     assert not FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineqb"), "falsely banned vgf2p8affineqb"
+
+    # Verify frozen 53+20 symbol sets reject synchronized rename in wirehair.map:
+    with tempfile.TemporaryDirectory() as td_map:
+        bad_map = Path(td_map) / "wirehair.map"
+        v2_lines = "\n".join(f"    {s};" for s in sorted(FROZEN_WIREHAIR_2_0_EXPORTS))
+        v3_mod = (set(FROZEN_WIREHAIR_3_0_EXPORTS) - {"wirehair_v3_result_string"}) | {"wirehair_v3_renamed_fn"}
+        v3_lines = "\n".join(f"    {s};" for s in sorted(v3_mod))
+        bad_map.write_text(
+            f"WIREHAIR_2.0 {{\n  global:\n{v2_lines}\n  local:\n    *;\n}};\n"
+            f"WIREHAIR_3.0 {{\n  global:\n{v3_lines}\n}} WIREHAIR_2.0;\n",
+            encoding="utf-8",
+        )
+        m_v2, m_v3 = parse_expected_map_symbols(bad_map)
+        assert m_v2 == FROZEN_WIREHAIR_2_0_EXPORTS and m_v3 != FROZEN_WIREHAIR_3_0_EXPORTS, "frozen ABI selftest failed"
 
     # Encoded 64-bit EM_AARCH64 ET_REL ELF negative self-test (tests real llvm-objdump decoding of 4 post-ARMv8.0 ops):
     if shutil.which("llvm-objdump-20") or shutil.which("llvm-objdump"):
@@ -529,6 +738,10 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], List[str]]:
                 t
                 for t in tokens
                 if t.startswith(("-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni", "-mpclmul", "-mvpclmul", "-mpopcnt"))
+                or (
+                    t.startswith("-march=")
+                    and any(ext in t.lower() for ext in ("+sve", "+sha3", "+crypto", "+fp16", "+dotprod", "+lse", "+bf16", "+i8mm"))
+                )
             ]
             if bad_isa_flags:
                 errors.append(f"{f}: forbidden SIMD compiler flags on baseline TU: {bad_isa_flags}")
@@ -548,7 +761,12 @@ def audit_pure_binary_gfni(obj_path: Path, fn_mnemonics: Dict[str, List[str]]) -
     return errors
 
 
-def audit_objects(build_dir: Path, expected_objs: List[Path]) -> Tuple[int, List[str]]:
+def audit_objects(
+    build_dir: Path,
+    expected_objs: List[Path],
+    *,
+    max_pencil_vpclmul: int = 2,
+) -> Tuple[int, List[str]]:
     errors: List[str] = []
     v3_root = build_dir / "codec" / "v3"
     search_root = v3_root if v3_root.exists() else build_dir
@@ -564,10 +782,19 @@ def audit_objects(build_dir: Path, expected_objs: List[Path]) -> Tuple[int, List
     if not v3_objs:
         return 0, [f"No wh3_*.cpp.o object files found under {build_dir}"]
 
+    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
     for obj in v3_objs:
         name = obj.name
         if "neon" in name:
-            errors.extend(audit_arm64_neon_obj(obj))
+            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True))
+            continue
+
+        obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
+        is_arm64_obj = any(k in obj_hdr.stdout.lower() for k in ("aarch64", "arm64"))
+        if is_arm64_obj:
+            # BUG-09 fix: run FULL ARMv8.0-A forbidden mnemonic + Crypto pmull.1q + FP16 + SVE + <unknown>
+            # verification on EVERY ARM64 V3 object (including wirehair_v3_core baseline TUs!).
+            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=False))
             continue
 
         errors.extend(audit_obj_hygiene(obj))
@@ -575,13 +802,20 @@ def audit_objects(build_dir: Path, expected_objs: List[Path]) -> Tuple[int, List
         if not mnemonics:
             errors.append(f"{obj}: disassembly produced 0 instructions")
             continue
+        bad_undef = next((m for m in mnemonics if m.lower() in ("(bad)", "<unknown>")), None)
+        if bad_undef:
+            errors.append(f"{obj}: invalid/undefined x86 instruction '{bad_undef}'")
 
         if "avx512_gfni" in name:
             bad = next((m for m in mnemonics if FORBIDDEN_POST_ICELAKE_AVX512.match(m)), None)
             if bad:
                 errors.append(f"{obj}: post-IceLake/Zen4 instruction '{bad}' in AVX512_GFNI TU")
-            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parse_x86_objdump_funcs(obj))[:3]:
+            parsed_funcs = parse_x86_objdump_funcs(obj)
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs)[:3]:
                 errors.append(f"{obj}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
+            if max_pencil_vpclmul >= 0:
+                for fn_vp, msg_vp in scan_avx512_gfni_pencil_vpclmul(parsed_funcs, max_per_fn=max_pencil_vpclmul):
+                    errors.append(f"{obj}: BUG-05 vpclmulqdq budget exceeded in '{fn_vp}': {msg_vp}")
             errors.extend(audit_pure_binary_gfni(obj, fn_mnemonics))
         elif "avx512" in name:
             bad = next(
@@ -624,18 +858,9 @@ def audit_objects(build_dir: Path, expected_objs: List[Path]) -> Tuple[int, List
             if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
                 errors.append(f"{obj}: AVX/GFNI leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
         else:
-            obj_hdr = subprocess.run(["objdump", "-h", str(obj)], check=True, capture_output=True, text=True)
-            is_arm64_obj = any(k in obj_hdr.stdout.lower() for k in ("aarch64", "arm64"))
-            if is_arm64_obj:
-                bad = next((m for m in mnemonics if FORBIDDEN_ARM_NEON_MNEMONIC.match(m.lower())), None)
-                if bad:
-                    errors.append(f"{obj}: forbidden non-ARMv8.0-A instruction '{bad}' in baseline ARM64 TU")
-                if FORBIDDEN_ARM_SVE_REG_RE.search(asm):
-                    errors.append(f"{obj}: SVE/SME register leak in baseline ARM64 TU")
-            else:
-                bad = next((m for m in mnemonics if FORBIDDEN_BASELINE_MNEMONIC_X86.match(m)), None)
-                if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-                    errors.append(f"{obj}: SIMD leak '{bad or '%ymm/%zmm'}' in baseline x86 TU")
+            bad = next((m for m in mnemonics if FORBIDDEN_BASELINE_MNEMONIC_X86.match(m)), None)
+            if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
+                errors.append(f"{obj}: SIMD leak '{bad or '%ymm/%zmm'}' in baseline x86 TU")
     return len(v3_objs), errors
 
 
@@ -669,25 +894,34 @@ def parse_header_v3_exports(header_path: Path) -> Set[str]:
     return set(syms)
 
 
-def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = None) -> Tuple[int, int, List[str]]:
+def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tuple[int, int, List[str]]:
     errors: List[str] = []
     if not so_path.exists():
         return 0, 0, [f"Shared library {so_path} does not exist"]
     map_path = REPO_ROOT / "abi" / "wirehair.map"
     hdr_path = REPO_ROOT / "include" / "wirehair" / "wirehair_v3.h"
     exp_v2, exp_v3 = parse_expected_map_symbols(map_path)
-    if len(exp_v2) != 53:
-        errors.append(f"{map_path}: WIREHAIR_2.0 drift! expected exact 53 symbols, got {len(exp_v2)}")
+    if exp_v2 != FROZEN_WIREHAIR_2_0_EXPORTS:
+        errors.append(
+            f"{map_path}: WIREHAIR_2.0 manifest drift vs frozen 53-symbol ABI! "
+            f"missing={sorted(FROZEN_WIREHAIR_2_0_EXPORTS - exp_v2)}, "
+            f"extra={sorted(exp_v2 - FROZEN_WIREHAIR_2_0_EXPORTS)}"
+        )
+    if exp_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
+        errors.append(
+            f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 20-symbol ABI! "
+            f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - exp_v3)}, "
+            f"extra={sorted(exp_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
+        )
     if expected_v3_count is not None and len(exp_v3) != expected_v3_count:
         errors.append(f"{map_path}: expected {expected_v3_count} WIREHAIR_3.0 symbols, got {len(exp_v3)}")
-    if not exp_v3:
-        errors.append(f"{map_path}: WIREHAIR_3.0 export block is empty")
     if hdr_path.exists():
         hdr_v3 = parse_header_v3_exports(hdr_path)
-        if hdr_v3 != exp_v3:
+        if hdr_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
             errors.append(
-                f"{map_path} vs {hdr_path}: WIREHAIR_3.0 mismatch: "
-                f"map_only={sorted(exp_v3 - hdr_v3)}, header_only={sorted(hdr_v3 - exp_v3)}"
+                f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 20-symbol ABI: "
+                f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - hdr_v3)}, "
+                f"extra={sorted(hdr_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
             )
 
     res = subprocess.run(
@@ -723,17 +957,17 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = None) -> 
             got_v3.add(tok[: -len("@@WIREHAIR_3.0")])
         else:
             other.append(tok)
-    if got_v2 != exp_v2:
+    if got_v2 != FROZEN_WIREHAIR_2_0_EXPORTS:
         errors.append(
-            f"{so_path}: WIREHAIR_2.0 symbol set mismatch: missing={sorted(exp_v2 - got_v2)}, extra={sorted(got_v2 - exp_v2)}"
+            f"{so_path}: WIREHAIR_2.0 symbol set mismatch: missing={sorted(FROZEN_WIREHAIR_2_0_EXPORTS - got_v2)}, extra={sorted(got_v2 - FROZEN_WIREHAIR_2_0_EXPORTS)}"
         )
-    if got_v3 != exp_v3:
+    if got_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
-            f"{so_path}: WIREHAIR_3.0 symbol set mismatch: missing={sorted(exp_v3 - got_v3)}, extra={sorted(got_v3 - exp_v3)}"
+            f"{so_path}: WIREHAIR_3.0 symbol set mismatch: missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - got_v3)}, extra={sorted(got_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
     if other:
         errors.append(f"{so_path}: unexpected unversioned/foreign exports: {other}")
-    return len(exp_v2), len(exp_v3), errors
+    return len(FROZEN_WIREHAIR_2_0_EXPORTS), len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
 
 
 def main() -> int:
@@ -743,17 +977,19 @@ def main() -> int:
     ap.add_argument("--build-dir", default=None, type=Path)
     ap.add_argument("--shared-lib", default=None, type=Path)
     ap.add_argument("--require-shared", action="store_true")
-    ap.add_argument("--expected-v3-exports", default=None, type=int)
+    ap.add_argument("--expected-v3-exports", default=20, type=int)
+    ap.add_argument("--max-pencil-vpclmul", default=2, type=int)
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path)
+    ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path)
     ap.add_argument("--selftest-only", action="store_true")
     args = ap.parse_args()
 
     if args.selftest_only:
-        print("PASS: audit_isa.py parser, indexed-ZMM, pure-binary GFNI & ARM64 ELF/Mach-O rule self-tests passed.")
+        print("PASS: audit_isa.py parser, indexed-ZMM, BUG-05 vpclmulqdq, pure-binary GFNI, frozen 53+20 ABI & ARM64 ELF/Mach-O rule self-tests passed.")
         return 0
 
-    if args.build_dir is None and not args.arm64_obj and args.shared_lib is None:
-        ap.error("must specify --build-dir, --shared-lib, and/or --arm64-obj")
+    if args.build_dir is None and not args.arm64_obj and not args.arm64_baseline_obj and args.shared_lib is None:
+        ap.error("must specify --build-dir, --shared-lib, --arm64-obj, and/or --arm64-baseline-obj")
 
     errs: List[str] = []
     n_objs = 0
@@ -764,7 +1000,7 @@ def main() -> int:
     if args.build_dir is not None:
         exp_objs, cc_errs = audit_compile_commands(args.build_dir)
         errs.extend(cc_errs)
-        n_b, obj_errs = audit_objects(args.build_dir, exp_objs)
+        n_b, obj_errs = audit_objects(args.build_dir, exp_objs, max_pencil_vpclmul=args.max_pencil_vpclmul)
         n_objs += n_b
         errs.extend(obj_errs)
 
@@ -794,7 +1030,11 @@ def main() -> int:
 
     for arm_obj in args.arm64_obj:
         n_objs += 1
-        errs.extend(audit_arm64_neon_obj(arm_obj))
+        errs.extend(audit_arm64_neon_obj(arm_obj, check_q_spills=True))
+
+    for arm_base_obj in args.arm64_baseline_obj:
+        n_objs += 1
+        errs.extend(audit_arm64_neon_obj(arm_base_obj, check_q_spills=False))
 
     if args.require_shared and not verified_shared:
         errs.append("--require-shared specified, but no shared library was audited")

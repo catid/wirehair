@@ -1,6 +1,7 @@
 # Private C++20 -fno-exceptions -fno-rtti -fno-lto object libraries for Wirehair V3.
 # Scoped strictly to codec/v3/* so legacy Wirehair V1/V2 targets retain C++11 and
-# C++ exceptions untouched, while honoring WIREHAIR_STATIC_PIC and MARCH_NATIVE.
+# C++ exceptions untouched, while honoring WIREHAIR_STATIC_PIC and strict per-TU
+# baseline ISA isolation (even under MARCH_NATIVE or user -mcpu/-march flags).
 
 if(BUILD_SHARED_LIBS OR WIREHAIR_BUILD_BOTH)
     set(_wh3_pic ON)
@@ -8,7 +9,10 @@ else()
     set(_wh3_pic ${WIREHAIR_STATIC_PIC})
 endif()
 
-if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+set(_wh3_x86_baseline_flags "")
+set(_wh3_arm64_baseline_flags "")
+
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
     check_cxx_compiler_flag("-mssse3" _wh3_f_ssse3)
     check_cxx_compiler_flag("-msse4.1" _wh3_f_sse41)
     check_cxx_compiler_flag("-mpclmul" _wh3_f_pclmul)
@@ -20,6 +24,48 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     check_cxx_compiler_flag("-mavx512bw" _wh3_f_avx512bw)
     check_cxx_compiler_flag("-mavx512dq" _wh3_f_avx512dq)
     check_cxx_compiler_flag("-mavx512vl" _wh3_f_avx512vl)
+
+    # Explicit baseline x86 SIMD/BMI/POPCNT reset for `wirehair_v3_core*` so global
+    # `-march=native` / `CXXFLAGS` never leak AVX/SSE3+/POPCNT/TZCNT/LZCNT into baseline TUs.
+    foreach(_rst
+            -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2
+            -mno-avx -mno-avx2 -mno-avx512f
+            -mno-pclmul -mno-vpclmulqdq -mno-gfni -mno-aes -mno-sha
+            -mno-popcnt -mno-bmi -mno-bmi2 -mno-lzcnt)
+        string(MAKE_C_IDENTIFIER "wh3_rst${_rst}" _rst_var)
+        check_cxx_compiler_flag("${_rst}" ${_rst_var})
+        if(${_rst_var})
+            list(APPEND _wh3_x86_baseline_flags "${_rst}")
+        endif()
+    endforeach()
+elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    # Unconditional baseline ARMv8.0-A AdvSIMD isolation (overrides `-mcpu=apple-m1`,
+    # `-mcpu=neoverse-v2`, or `MARCH_NATIVE` so `eor3`/SVE/Crypto/LSE `cas*` never leak).
+    check_cxx_compiler_flag("-mcpu=generic" _wh3_f_arm_mcpu_generic)
+    if(_wh3_f_arm_mcpu_generic)
+        list(APPEND _wh3_arm64_baseline_flags "-mcpu=generic")
+    endif()
+    check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse" _wh3_f_armv8_nolse)
+    if(_wh3_f_armv8_nolse)
+        list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse")
+    else()
+        check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nosha3+nocrypto" _wh3_f_armv8_strict)
+        if(_wh3_f_armv8_strict)
+            list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto")
+        else()
+            check_cxx_compiler_flag("-march=armv8-a+simd" _wh3_f_armv8_simd)
+            if(_wh3_f_armv8_simd)
+                list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd")
+            endif()
+            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                list(APPEND _wh3_arm64_baseline_flags
+                    -Xclang -target-feature -Xclang -sha3
+                    -Xclang -target-feature -Xclang -crypto
+                    -Xclang -target-feature -Xclang -sve
+                    -Xclang -target-feature -Xclang -lse)
+            endif()
+        endif()
+    endif()
 endif()
 
 function(wirehair_v3_configure_object target export_def pic_flag)
@@ -62,14 +108,21 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
         kernels/wh3_kernels_scalar.cpp)
     wirehair_v3_configure_object(${_core_tgt} "${export_def}" ${pic_flag})
 
+    if(_wh3_x86_baseline_flags)
+        target_compile_options(${_core_tgt} PRIVATE ${_wh3_x86_baseline_flags})
+    endif()
+    if(_wh3_arm64_baseline_flags)
+        target_compile_options(${_core_tgt} PRIVATE ${_wh3_arm64_baseline_flags})
+    endif()
+
     set(_obj_exprs "$<TARGET_OBJECTS:${_core_tgt}>")
 
-    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
         if(_wh3_f_ssse3 AND _wh3_f_sse41 AND _wh3_f_pclmul)
             set(_t "wirehair_v3_isa_ssse3${suffix}")
             add_library(${_t} OBJECT kernels/wh3_kernels_ssse3.cpp)
             wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
-            target_compile_options(${_t} PRIVATE -mssse3 -msse4.1 -mpclmul)
+            target_compile_options(${_t} PRIVATE ${_wh3_x86_baseline_flags} -mssse3 -msse4.1 -mpclmul)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_SSSE3=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
         endif()
@@ -78,7 +131,7 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             set(_t "wirehair_v3_isa_avx2${suffix}")
             add_library(${_t} OBJECT kernels/wh3_kernels_avx2.cpp)
             wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
-            target_compile_options(${_t} PRIVATE -mavx2 -mpclmul)
+            target_compile_options(${_t} PRIVATE ${_wh3_x86_baseline_flags} -mavx2 -mpclmul)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_AVX2=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
         endif()
@@ -87,7 +140,7 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             set(_t "wirehair_v3_isa_avx2_gfni${suffix}")
             add_library(${_t} OBJECT kernels/wh3_kernels_avx2_gfni.cpp)
             wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
-            target_compile_options(${_t} PRIVATE -mavx2 -mgfni -mpclmul)
+            target_compile_options(${_t} PRIVATE ${_wh3_x86_baseline_flags} -mavx2 -mgfni -mpclmul)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_AVX2_GFNI=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
         endif()
@@ -97,6 +150,7 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             add_library(${_t} OBJECT kernels/wh3_kernels_avx512.cpp)
             wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
             target_compile_options(${_t} PRIVATE
+                ${_wh3_x86_baseline_flags}
                 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mpopcnt -mpclmul)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_AVX512=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
@@ -107,6 +161,7 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             add_library(${_t} OBJECT kernels/wh3_kernels_avx512_gfni.cpp)
             wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
             target_compile_options(${_t} PRIVATE
+                ${_wh3_x86_baseline_flags}
                 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mpopcnt -mgfni -mpclmul -mvpclmulqdq)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_AVX512_GFNI=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
@@ -115,12 +170,8 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
         set(_t "wirehair_v3_isa_neon${suffix}")
         add_library(${_t} OBJECT kernels/wh3_kernels_neon.cpp)
         wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
-        if(NOT MARCH_NATIVE)
-            if(APPLE)
-                target_compile_options(${_t} PRIVATE -mcpu=generic)
-            else()
-                target_compile_options(${_t} PRIVATE -mcpu=generic -march=armv8-a+simd)
-            endif()
+        if(_wh3_arm64_baseline_flags)
+            target_compile_options(${_t} PRIVATE ${_wh3_arm64_baseline_flags})
         endif()
         target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON=1)
         list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")

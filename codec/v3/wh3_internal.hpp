@@ -21,7 +21,7 @@
 #include <new>
 #include <type_traits>
 
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC)
 #include <intrin.h>
 #endif
 
@@ -52,7 +52,7 @@ static inline constexpr uint32_t wh3_popcount32(uint32_t x) noexcept {
 static inline uint32_t wh3_ctz64(uint64_t x) noexcept {
     if (x == 0ULL) return 64u;
 #if !defined(_M_ARM64EC) && !defined(__arm64ec__) && \
-    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     uint64_t r = 0u;
     __asm__("{bsfq %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r);
@@ -75,7 +75,7 @@ static inline uint32_t wh3_ctz64(uint64_t x) noexcept {
 static inline uint32_t wh3_bit_length64(uint64_t x) noexcept {
     if (x == 0ULL) return 0u;
 #if !defined(_M_ARM64EC) && !defined(__arm64ec__) && \
-    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     uint64_t r = 0u;
     __asm__("{bsrq %1, %0|bsr %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r) + 1u;
@@ -135,6 +135,12 @@ static inline bool wh3_checked_mul_sz(size_t a, size_t b, size_t* out) noexcept 
     return true;
 }
 
+static inline bool wh3_checked_align_up_64(size_t v, size_t* out) noexcept {
+    if (v > (~size_t{0u}) - size_t{63u}) return false;
+    *out = (v + size_t{63u}) & ~size_t{63u};
+    return true;
+}
+
 static inline bool wh3_ranges_overlap(const void* a, size_t a_len, const void* b, size_t b_len) noexcept {
     if (a == nullptr || b == nullptr || a_len == 0u || b_len == 0u) return false;
     const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
@@ -172,16 +178,17 @@ static inline constexpr void wh3_transpose_64x64(uint64_t m[64]) noexcept {
 }
 
 // ============================================================================
-//Checked Phase-Union Layout Planner (Out-of-Line Core -> 0 COMDAT/WEAK Leaks!)
+// Checked Phase-Union Layout Planner (Out-of-Line Core -> 0 COMDAT/WEAK Leaks!)
 // ============================================================================
 
-inline constexpr uint32_t WH3_PH_FSM_PERSIST = 1u << 0u; // Always-live decoder/encoder header & receive pool
-inline constexpr uint32_t WH3_PH_FSM_HASH    = 1u << 1u; // Repair hash & slot_rx_pos (survives all NeedMore retries!)
-inline constexpr uint32_t WH3_PH_SOLVE_COMP  = 1u << 2u; // Solver Phases 0..3 (compile_pc_system; may return NeedMore)
-inline constexpr uint32_t WH3_PH_SOLVE_EXEC  = 1u << 3u; // Solver Phase 4 (strip payload solve; runs only after compile succeeds!)
-inline constexpr uint32_t WH3_PH_COUNT       = 4u;
-inline constexpr uint32_t WH3_PH_ALL         = (1u << WH3_PH_COUNT) - 1u;
-inline constexpr uint32_t WH3_PH_PRE_EXEC    = WH3_PH_FSM_PERSIST | WH3_PH_FSM_HASH | WH3_PH_SOLVE_COMP;
+inline constexpr uint32_t WH3_PH_FSM_PERSIST  = 1u << 0u; // Always-live decoder/encoder header & receive pool
+inline constexpr uint32_t WH3_PH_FSM_HASH     = 1u << 1u; // Repair hash & slot_rx_pos (survives all NeedMore retries!)
+inline constexpr uint32_t WH3_PH_SOLVE_COMP   = 1u << 2u; // Solver Phases 0..3 (compile_pc_system; may return NeedMore)
+inline constexpr uint32_t WH3_PH_SOLVE_PREVAL = 1u << 3u; // Read-only prevalidate before slot swaps (preserves rx_ids/rx_slots!)
+inline constexpr uint32_t WH3_PH_SOLVE_EXEC   = 1u << 4u; // Solver Phase 4 (strip payload solve; runs after prevalidate & slot swaps!)
+inline constexpr uint32_t WH3_PH_COUNT        = 5u;
+inline constexpr uint32_t WH3_PH_ALL          = (1u << WH3_PH_COUNT) - 1u;
+inline constexpr uint32_t WH3_PH_PRE_EXEC     = WH3_PH_FSM_PERSIST | WH3_PH_FSM_HASH | WH3_PH_SOLVE_COMP;
 
 struct Wh3LayoutPlanner {
     struct AuditRecord {
@@ -444,7 +451,8 @@ bool wh3_build_precode_and_tags_u16(const Wh3PcParams& pm,
                                     uint8_t* tag_coords_3,
                                     Wh3Tag96* tag_R,
                                     void* scratch,
-                                    size_t scratch_bytes) noexcept;
+                                    size_t scratch_bytes,
+                                    const WirehairV3Exec* opt_exec = nullptr) noexcept;
 
 bool wh3_build_precode_and_tags_u32(const Wh3PcParams& pm,
                                     const Wh3PrfKeys& keys,
@@ -455,7 +463,8 @@ bool wh3_build_precode_and_tags_u32(const Wh3PcParams& pm,
                                     uint8_t* tag_coords_3,
                                     Wh3Tag96* tag_R,
                                     void* scratch,
-                                    size_t scratch_bytes) noexcept;
+                                    size_t scratch_bytes,
+                                    const WirehairV3Exec* opt_exec = nullptr) noexcept;
 
 // ============================================================================
 // Encoder & Decoder Handles + Pure-Binary BLOCK_PC Engine Entry Points
@@ -481,6 +490,8 @@ struct Wh3EncoderBase {
     WirehairV3Exec         exec;
     const Wh3KernelTable*  kernels;
     const uint8_t*         borrowed_msg;
+    uint8_t*               arena_base;
+    size_t                 arena_cap;
     Wh3PcParams            pm;
     Wh3PrfKeys             keys;
 
@@ -507,6 +518,8 @@ struct Wh3DecoderBase {
     uint32_t               max_extra_repairs;
     WirehairV3Exec         exec;
     const Wh3KernelTable*  kernels;
+    uint8_t*               arena_base;
+    size_t                 arena_cap;
     Wh3PcParams            pm;
     Wh3PrfKeys             keys;
 
@@ -517,6 +530,8 @@ struct Wh3DecoderBase {
     bool                   small_pool;
     bool                   use_u32;
     bool                   decoded_ready;
+    bool                   repair_hash_initialized;
+    uint8_t                pad_flags[3];
 
     // Per-systematic-ID state, 1-bit free-slot bitmap & 2-bit slot state
     uint64_t*              sys_received_bits;
@@ -525,7 +540,14 @@ struct Wh3DecoderBase {
     uint32_t               free_words;
     uint32_t               free_extra_hi;
     uint32_t               free_sys_hi;
+    uint32_t               free_extra_count;
+    uint32_t               max_repair_id;
     uint32_t               displaced_count;
+    uint32_t               reserved_sys_count;
+    uintptr_t              guard_arena_lo;
+    uintptr_t              guard_arena_hi;
+    uintptr_t              guard_ext_lo;
+    uintptr_t              guard_ext_hi;
 
     uint32_t               pool_capacity;
     uint16_t*              slot_rx_pos16;
@@ -542,9 +564,11 @@ struct Wh3DecoderBase {
     uint32_t               committed_count;
     uint32_t               sys_received_count;
 
-    // Solver scratch workspace (comp_ws safe during NeedMore; full exec_ws once compile succeeds!)
+    // Solver scratch workspace (comp_ws safe during NeedMore; preval_ws safe for rx_ids/rx_slots; full exec_ws for Phase 4!)
     uint8_t*               comp_ws;
     size_t                 comp_ws_bytes;
+    uint8_t*               preval_ws;
+    size_t                 preval_ws_bytes;
     uint8_t*               exec_ws;
     size_t                 exec_ws_bytes;
     uint32_t               max_strip_workers;
@@ -554,9 +578,15 @@ struct Wh3DecoderBase {
         return static_cast<uint8_t>((slot_state_2b[s >> 5u] >> ((s & 31u) * 2u)) & 3ULL);
     }
     WH3_ALWAYS_INLINE void set_slot_state(uint32_t s, uint8_t st) noexcept {
-        const uint32_t sh = (s & 31u) * 2u;
-        slot_state_2b[s >> 5u] =
-            (slot_state_2b[s >> 5u] & ~(3ULL << sh)) | (static_cast<uint64_t>(st & 3u) << sh);
+        const uint32_t sh  = (s & 31u) * 2u;
+        const uint64_t w   = slot_state_2b[s >> 5u];
+        const uint8_t  old = static_cast<uint8_t>((w >> sh) & 3ULL);
+        const uint8_t  nw  = static_cast<uint8_t>(st & 3u);
+        if (s < K && old != nw) {
+            if (nw == 1u)       ++reserved_sys_count;
+            else if (old == 1u) --reserved_sys_count;
+        }
+        slot_state_2b[s >> 5u] = (w & ~(3ULL << sh)) | (static_cast<uint64_t>(nw) << sh);
     }
     WH3_ALWAYS_INLINE uint32_t get_rx_slot(uint32_t r) const noexcept {
         return small_pool ? static_cast<uint32_t>(rx_slots16[r]) : rx_slots32[r];
@@ -584,16 +614,25 @@ struct Wh3DecoderBase {
         else            hash_rx_pos32[h] = r;
     }
     WH3_ALWAYS_INLINE void mark_slot_free_bit(uint32_t s) noexcept {
-        const uint32_t w = s >> 6u;
-        free_slot_bits[w] |= (1ULL << (s & 63u));
+        const uint32_t w   = s >> 6u;
+        const uint64_t bit = (1ULL << (s & 63u));
+        const uint64_t old = free_slot_bits[w];
+        free_slot_bits[w]  = old | bit;
         if (s >= K) {
+            if ((old & bit) == 0ULL) ++free_extra_count;
             if (w > free_extra_hi) free_extra_hi = w;
         } else {
             if (w > free_sys_hi) free_sys_hi = w;
         }
     }
     WH3_ALWAYS_INLINE void clear_slot_free_bit(uint32_t s) noexcept {
-        free_slot_bits[s >> 6u] &= ~(1ULL << (s & 63u));
+        const uint32_t w   = s >> 6u;
+        const uint64_t bit = (1ULL << (s & 63u));
+        const uint64_t old = free_slot_bits[w];
+        free_slot_bits[w]  = old & ~bit;
+        if (s >= K && (old & bit) != 0ULL) {
+            --free_extra_count;
+        }
     }
 };
 
@@ -625,7 +664,26 @@ bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
                            Wh3LayoutPlanner& plan,
                            Wh3DecoderBase* dec) noexcept;
 
-WirehairV3Result wh3_pc_decoder_solve(Wh3DecoderBase* dec) noexcept;
+// Two-stage transactional decoder entry points:
+//   1. `wh3_pc_decoder_compile`: compiles the binary graph & Krylov schedule strictly
+//      inside `dec->comp_ws` (zero physical slot mutations on `WirehairV3_NeedMore`!).
+//      Sets `*out_requires_prevalidate = true` iff overdetermined (`q_chk > 0` or
+//      `free_f < pm.h`) or `dec->reserved_sys_count > 0`.
+//   2. `wh3_pc_decoder_prevalidate`: runs read-only strip + S-TAIL consistency checks
+//      against untouched physical slots before any physical slot relocations.
+//   3. `wh3_pc_decoder_execute`: solves all strips + S-TAIL and emits missing blocks.
+WirehairV3Result wh3_pc_decoder_compile(Wh3DecoderBase* dec,
+                                        void** out_compiled_sys,
+                                        size_t* out_arena_used,
+                                        bool* out_requires_prevalidate) noexcept;
+
+WirehairV3Result wh3_pc_decoder_prevalidate(Wh3DecoderBase* dec,
+                                            void* compiled_sys,
+                                            size_t arena_used) noexcept;
+
+WirehairV3Result wh3_pc_decoder_execute(Wh3DecoderBase* dec,
+                                        void* compiled_sys,
+                                        size_t arena_used) noexcept;
 
 }  // namespace v3
 }  // namespace wirehair
