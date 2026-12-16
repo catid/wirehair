@@ -194,9 +194,6 @@ WirehairV3Result validate_encoder_options(
     if (options->struct_bytes != sizeof(WirehairV3EncoderOptions)) return WirehairV3_InvalidSize;
     if (options->options_version != WIREHAIR_V3_API_VERSION) return WirehairV3_UnsupportedVersion;
     if (options->reserved != 0ULL || options->exec.reserved != 0u) return WirehairV3_ReservedNonzero;
-#if UINTPTR_MAX == 0xFFFFFFFFu
-    if (options->external_ptr_pad != 0u) return WirehairV3_ReservedNonzero;
-#endif
     if (options->source_policy != WirehairV3Source_BorrowedImmutable &&
         options->source_policy != WirehairV3Source_OwnedCopy &&
         options->source_policy != WirehairV3Source_PreparedFast) {
@@ -225,7 +222,7 @@ WirehairV3Result validate_decoder_options(
     if (options->struct_bytes != sizeof(WirehairV3DecoderOptions)) return WirehairV3_InvalidSize;
     if (options->options_version != WIREHAIR_V3_API_VERSION) return WirehairV3_UnsupportedVersion;
     if (options->reserved != 0ULL || options->exec.reserved != 0u) return WirehairV3_ReservedNonzero;
-#if UINTPTR_MAX == 0xFFFFFFFFu
+#if defined(UINTPTR_MAX) && (UINTPTR_MAX <= 0xFFFFFFFFu)
     if (options->external_ptr_pad != 0u) return WirehairV3_ReservedNonzero;
 #endif
     if (options->isa_override < WirehairV3Isa_Auto || options->isa_override > WirehairV3Isa_NEON) {
