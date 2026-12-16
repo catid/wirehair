@@ -6,8 +6,8 @@
 //
 // Invariants:
 //   - VEX.256 only: ZERO EVEX/AVX-512, ZERO GFNI (`vgf2p8*`), ZERO 256/512-bit `vpclmulqdq %ymm/%zmm`.
-//   - 256-bit `vpshufb` 4-bit nibble LUTs for 8x8 GF(2) bit-panels (8-YMM 256B register tiling, 14/16 YMMs).
-//   - 128-bit `_mm_clmulepi64_si128` + `vpshufb` 2-PCLMUL/lane GF(2^64) mod 0x1B.
+//   - 256-bit `vpshufb` 4-bit nibble LUTs for 8x8 GF(2) bit-panels (2x4-YMM 128B register tiling).
+//   - 8x 128-bit `_mm_clmulepi64_si128` + 256-bit `vpshufb` 0x1B reduction (1 PCLMUL/lane).
 //   - Always full 64-byte (2 x YMM) strips; unconditional fused 3-bucket scatter across all chk_blk.
 //   - Null-safe `input_ptrs[row] == nullptr`; 0 weak/COMDAT symbols; 0 .init_array / __cxa_guard.
 
@@ -295,9 +295,9 @@ inline void avx2_load_lut32(const uint8_t* cell32, __m256i& tlo, __m256i& thi) n
     thi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cell32 + 16u)));
 }
 
-// OPT-05 / WH3-OPT-3: 2x output-block x 4-YMM (128B) register tiling with shared source nibble split!
-// When UseLut32 == false, builds each 32B LUT ONCE into an L1D-hot 1,024 B B_J=16 tile (2x -> 1x LUT builds!).
-// When UseLut32 == true, reads precomputed 32B LUTs directly (0 LUT builds, 0 stack tile!).
+// OPT-05 / WH3-OPT-3 + P2A-P1-01 + S7-OPT-04: 2x output-block x 4-YMM (128B) register tiling.
+// When UseLut32 == false, builds each 32B LUT ONCE into an L1D-hot 1,024 B B_J=16 tile.
+// When UseLut32 == true, streams all in_blocks in a single accumulator pass (512 B dst traffic/blk).
 template <bool UseLut32>
 WH3_AVX2_NOINLINE void avx2_panel_matvec_t(uint8_t* dst_transposed,
                                            const uint8_t* src_transposed,
@@ -306,8 +306,16 @@ WH3_AVX2_NOINLINE void avx2_panel_matvec_t(uint8_t* dst_transposed,
                                            uint32_t out_blocks,
                                            uint32_t in_blocks,
                                            bool accumulate_dst) noexcept {
+    if (out_blocks == 0u) return;
+    if (in_blocks == 0u) {
+        if (!accumulate_dst) {
+            std::memset(dst_transposed, 0, static_cast<size_t>(out_blocks) * 512u);
+        }
+        return;
+    }
     const __m256i m0F = _mm256_set1_epi8(0x0F);
     alignas(32) uint8_t lut_tile[UseLut32 ? 32u : (2u * 16u * 32u)];
+    const uint32_t bj_step = UseLut32 ? in_blocks : 16u;
 
     uint32_t bi = 0u;
     for (; bi + 1u < out_blocks; bi += 2u) {
@@ -318,8 +326,8 @@ WH3_AVX2_NOINLINE void avx2_panel_matvec_t(uint8_t* dst_transposed,
         const uint8_t* lrow0 = UseLut32 ? (lut32 + static_cast<size_t>(bi) * in_blocks * 32u) : nullptr;
         const uint8_t* lrow1 = UseLut32 ? (lrow0 + static_cast<size_t>(in_blocks) * 32u) : nullptr;
 
-        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += 16u) {
-            const uint32_t jb = ((in_blocks - bj0) >= 16u) ? 16u : (in_blocks - bj0);
+        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += bj_step) {
+            const uint32_t jb = ((in_blocks - bj0) >= bj_step) ? bj_step : (in_blocks - bj0);
             const bool load_dst = accumulate_dst || (bj0 > 0u);
             if constexpr (!UseLut32) {
                 for (uint32_t j = 0u; j < jb; ++j) {
@@ -408,8 +416,8 @@ WH3_AVX2_NOINLINE void avx2_panel_matvec_t(uint8_t* dst_transposed,
         uint8_t* dst_blk = dst_transposed + static_cast<size_t>(bi) * 512u;
         const uint64_t* row_mats = gfni_blocks + static_cast<size_t>(bi) * in_blocks;
         const uint8_t* lrow = UseLut32 ? (lut32 + static_cast<size_t>(bi) * in_blocks * 32u) : nullptr;
-        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += 16u) {
-            const uint32_t jb = ((in_blocks - bj0) >= 16u) ? 16u : (in_blocks - bj0);
+        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += bj_step) {
+            const uint32_t jb = ((in_blocks - bj0) >= bj_step) ? bj_step : (in_blocks - bj0);
             const bool load_dst = accumulate_dst || (bj0 > 0u);
             if constexpr (!UseLut32) {
                 for (uint32_t j = 0u; j < jb; ++j) {
@@ -475,24 +483,34 @@ inline void avx2_panel_matvec_impl(uint8_t* dst_transposed,
     }
 }
 
+// S7-OPT-05: Reuse 16-cell (512 B) LUT tile across both 256 B output slices (2 -> 1 LUT builds!).
 WH3_AVX2_NOINLINE bool avx2_panel_check_zero(const uint8_t* src_transposed,
                                              const uint64_t* gfni_blocks,
                                              uint32_t out_blocks,
                                              uint32_t in_blocks) noexcept {
     const __m256i m0F = _mm256_set1_epi8(0x0F);
     const __m256i vz = _mm256_setzero_si256();
+    alignas(32) uint8_t lut_tile[16u * 32u];
+    const uint32_t cached = (in_blocks < 16u) ? in_blocks : 16u;
     for (uint32_t bi = 0u; bi < out_blocks; ++bi) {
         const uint64_t* row_mats = gfni_blocks + static_cast<size_t>(bi) * in_blocks;
+        for (uint32_t bj = 0u; bj < cached; ++bj) {
+            if (row_mats[bj] != 0u) avx2_affine_lut32(row_mats[bj], lut_tile + static_cast<size_t>(bj) * 32u);
+        }
         for (size_t off_b = 0u; off_b < 512u; off_b += 256u) {
             __m256i a0 = vz, a1 = vz, a2 = vz, a3 = vz, a4 = vz, a5 = vz, a6 = vz, a7 = vz;
             for (uint32_t bj = 0u; bj < in_blocks; ++bj) {
                 const uint64_t m = row_mats[bj];
                 if (m == 0u) continue;
                 const uint8_t* sb = src_transposed + static_cast<size_t>(bj) * 512u + off_b;
-                alignas(32) uint8_t cell32[32];
-                avx2_affine_lut32(m, cell32);
                 __m256i tlo, thi;
-                avx2_load_lut32(cell32, tlo, thi);
+                if (bj < cached) {
+                    avx2_load_lut32(lut_tile + static_cast<size_t>(bj) * 32u, tlo, thi);
+                } else {
+                    alignas(32) uint8_t cell32[32];
+                    avx2_affine_lut32(m, cell32);
+                    avx2_load_lut32(cell32, tlo, thi);
+                }
                 auto step = [&](__m256i& acc, size_t d) noexcept {
                     const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + d));
                     const __m256i lo = _mm256_and_si256(v, m0F);
@@ -525,7 +543,7 @@ void avx2_panel_matvec_xor_64(uint8_t* dst_transposed, const uint8_t* src_transp
 }
 
 // ============================================================================
-// 3. GF(2^64) Arithmetic (0x1B) — 128-bit PCLMULQDQ (2 CLMUL + 1 PSHUFB / 2 lanes)
+// 3. GF(2^64) Arithmetic (0x1B) — 128-bit PCLMULQDQ (1 CLMUL/lane + 8-entry VPSHUFB)
 // ============================================================================
 
 inline __m256i avx2_gf64_xt_256(__m256i x, __m256i vzero, __m256i v1b) noexcept {
@@ -690,6 +708,22 @@ void avx2_siphash24_counter_batch(uint64_t k0, uint64_t k1, uint64_t ctr_start,
     }
 }
 
+inline bool avx2_support_rule_valid(const Wh3SupportRule* rule) noexcept {
+    if (rule == nullptr) return false;
+    const uint32_t a = rule->a;
+    const uint32_t p = rule->p;
+    const uint32_t draw_w = rule->draw_w;
+    const uint32_t max_deg = rule->max_supp_deg;
+    if (draw_w == 0u || draw_w > 24u || max_deg == 0u || max_deg > 6u) return false;
+    if (5u + max_deg * draw_w > 128u) return false;
+    if (static_cast<uint32_t>(rule->d0_a) > a || static_cast<uint32_t>(rule->d0_p) > p ||
+        static_cast<uint32_t>(rule->d0_a) + static_cast<uint32_t>(rule->d0_p) > max_deg) return false;
+    if (static_cast<uint32_t>(rule->d1_a) > a || static_cast<uint32_t>(rule->d1_p) > p ||
+        static_cast<uint32_t>(rule->d1_a) + static_cast<uint32_t>(rule->d1_p) > max_deg) return false;
+    if (static_cast<uint32_t>(rule->d2_a) > a || static_cast<uint32_t>(rule->d2_a) > max_deg) return false;
+    return true;
+}
+
 template <typename ColIdx>
 void avx2_sample_pc_support_retry0_impl(uint64_t sup_k0, uint64_t sup_k1,
                                         const Wh3SupportRule* rule,
@@ -699,6 +733,13 @@ void avx2_sample_pc_support_retry0_impl(uint64_t sup_k0, uint64_t sup_k1,
                                         ColIdx* out_supp,
                                         uint32_t* out_reject_indices,
                                         size_t* out_reject_count) noexcept {
+    if (!avx2_support_rule_valid(rule)) {
+        for (size_t i = 0u; i < count; ++i) {
+            out_reject_indices[i] = static_cast<uint32_t>(i);
+        }
+        *out_reject_count = count;
+        return;
+    }
     const uint32_t a = rule->a;
     const uint32_t p = rule->p;
     const uint32_t draw_w = rule->draw_w;
@@ -973,7 +1014,11 @@ inline void avx2_symbolic_f_and_h_fast(const Wh3SparseStripPlanT<ColIdx>* plan,
             }
         }
         Ops::st(hdst, acc);
-        if (w0 == 0u) hrow[u_words + (m_idx >> 6u)] = uint64_t{1u} << (m_idx & 63u);
+        if (w0 == 0u && row_words > u_words) {
+            for (uint32_t w = u_words; w < row_words; ++w) hrow[w] = 0u;
+            const uint32_t diag_w = u_words + (m_idx >> 6u);
+            if (diag_w < row_words) hrow[diag_w] = uint64_t{1u} << (m_idx & 63u);
+        }
     }
 }
 
@@ -1037,7 +1082,11 @@ void avx2_symbolic_f_and_h_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                 avx2_xor_u64_words(hdst, F_slab + static_cast<size_t>(rcols[t]) * sw, sw);
             }
         }
-        if (w0 == 0u) hrow[u_words + (m_idx >> 6u)] = uint64_t{1u} << (m_idx & 63u);
+        if (w0 == 0u && row_words > u_words) {
+            for (uint32_t w = u_words; w < row_words; ++w) hrow[w] = 0u;
+            const uint32_t diag_w = u_words + (m_idx >> 6u);
+            if (diag_w < row_words) hrow[diag_w] = uint64_t{1u} << (m_idx & 63u);
+        }
     }
 }
 
@@ -1054,9 +1103,12 @@ void avx2_symbolic_f_and_h_u32(const Wh3SparseStripPlanU32* plan, uint64_t* F_sl
 uint32_t avx2_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_entries,
                         uint8_t* is_piv, uint16_t* piv_cols, uint32_t q, uint32_t u,
                         uint32_t row_words) noexcept {
+    if (is_piv != nullptr && u > 0u) {
+        std::memset(is_piv, 0, u);
+    }
     if (q == 0u || u == 0u || tbl_max_entries < 2u || m4ri_tbl == nullptr) return 0u;
-    // OPT-09: Right-to-left 8-word (64 B) L1D-pinned column-strip tiling unlocks k=7/8
-    // using existing m4ri_tbl capacity (+0 B RAM, 0 B extra stack, <= 16 KiB L1D table).
+    // OPT-09 + P2-OPT-06b/c: Right-to-left 8-word (64 B) L1D-pinned column-strip tiling
+    // (<= 16 KiB at k=8), w_start = col >> 6, and 4-entry Gray table build.
     const size_t tbl_cap_words = static_cast<size_t>(tbl_max_entries) * row_words;
     const uint32_t strip_w_cap = (row_words < 8u) ? row_words : 8u;
     const uint32_t tile_cap_entries = (strip_w_cap > 0u)
@@ -1073,13 +1125,12 @@ uint32_t avx2_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
     else if (eff_entries >= 4u)                max_k = 2u;
 
     uint32_t rank_r = 0u, col = 0u;
-    uint32_t first_free_word = (u + 63u) / 64u;
 
     while (col < u && rank_r < q) {
         uint32_t blk_cols[8] = {};
         uint32_t blk_cnt = 0u;
         const uint32_t blk_row_start = rank_r;
-        uint32_t w_start = (first_free_word < (col >> 6u)) ? first_free_word : (col >> 6u);
+        const uint32_t w_start = col >> 6u;
 
         while (col < u && rank_r < q && blk_cnt < max_k) {
             const uint32_t cw = col >> 6u;
@@ -1129,10 +1180,6 @@ uint32_t avx2_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
                 }
             }
             if (piv == q) {
-                if (cw < first_free_word) {
-                    first_free_word = cw;
-                    if (first_free_word < w_start) w_start = first_free_word;
-                }
                 ++col;
                 continue;
             }
@@ -1200,27 +1247,48 @@ uint32_t avx2_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
             sweep_range(blk_row_end, q);
         };
 
+        auto build_gray4 = [&](uint32_t w_off, uint32_t stride_w, auto zero_fn, auto ld_fn, auto st_fn, auto xor_fn) noexcept {
+            if (blk_cnt == 1u) {
+                st_fn(m4ri_tbl, zero_fn());
+                st_fn(m4ri_tbl + stride_w, ld_fn(H_aug + static_cast<size_t>(blk_row_start) * row_words + w_off));
+                return;
+            }
+            const auto p0v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 0u) * row_words + w_off);
+            const auto p1v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 1u) * row_words + w_off);
+            const auto p01 = xor_fn(p0v, p1v);
+            auto base = zero_fn();
+            const uint32_t hi_sz = uint32_t{1u} << (blk_cnt - 2u);
+            st_fn(m4ri_tbl + static_cast<size_t>(0u) * stride_w, base);
+            st_fn(m4ri_tbl + static_cast<size_t>(1u) * stride_w, p0v);
+            st_fn(m4ri_tbl + static_cast<size_t>(2u) * stride_w, p1v);
+            st_fn(m4ri_tbl + static_cast<size_t>(3u) * stride_w, p01);
+            for (uint32_t hi = 1u; hi < hi_sz; ++hi) {
+                const uint32_t g_hi = hi ^ (hi >> 1u);
+                const uint32_t bit = ctz64_fast(hi);
+                const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + 2u + bit) * row_words + w_off;
+                base = xor_fn(base, ld_fn(pr));
+                uint64_t* dst = m4ri_tbl + static_cast<size_t>(g_hi << 2u) * stride_w;
+                st_fn(dst + static_cast<size_t>(0u) * stride_w, base);
+                st_fn(dst + static_cast<size_t>(1u) * stride_w, xor_fn(base, p0v));
+                st_fn(dst + static_cast<size_t>(2u) * stride_w, xor_fn(base, p1v));
+                st_fn(dst + static_cast<size_t>(3u) * stride_w, xor_fn(base, p01));
+            }
+        };
+
         auto run_strip_le8 = [&](uint32_t w_off, uint32_t cw_len) noexcept {
             if (cw_len == 1u) {
-                uint64_t prev = 0u;
-                m4ri_tbl[0] = 0u;
-                for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
-                    const uint32_t cur_g = idx ^ (idx >> 1u);
-                    const uint32_t bit = ctz64_fast(idx);
-                    prev ^= H_aug[static_cast<size_t>(blk_row_start + bit) * row_words + w_off];
-                    m4ri_tbl[cur_g] = prev;
-                }
+                build_gray4(w_off, 1u,
+                    []() noexcept -> uint64_t { return 0u; },
+                    [](const uint64_t* p) noexcept -> uint64_t { return p[0]; },
+                    [](uint64_t* p, uint64_t v) noexcept { p[0] = v; },
+                    [](uint64_t a, uint64_t b) noexcept -> uint64_t { return a ^ b; });
                 sweep_with(w_off, 1u, [](uint64_t* d, const uint64_t* s) noexcept { d[0] ^= s[0]; });
             } else if (cw_len == 2u) {
-                __m128i prev = _mm_setzero_si128();
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(m4ri_tbl), prev);
-                for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
-                    const uint32_t cur_g = idx ^ (idx >> 1u);
-                    const uint32_t bit = ctz64_fast(idx);
-                    const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_off;
-                    prev = _mm_xor_si128(prev, _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr)));
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(m4ri_tbl + static_cast<size_t>(cur_g) * 2u), prev);
-                }
+                build_gray4(w_off, 2u,
+                    []() noexcept -> __m128i { return _mm_setzero_si128(); },
+                    [](const uint64_t* p) noexcept -> __m128i { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); },
+                    [](uint64_t* p, __m128i v) noexcept { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); },
+                    [](__m128i a, __m128i b) noexcept -> __m128i { return _mm_xor_si128(a, b); });
                 sweep_with(w_off, 2u, [](uint64_t* d, const uint64_t* s) noexcept {
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(d),
                                      _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d)),
@@ -1248,34 +1316,22 @@ uint32_t avx2_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
                     d[2] ^= s[2];
                 });
             } else if (cw_len == 4u) {
-                __m256i prev = _mm256_setzero_si256();
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(m4ri_tbl), prev);
-                for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
-                    const uint32_t cur_g = idx ^ (idx >> 1u);
-                    const uint32_t bit = ctz64_fast(idx);
-                    const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_off;
-                    prev = _mm256_xor_si256(prev, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr)));
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(m4ri_tbl + static_cast<size_t>(cur_g) * 4u), prev);
-                }
+                build_gray4(w_off, 4u,
+                    []() noexcept -> __m256i { return _mm256_setzero_si256(); },
+                    [](const uint64_t* p) noexcept -> __m256i { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); },
+                    [](uint64_t* p, __m256i v) noexcept { _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v); },
+                    [](__m256i a, __m256i b) noexcept -> __m256i { return _mm256_xor_si256(a, b); });
                 sweep_with(w_off, 4u, [](uint64_t* d, const uint64_t* s) noexcept {
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(d),
                                         _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d)),
                                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s))));
                 });
             } else if (cw_len == 8u) {
-                __m256i p0 = _mm256_setzero_si256(), p1 = p0;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(m4ri_tbl), p0);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(m4ri_tbl + 4u), p1);
-                for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
-                    const uint32_t cur_g = idx ^ (idx >> 1u);
-                    const uint32_t bit = ctz64_fast(idx);
-                    const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_off;
-                    p0 = _mm256_xor_si256(p0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr)));
-                    p1 = _mm256_xor_si256(p1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr + 4u)));
-                    uint64_t* dt = m4ri_tbl + static_cast<size_t>(cur_g) * 8u;
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dt), p0);
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dt + 4u), p1);
-                }
+                build_gray4(w_off, 8u,
+                    []() noexcept -> Strip64 { return strip64_zero(); },
+                    [](const uint64_t* p) noexcept -> Strip64 { return strip64_loadu(reinterpret_cast<const uint8_t*>(p)); },
+                    [](uint64_t* p, Strip64 v) noexcept { strip64_storeu(reinterpret_cast<uint8_t*>(p), v); },
+                    [](Strip64 a, Strip64 b) noexcept -> Strip64 { return strip64_xor(a, b); });
                 sweep_with(w_off, 8u, [](uint64_t* d, const uint64_t* s) noexcept {
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(d),
                                         _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d)),
@@ -2017,10 +2073,18 @@ bool avx2_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                               const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
                               uint8_t* d_stripe, uint8_t* w_buf,
                               uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (strip_len > 64u || (strip_len & 7u) != 0u) {
+        return false;
+    }
     const uint32_t p0 = plan->p0, u = plan->u, q = plan->q, h = plan->h, h2_blk = plan->h2_blk;
     const bool reidx = (plan->reindexed_d_stripe != 0u);
     const __m256i vz = _mm256_setzero_si256();
     const __m256i v1b = _mm256_set1_epi64x(0x1B);
+
+    uint8_t* const d_piv_base = d_stripe + static_cast<size_t>(p0) * 64u;
+    const bool direct_w = reidx && (w_buf == d_piv_base || (plan->rank_r & 7u) == 0u);
+    uint8_t* const w_dst = direct_w ? d_piv_base : w_buf;
+    const bool w_overlaps_x = direct_w && ((plan->rank_r & 7u) != 0u);
 
     const bool use_composed_rhs =
         (plan->composed_Z_panels != nullptr && plan->q_chk == 0u &&
@@ -2039,7 +2103,7 @@ bool avx2_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             avx2_transpose_8x64_inline(dp);
         }
         if (plan->r_blk > 0u) {
-            avx2_panel_matvec_impl(w_buf, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+            avx2_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
         }
         avx2_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
         avx2_transpose_8x64_blocks(ab_buf, h2_blk);
@@ -2109,11 +2173,11 @@ bool avx2_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                 }
             }
             if (plan->r_blk > 0u) {
-                avx2_panel_matvec_impl(w_buf, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
+                avx2_panel_matvec_impl(w_dst, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
             }
         }
 
-        if (plan->r_blk > 0u) avx2_panel_matvec_impl(ab_buf, w_buf, plan->U_p_panels, h2_blk, plan->r_blk, true);
+        if (plan->r_blk > 0u) avx2_panel_matvec_impl(ab_buf, w_dst, plan->U_p_panels, h2_blk, plan->r_blk, true);
         avx2_transpose_8x64_blocks(ab_buf, h2_blk);
     }
 
@@ -2125,7 +2189,8 @@ bool avx2_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         strip64_storeu(rh_buf + static_cast<size_t>(r) * 64u, strip64_xor(ra, avx2_gf64_xt_strip(rb, vz, v1b)));
     }
 
-    uint8_t* x_out_buf = reidx ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
+    uint8_t* x_out_buf = (reidx && !w_overlaps_x)
+        ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
     uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
     if (!avx2_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                             plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
@@ -2135,19 +2200,23 @@ bool avx2_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 
     if (plan->rank_r > 0u) {
         if (plan->free_f > 0u) {
-            avx2_panel_matvec_impl(w_buf, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+            avx2_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
         }
-        avx2_transpose_8x64_blocks(w_buf, plan->r_blk);
+        avx2_transpose_8x64_blocks(w_dst, plan->r_blk);
     }
 
     if (reidx) {
-        if (plan->rank_r > 0u) {
-            std::memcpy(d_stripe + static_cast<size_t>(p0) * 64u, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
+        if (!direct_w && plan->rank_r > 0u) {
+            std::memcpy(d_piv_base, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
+        }
+        if (w_overlaps_x && plan->free_f > 0u) {
+            std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                        if_buf, static_cast<size_t>(plan->free_f) * 64u);
         }
     } else {
         for (uint32_t i = 0u; i < plan->rank_r; ++i) {
             strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
-                           strip64_loadu(w_buf + static_cast<size_t>(i) * 64u));
+                           strip64_loadu(w_dst + static_cast<size_t>(i) * 64u));
         }
         for (uint32_t c = 0u; c < plan->free_f; ++c) {
             strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
@@ -2174,7 +2243,19 @@ template <typename ColIdx>
 void avx2_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, const uint32_t* dst_indices,
                               size_t count, uint32_t max_supp_deg, void* const* dst_ptrs,
                               uint8_t* dst_base, size_t dst_stride, size_t off, size_t strip_len) noexcept {
-    if (strip_len == 64u && max_supp_deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr) {
+    const bool want_nt = ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0u) && (strip_len == 64u);
+    const bool need_sfence = ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT_NOFENCE) == 0u);
+    const uint32_t deg = max_supp_deg & 0xFFu;
+    auto store_nt64 = [](uint8_t* p, Strip64 v) noexcept {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(p), v.lo);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(p + 32u), v.hi);
+    };
+    auto store_nt_checked = [&](uint8_t* p, Strip64 v) noexcept {
+        if ((reinterpret_cast<uintptr_t>(p) & 63u) == 0u) store_nt64(p, v);
+        else strip64_storeu(p, v);
+    };
+
+    if (strip_len == 64u && deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr && !want_nt) {
         size_t i = 0u;
         for (; i + 1u < count; i += 2u) {
             const ColIdx* c0 = emit_cols + i * 5u;
@@ -2204,7 +2285,7 @@ void avx2_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
         return;
     }
 
-    if (strip_len == 64u && max_supp_deg == 6u && dst_ptrs != nullptr && dst_indices == nullptr) {
+    if (strip_len == 64u && deg == 6u && dst_ptrs != nullptr && dst_indices == nullptr && !want_nt) {
         auto emit_one_6 = [&](const ColIdx* cs) noexcept -> Strip64 {
             Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                                                   strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
@@ -2218,21 +2299,49 @@ void avx2_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
         };
         size_t i = 0u;
         for (; i + 1u < count; i += 2u) {
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, emit_one_6(emit_cols + i * 6u));
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i + 1u]) + off, emit_one_6(emit_cols + (i + 1u) * 6u));
+            const Strip64 a0 = emit_one_6(emit_cols + i * 6u);
+            const Strip64 a1 = emit_one_6(emit_cols + (i + 1u) * 6u);
+            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, a0);
+            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i + 1u]) + off, a1);
         }
         if (i < count) strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, emit_one_6(emit_cols + i * 6u));
         return;
     }
 
+    if (want_nt) {
+        const bool aligned_base = (dst_ptrs == nullptr) &&
+            ((reinterpret_cast<uintptr_t>(dst_base + off) & 63u) == 0u) &&
+            ((dst_stride & 63u) == 0u);
+        for (size_t i = 0u; i < count; ++i) {
+            const ColIdx* cs = emit_cols + i * deg;
+            Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
+                                                  strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
+                                      strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
+                                                  strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
+                                                              strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
+            if (deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
+            }
+            const size_t slot = (dst_indices != nullptr) ? static_cast<size_t>(dst_indices[i]) : i;
+            if (aligned_base) {
+                store_nt64(dst_base + slot * dst_stride + off, acc);
+            } else {
+                uint8_t* dst = (dst_ptrs != nullptr) ? static_cast<uint8_t*>(dst_ptrs[slot]) : (dst_base + slot * dst_stride);
+                store_nt_checked(dst + off, acc);
+            }
+        }
+        if (need_sfence) _mm_sfence();
+        return;
+    }
+
     for (size_t i = 0u; i < count; ++i) {
-        const ColIdx* cs = emit_cols + i * max_supp_deg;
+        const ColIdx* cs = emit_cols + i * deg;
         Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                                               strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
                                   strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
                                               strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
                                                           strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-        if (max_supp_deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
+        if (deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
             acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
         }
         const size_t slot = (dst_indices != nullptr) ? static_cast<size_t>(dst_indices[i]) : i;

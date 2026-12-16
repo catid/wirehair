@@ -403,10 +403,10 @@ inline void neon_affine_lut32(uint64_t mat, uint8_t* dst32) noexcept {
     vst1q_u8(dst32 + 16u, thi);
 }
 
-// OPT-05 / WH3-OPT-3: 2x output-block x 8-Q (128B) register-tiled vqtbl1q_u8 panel matvec:
-// 16 accum + 4 LUTs + 1 m0F + 3 temps = 24 caller-saved V-regs (0 Q-spills!).
+// OPT-05 / WH3-OPT-3 / S7-OPT-04: 2x output-block x 4-Q (64B) register-tiled vqtbl1q_u8 panel matvec:
+// 8 accum + 4 LUTs + 1 m0F + 3 temps = 16 caller-saved V-regs (0 Q-spills!).
 // When UseLut32 == false, builds each 32B LUT ONCE into an L1D-hot 1,024 B B_J=16 tile (8x -> 1x LUT builds!).
-// When UseLut32 == true, reads precomputed 32B LUTs directly (0 LUT builds, 0 stack tile!).
+// When UseLut32 == true, streams all in_blocks in a single pass reading precomputed 32B LUTs directly (0 LUT builds!).
 template <bool UseLut32>
 WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                                            const uint8_t* src_transposed,
@@ -415,9 +415,17 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                                            uint32_t out_blocks,
                                            uint32_t in_blocks,
                                            bool accumulate_dst) noexcept {
+    if (out_blocks == 0u) return;
+    if (in_blocks == 0u) {
+        if (!accumulate_dst) {
+            std::memset(dst_transposed, 0, static_cast<size_t>(out_blocks) * 512u);
+        }
+        return;
+    }
     const uint8x16_t m0F = vdupq_n_u8(0x0Fu);
     alignas(16) uint8_t lut_tile_raw[UseLut32 ? 32u : (2u * 16u * 32u)];
     uint8_t* lut_tile = neon_opaque_ptr(lut_tile_raw);
+    const uint32_t bj_step = UseLut32 ? in_blocks : 16u;
 
     uint32_t bi = 0u;
     for (; bi + 1u < out_blocks; bi += 2u) {
@@ -428,8 +436,8 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
         const uint8_t* lrow0 = UseLut32 ? (lut32 + static_cast<size_t>(bi) * in_blocks * 32u) : nullptr;
         const uint8_t* lrow1 = UseLut32 ? (lrow0 + static_cast<size_t>(in_blocks) * 32u) : nullptr;
 
-        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += 16u) {
-            const uint32_t jb = ((in_blocks - bj0) >= 16u) ? 16u : (in_blocks - bj0);
+        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += bj_step) {
+            const uint32_t jb = ((in_blocks - bj0) >= bj_step) ? bj_step : (in_blocks - bj0);
             const bool load_dst = accumulate_dst || (bj0 > 0u);
             if constexpr (!UseLut32) {
                 for (uint32_t j = 0u; j < jb; ++j) {
@@ -516,8 +524,8 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
         uint8_t* dst_blk = dst_transposed + static_cast<size_t>(bi) * 512u;
         const uint64_t* row_mats = gfni_blocks + static_cast<size_t>(bi) * in_blocks;
         const uint8_t* lrow = UseLut32 ? (lut32 + static_cast<size_t>(bi) * in_blocks * 32u) : nullptr;
-        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += 16u) {
-            const uint32_t jb = ((in_blocks - bj0) >= 16u) ? 16u : (in_blocks - bj0);
+        for (uint32_t bj0 = 0u; bj0 < in_blocks; bj0 += bj_step) {
+            const uint32_t jb = ((in_blocks - bj0) >= bj_step) ? bj_step : (in_blocks - bj0);
             const bool load_dst = accumulate_dst || (bj0 > 0u);
             if constexpr (!UseLut32) {
                 for (uint32_t j = 0u; j < jb; ++j) {
@@ -582,13 +590,37 @@ WH3_NEON_NOINLINE bool neon_panel_check_zero(const uint8_t* src_transposed,
                                              uint32_t in_blocks) noexcept {
     const uint8x16_t m0F = vdupq_n_u8(0x0Fu);
     const uint8x16_t vz = vdupq_n_u8(0u);
+    // S7-OPT-05: 512 B 16-cell LUT tile reused across all 4x128 B slices (4x -> 1x LUT builds!).
+    alignas(16) uint8_t lut_tile_raw[16u * 32u];
+    uint8_t* lut_tile = neon_opaque_ptr(lut_tile_raw);
     alignas(16) uint8_t cell32_raw[32];
     uint8_t* cell32 = neon_opaque_ptr(cell32_raw);
+    const uint32_t cached = (in_blocks <= 16u) ? in_blocks : 16u;
     for (uint32_t bi = 0u; bi < out_blocks; ++bi) {
         const uint64_t* row_mats = gfni_blocks + static_cast<size_t>(bi) * in_blocks;
+        for (uint32_t bj = 0u; bj < cached; ++bj) {
+            const uint64_t m = row_mats[bj];
+            if (m != 0u) neon_affine_lut32(m, lut_tile + static_cast<size_t>(bj) * 32u);
+        }
         for (size_t off_b = 0u; off_b < 512u; off_b += 128u) {
             uint8x16_t a0 = vz, a1 = vz, a2 = vz, a3 = vz, a4 = vz, a5 = vz, a6 = vz, a7 = vz;
-            for (uint32_t bj = 0u; bj < in_blocks; ++bj) {
+            for (uint32_t bj = 0u; bj < cached; ++bj) {
+                if (row_mats[bj] == 0u) continue;
+                const uint8_t* c_ptr = lut_tile + static_cast<size_t>(bj) * 32u;
+                const uint8x16_t tlo = vld1q_u8(c_ptr);
+                const uint8x16_t thi = vld1q_u8(c_ptr + 16u);
+                const uint8_t* sb = src_transposed + static_cast<size_t>(bj) * 512u + off_b;
+                auto step = [&](uint8x16_t& aa, size_t d) noexcept {
+                    const uint8x16_t v  = vld1q_u8(sb + d);
+                    const uint8x16_t lo = vandq_u8(v, m0F);
+                    const uint8x16_t hi = vshrq_n_u8(v, 4);
+                    aa = neon_xor128(aa, vqtbl1q_u8(tlo, lo));
+                    aa = neon_xor128(aa, vqtbl1q_u8(thi, hi));
+                };
+                step(a0, 0u);  step(a1, 16u); step(a2, 32u); step(a3, 48u);
+                step(a4, 64u); step(a5, 80u); step(a6, 96u); step(a7, 112u);
+            }
+            for (uint32_t bj = cached; bj < in_blocks; ++bj) {
                 const uint64_t m = row_mats[bj];
                 if (m == 0u) continue;
                 neon_affine_lut32(m, cell32);
@@ -654,36 +686,63 @@ inline Strip64 neon_gf64_xt_strip(Strip64 x) noexcept {
     };
 }
 
-// 8x8 byte transpose involution on 8 x uint8x8_t (D-registers).
-inline void neon_transpose_8x8_bytes(uint8x8_t& r0, uint8x8_t& r1, uint8x8_t& r2, uint8x8_t& r3,
-                                     uint8x8_t& r4, uint8x8_t& r5, uint8x8_t& r6, uint8x8_t& r7) noexcept {
-    const uint8x8_t t0 = vtrn1_u8(r0, r1), t1 = vtrn2_u8(r0, r1);
-    const uint8x8_t t2 = vtrn1_u8(r2, r3), t3 = vtrn2_u8(r2, r3);
-    const uint8x8_t t4 = vtrn1_u8(r4, r5), t5 = vtrn2_u8(r4, r5);
-    const uint8x8_t t6 = vtrn1_u8(r6, r7), t7 = vtrn2_u8(r6, r7);
+// S7-OPT-01: 3-stage 128-bit UZP1/UZP2 .16b forward 8x8 byte transpose (12 UZP + 4 high-extracts = 16 ops).
+// Transforms Strip64 (8 lanes x 8 bytes) into byte-sliced x0..x7 (byte k of all 8 lanes in xk).
+inline void neon_transpose_strip64_to_8d(Strip64 a,
+                                         uint8x8_t& x0, uint8x8_t& x1, uint8x8_t& x2, uint8x8_t& x3,
+                                         uint8x8_t& x4, uint8x8_t& x5, uint8x8_t& x6, uint8x8_t& x7) noexcept {
+    const uint8x16_t a0 = vuzp1q_u8(a.v0, a.v1), a1 = vuzp2q_u8(a.v0, a.v1);
+    const uint8x16_t a2 = vuzp1q_u8(a.v2, a.v3), a3 = vuzp2q_u8(a.v2, a.v3);
 
-    const uint8x8_t u0 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(t0), vreinterpret_u16_u8(t2)));
-    const uint8x8_t u2 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(t0), vreinterpret_u16_u8(t2)));
-    const uint8x8_t u1 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(t1), vreinterpret_u16_u8(t3)));
-    const uint8x8_t u3 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(t1), vreinterpret_u16_u8(t3)));
-    const uint8x8_t u4 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(t4), vreinterpret_u16_u8(t6)));
-    const uint8x8_t u6 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(t4), vreinterpret_u16_u8(t6)));
-    const uint8x8_t u5 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(t5), vreinterpret_u16_u8(t7)));
-    const uint8x8_t u7 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(t5), vreinterpret_u16_u8(t7)));
+    const uint8x16_t b0 = vuzp1q_u8(a0, a2), b1 = vuzp2q_u8(a0, a2);
+    const uint8x16_t b2 = vuzp1q_u8(a1, a3), b3 = vuzp2q_u8(a1, a3);
 
-    r0 = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(u0), vreinterpret_u32_u8(u4)));
-    r4 = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(u0), vreinterpret_u32_u8(u4)));
-    r1 = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(u1), vreinterpret_u32_u8(u5)));
-    r5 = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(u1), vreinterpret_u32_u8(u5)));
-    r2 = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(u2), vreinterpret_u32_u8(u6)));
-    r6 = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(u2), vreinterpret_u32_u8(u6)));
-    r3 = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(u3), vreinterpret_u32_u8(u7)));
-    r7 = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(u3), vreinterpret_u32_u8(u7)));
+    const uint8x16_t c0 = vuzp1q_u8(b0, b2);  // bytes 0 | bytes 1
+    const uint8x16_t c1 = vuzp2q_u8(b0, b2);  // bytes 4 | bytes 5
+    const uint8x16_t c2 = vuzp1q_u8(b1, b3);  // bytes 2 | bytes 3
+    const uint8x16_t c3 = vuzp2q_u8(b1, b3);  // bytes 6 | bytes 7
+
+    x0 = vget_low_u8(c0); x1 = vget_high_u8(c0);
+    x2 = vget_low_u8(c2); x3 = vget_high_u8(c2);
+    x4 = vget_low_u8(c1); x5 = vget_high_u8(c1);
+    x6 = vget_low_u8(c3); x7 = vget_high_u8(c3);
+#if defined(__GNUC__) || defined(__clang__)
+    // Complete transpose before Pass 1 pmull so generic armv8-a+simd frees c0..c3 Q-regs (0 Q-spills).
+    __asm__("" : "+w"(x0), "+w"(x1), "+w"(x2), "+w"(x3), "+w"(x4), "+w"(x5), "+w"(x6), "+w"(x7));
+#endif
 }
 
-// OPT-10: Baseline ARMv8.0-A 57-PMULL (4+4 Karatsuba) byte-sliced GF(2^64) mod 0x1B!
+// S7-OPT-01: 3-stage 128-bit ZIP1/ZIP2 (.16b/.8h/.4s) inverse 8x8 byte transpose (4 combine + 12 ZIP = 16 ops).
+// Transforms byte-sliced r0..r7 back into Strip64 (8 lanes x 8 bytes).
+inline Strip64 neon_transpose_8d_to_strip64(uint8x8_t r0, uint8x8_t r1, uint8x8_t r2, uint8x8_t r3,
+                                            uint8x8_t r4, uint8x8_t r5, uint8x8_t r6, uint8x8_t r7) noexcept {
+    const uint8x16_t q0 = vcombine_u8(r0, r4);
+    const uint8x16_t q1 = vcombine_u8(r1, r5);
+    const uint8x16_t q2 = vcombine_u8(r2, r6);
+    const uint8x16_t q3 = vcombine_u8(r3, r7);
+
+    const uint16x8_t s0 = vreinterpretq_u16_u8(vzip1q_u8(q0, q1));  // L0..7[0,1]
+    const uint16x8_t s1 = vreinterpretq_u16_u8(vzip2q_u8(q0, q1));  // L0..7[4,5]
+    const uint16x8_t s2 = vreinterpretq_u16_u8(vzip1q_u8(q2, q3));  // L0..7[2,3]
+    const uint16x8_t s3 = vreinterpretq_u16_u8(vzip2q_u8(q2, q3));  // L0..7[6,7]
+
+    const uint32x4_t t0 = vreinterpretq_u32_u16(vzip1q_u16(s0, s2));  // L0..3[0..3]
+    const uint32x4_t t1 = vreinterpretq_u32_u16(vzip2q_u16(s0, s2));  // L4..7[0..3]
+    const uint32x4_t t2 = vreinterpretq_u32_u16(vzip1q_u16(s1, s3));  // L0..3[4..7]
+    const uint32x4_t t3 = vreinterpretq_u32_u16(vzip2q_u16(s1, s3));  // L4..7[4..7]
+
+    return {
+        vreinterpretq_u8_u32(vzip1q_u32(t0, t2)),
+        vreinterpretq_u8_u32(vzip2q_u32(t0, t2)),
+        vreinterpretq_u8_u32(vzip1q_u32(t1, t3)),
+        vreinterpretq_u8_u32(vzip2q_u32(t1, t3))
+    };
+}
+
+// OPT-10 / S7-OPT-01: Baseline ARMv8.0-A 57-PMULL (4+4 Karatsuba) byte-sliced GF(2^64) mod 0x1B!
 // Uses ONLY mandatory 8-bit `vmull_p8` (`PMULL .8H`), ZERO Crypto 64-bit `pmull .1q/.2d`,
-// <= 22 caller-saved V-regs -> 0 Q-spills across all ARM64 targets (ELF + Mach-O, O2 + O3)!
+// 3-stage 128-bit UZP/ZIP transpose (32 vs 56 ops), and D = L_hi ^ H_lo Karatsuba state reuse
+// (12 vs 16 live accum D-regs across Pass 3, -4 XORs, 0 Q-spills across all 12 ARM64 targets!).
 WH3_NEON_ALWAYS_INLINE void neon_mul4_bytes(poly8x8_t a0, poly8x8_t a1, poly8x8_t a2, poly8x8_t a3,
                                             poly8x8_t vC, uint8x8_t out[8]) noexcept {
     const poly8x8_t c0 = vdup_lane_p8(vC, 0);
@@ -715,59 +774,66 @@ WH3_NEON_ALWAYS_INLINE void neon_mul4_bytes(poly8x8_t a0, poly8x8_t a1, poly8x8_
     du = vreinterpretq_u16_p16(vmull_p8(a3, c3));
     out[6] = neon_xor8(prev_hi, vmovn_u16(du));
     out[7] = vshrn_n_u16(du, 8);
+#if defined(__GNUC__) || defined(__clang__)
+    // Narrow out[0] and out[7] to 64-bit D-regs immediately so generic armv8-a+simd never keeps
+    // 128-bit vmull_p8 Q-reg results live across subsequent Karatsuba passes (0 Q-spills).
+    __asm__("" : "+w"(out[0]), "+w"(out[7]));
+#endif
 }
 
 WH3_NEON_NOINLINE Strip64 neon_gf64_mul_strip(Strip64 a, uint64_t b) noexcept {
-    uint8x8_t x0 = vget_low_u8(a.v0), x1 = vget_high_u8(a.v0);
-    uint8x8_t x2 = vget_low_u8(a.v1), x3 = vget_high_u8(a.v1);
-    uint8x8_t x4 = vget_low_u8(a.v2), x5 = vget_high_u8(a.v2);
-    uint8x8_t x6 = vget_low_u8(a.v3), x7 = vget_high_u8(a.v3);
-    neon_transpose_8x8_bytes(x0, x1, x2, x3, x4, x5, x6, x7);
+    uint8x8_t x0, x1, x2, x3, x4, x5, x6, x7;
+    neon_transpose_strip64_to_8d(a, x0, x1, x2, x3, x4, x5, x6, x7);
 
     const uint32_t b_lo32 = static_cast<uint32_t>(b);
     const uint32_t b_hi32 = static_cast<uint32_t>(b >> 32u);
     const uint32_t b_sm32 = b_lo32 ^ b_hi32;
 
     uint8x8_t R[8];
+    uint8x8_t D[4];
     uint8x8_t U[8];
 
-    // Pass 1: L = X_lo * B_lo (16 vmull_p8)
-    neon_mul4_bytes(vreinterpret_p8_u8(x0), vreinterpret_p8_u8(x1),
-                    vreinterpret_p8_u8(x2), vreinterpret_p8_u8(x3),
-                    vreinterpret_p8_u64(vcreate_u64(static_cast<uint64_t>(b_lo32))), R);
-    U[0] = R[4]; U[1] = R[5]; U[2] = R[6]; U[3] = R[7];
-    R[4] = neon_xor8(R[4], R[0]); R[5] = neon_xor8(R[5], R[1]);
-    R[6] = neon_xor8(R[6], R[2]); R[7] = neon_xor8(R[7], R[3]);
+    // Pass 1: L = X_lo * B_lo (16 vmull_p8); keep R[0..3] = L_lo and D[0..3] = L_hi.
+    {
+        uint8x8_t L[8];
+        neon_mul4_bytes(vreinterpret_p8_u8(x0), vreinterpret_p8_u8(x1),
+                        vreinterpret_p8_u8(x2), vreinterpret_p8_u8(x3),
+                        vreinterpret_p8_u64(vcreate_u64(static_cast<uint64_t>(b_lo32))), L);
+        R[0] = L[0]; R[1] = L[1]; R[2] = L[2]; R[3] = L[3];
+        D[0] = L[4]; D[1] = L[5]; D[2] = L[6]; D[3] = L[7];
+    }
 
-    // Form X_sum in place in x0..x3 (frees X_lo immediately)
+    // Form X_sum in place in x0..x3 (frees X_lo immediately).
     x0 = neon_xor8(x0, x4); x1 = neon_xor8(x1, x5);
     x2 = neon_xor8(x2, x6); x3 = neon_xor8(x3, x7);
 
-    // Pass 2: H = X_hi * B_hi (16 vmull_p8; x4..x7 die here!)
+    // Pass 2: H = X_hi * B_hi (16 vmull_p8; x4..x7 die here!).
+    // D = L_hi ^ H_lo, U[4..7] = H_hi -> only 12 accum D-regs live into Pass 3.
     {
         uint8x8_t H[8];
         neon_mul4_bytes(vreinterpret_p8_u8(x4), vreinterpret_p8_u8(x5),
                         vreinterpret_p8_u8(x6), vreinterpret_p8_u8(x7),
                         vreinterpret_p8_u64(vcreate_u64(static_cast<uint64_t>(b_hi32))), H);
-        R[4] = neon_xor8(R[4], H[0]); R[5] = neon_xor8(R[5], H[1]);
-        R[6] = neon_xor8(R[6], H[2]); R[7] = neon_xor8(R[7], H[3]);
-        U[0] = neon_xor8(neon_xor8(U[0], H[0]), H[4]);
-        U[1] = neon_xor8(neon_xor8(U[1], H[1]), H[5]);
-        U[2] = neon_xor8(neon_xor8(U[2], H[2]), H[6]);
-        U[3] = neon_xor8(neon_xor8(U[3], H[3]), H[7]);
+        D[0] = neon_xor8(D[0], H[0]); D[1] = neon_xor8(D[1], H[1]);
+        D[2] = neon_xor8(D[2], H[2]); D[3] = neon_xor8(D[3], H[3]);
         U[4] = H[4]; U[5] = H[5]; U[6] = H[6]; U[7] = H[7];
     }
 
-    // Pass 3: S = X_sum * B_sum (16 vmull_p8; x0..x3 die here!)
+    // Pass 3: S = X_sum * B_sum (16 vmull_p8; x0..x3 die here!).
+    // R[4..7] = R[0..3] ^ D ^ S_lo, U[0..3] = U[4..7] ^ D ^ S_hi.
     {
         uint8x8_t S[8];
         neon_mul4_bytes(vreinterpret_p8_u8(x0), vreinterpret_p8_u8(x1),
                         vreinterpret_p8_u8(x2), vreinterpret_p8_u8(x3),
                         vreinterpret_p8_u64(vcreate_u64(static_cast<uint64_t>(b_sm32))), S);
-        R[4] = neon_xor8(R[4], S[0]); R[5] = neon_xor8(R[5], S[1]);
-        R[6] = neon_xor8(R[6], S[2]); R[7] = neon_xor8(R[7], S[3]);
-        U[0] = neon_xor8(U[0], S[4]); U[1] = neon_xor8(U[1], S[5]);
-        U[2] = neon_xor8(U[2], S[6]); U[3] = neon_xor8(U[3], S[7]);
+        R[4] = neon_xor8(neon_xor8(R[0], D[0]), S[0]);
+        R[5] = neon_xor8(neon_xor8(R[1], D[1]), S[1]);
+        R[6] = neon_xor8(neon_xor8(R[2], D[2]), S[2]);
+        R[7] = neon_xor8(neon_xor8(R[3], D[3]), S[3]);
+        U[0] = neon_xor8(neon_xor8(U[4], D[0]), S[4]);
+        U[1] = neon_xor8(neon_xor8(U[5], D[1]), S[5]);
+        U[2] = neon_xor8(neon_xor8(U[6], D[2]), S[6]);
+        U[3] = neon_xor8(neon_xor8(U[7], D[3]), S[7]);
     }
 
     // Pass 4: Fold U[0..7] = P[8..15] mod x^64 + 0x1B (9 vmull_p8 -> 57 total!)
@@ -785,11 +851,7 @@ WH3_NEON_NOINLINE Strip64 neon_gf64_mul_strip(Strip64 a, uint64_t b) noexcept {
         R[0] = neon_xor8(R[0], vmovn_u16(red2));
     }
 
-    neon_transpose_8x8_bytes(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7]);
-    return {
-        vcombine_u8(R[0], R[1]), vcombine_u8(R[2], R[3]),
-        vcombine_u8(R[4], R[5]), vcombine_u8(R[6], R[7])
-    };
+    return neon_transpose_8d_to_strip64(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7]);
 }
 
 void neon_gf64_mul_64(uint8_t* dst64, const uint8_t* src64, uint64_t b) noexcept {
@@ -916,6 +978,18 @@ void neon_sample_pc_support_retry0_impl(uint64_t sup_k0, uint64_t sup_k1,
                                         ColIdx* out_supp,
                                         uint32_t* out_reject_indices,
                                         size_t* out_reject_count) noexcept {
+    if (rule == nullptr ||
+        rule->draw_w == 0u || rule->draw_w > 24u ||
+        rule->max_supp_deg == 0u || rule->max_supp_deg > 6u ||
+        5u + rule->max_supp_deg * rule->draw_w > 128u ||
+        rule->d0_a > rule->a || rule->d0_p > rule->p || rule->d0_a + rule->d0_p > rule->max_supp_deg ||
+        rule->d1_a > rule->a || rule->d1_p > rule->p || rule->d1_a + rule->d1_p > rule->max_supp_deg ||
+        rule->d2_a > rule->a || rule->d2_a > rule->max_supp_deg) {
+        WH3_NEON_SCALAR_TAIL
+        for (size_t i = 0u; i < count; ++i) out_reject_indices[i] = static_cast<uint32_t>(i);
+        *out_reject_count = count;
+        return;
+    }
     const uint32_t a = rule->a;
     const uint32_t p = rule->p;
     const uint32_t draw_w = rule->draw_w;
@@ -1200,7 +1274,12 @@ WH3_NEON_NOINLINE void neon_symbolic_f_and_h_fast(const Wh3SparseStripPlanT<ColI
             }
         }
         SlabOps::store(hdst, acc);
-        if (w0 == 0u) hrow[u_words + (m_idx >> 6u)] = uint64_t{1u} << (m_idx & 63u);
+        if (w0 == 0u && row_words > u_words) {
+            WH3_NEON_SCALAR_TAIL
+            for (uint32_t w = u_words; w < row_words; ++w) hrow[w] = 0u;
+            const uint32_t diag_w = u_words + (m_idx >> 6u);
+            if (diag_w < row_words) hrow[diag_w] = uint64_t{1u} << (m_idx & 63u);
+        }
     }
 }
 
@@ -1249,7 +1328,12 @@ WH3_NEON_NOINLINE void neon_symbolic_f_and_h_general(const Wh3SparseStripPlanT<C
                 neon_xor_u64_words(hdst, F_slab + static_cast<size_t>(rcols[t]) * sw, sw);
             }
         }
-        if (w0 == 0u) hrow[u_words + (m_idx >> 6u)] = uint64_t{1u} << (m_idx & 63u);
+        if (w0 == 0u && row_words > u_words) {
+            WH3_NEON_SCALAR_TAIL
+            for (uint32_t w = u_words; w < row_words; ++w) hrow[w] = 0u;
+            const uint32_t diag_w = u_words + (m_idx >> 6u);
+            if (diag_w < row_words) hrow[diag_w] = uint64_t{1u} << (m_idx & 63u);
+        }
     }
 }
 
@@ -1287,6 +1371,7 @@ void neon_symbolic_f_and_h_u32(const Wh3SparseStripPlanU32* plan, uint64_t* F_sl
 uint32_t neon_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_entries,
                         uint8_t* is_piv, uint16_t* piv_cols, uint32_t q, uint32_t u,
                         uint32_t row_words) noexcept {
+    if (is_piv != nullptr && u > 0u) std::memset(is_piv, 0, u);
     if (q == 0u || u == 0u || tbl_max_entries < 2u || m4ri_tbl == nullptr) return 0u;
     uint32_t max_k = 1u;
     if (tbl_max_entries >= 256u && q >= 512u) max_k = 8u;
@@ -1298,13 +1383,14 @@ uint32_t neon_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
     else if (tbl_max_entries >= 4u)  max_k = 2u;
 
     uint32_t rank_r = 0u, col = 0u;
-    uint32_t first_free_word = (u + 63u) / 64u;
 
     while (col < u && rank_r < q) {
         uint32_t blk_cols[8];
         uint32_t blk_cnt = 0u;
         const uint32_t blk_row_start = rank_r;
-        uint32_t w_start = (first_free_word < (col >> 6u)) ? first_free_word : (col >> 6u);
+        // S6-OPT-04: All entries strictly left of col are zero in rows >= rank_r,
+        // so words < (col >> 6) are unaffected by pivoting/elimination in this block.
+        const uint32_t w_start = col >> 6u;
 
         while (col < u && rank_r < q && blk_cnt < max_k) {
             const uint32_t cw = col >> 6u;
@@ -1360,10 +1446,6 @@ uint32_t neon_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
                 }
             }
             if (piv == q) {
-                if (cw < first_free_word) {
-                    first_free_word = cw;
-                    if (first_free_word < w_start) w_start = first_free_word;
-                }
                 ++col;
                 continue;
             }
@@ -2205,8 +2287,15 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                               const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
                               uint8_t* d_stripe, uint8_t* w_buf,
                               uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (strip_len > 64u || (strip_len & 7u) != 0u) return false;
     const uint32_t p0 = plan->p0, u = plan->u, q = plan->q, h = plan->h, h2_blk = plan->h2_blk;
     const bool reidx = (plan->reindexed_d_stripe != 0u);
+    uint8_t* const d_piv_base = d_stripe + static_cast<size_t>(p0) * 64u;
+    // P2-OPT-03 (S6-OPT-01): Write transposed W directly into d_stripe[p0..p0+r_blk*8)
+    // whenever reindexed and either rank_r is 8-row aligned or caller aliased w_buf == d_piv_base.
+    const bool direct_w = reidx && (w_buf == d_piv_base || (plan->rank_r & 7u) == 0u);
+    uint8_t* const w_dst = direct_w ? d_piv_base : w_buf;
+    const bool w_overlaps_x = direct_w && ((plan->rank_r & 7u) != 0u);
 
     const bool use_composed_rhs =
         (plan->composed_Z_panels != nullptr && plan->q_chk == 0u &&
@@ -2225,7 +2314,7 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             neon_transpose_8x64_inline(dp);
         }
         if (plan->r_blk > 0u) {
-            neon_panel_matvec_impl(w_buf, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+            neon_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
         }
         neon_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
         neon_transpose_8x64_blocks(ab_buf, h2_blk);
@@ -2284,11 +2373,11 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                 }
             }
             if (plan->r_blk > 0u) {
-                neon_panel_matvec_impl(w_buf, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
+                neon_panel_matvec_impl(w_dst, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
             }
         }
 
-        if (plan->r_blk > 0u) neon_panel_matvec_impl(ab_buf, w_buf, plan->U_p_panels, h2_blk, plan->r_blk, true);
+        if (plan->r_blk > 0u) neon_panel_matvec_impl(ab_buf, w_dst, plan->U_p_panels, h2_blk, plan->r_blk, true);
         neon_transpose_8x64_blocks(ab_buf, h2_blk);
     }
 
@@ -2300,7 +2389,7 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         strip64_storeu(rh_buf + static_cast<size_t>(r) * 64u, strip64_xor(ra, neon_gf64_xt_strip(rb)));
     }
 
-    uint8_t* x_out_buf = reidx ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
+    uint8_t* x_out_buf = (reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
     uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
     if (!neon_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                             plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
@@ -2310,19 +2399,22 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 
     if (plan->rank_r > 0u) {
         if (plan->free_f > 0u) {
-            neon_panel_matvec_impl(w_buf, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+            neon_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
         }
-        neon_transpose_8x64_blocks(w_buf, plan->r_blk);
+        neon_transpose_8x64_blocks(w_dst, plan->r_blk);
     }
 
     if (reidx) {
-        if (plan->rank_r > 0u) {
-            neon_copy_strips_64(d_stripe + static_cast<size_t>(p0) * 64u, w_buf, plan->rank_r);
+        if (!direct_w && plan->rank_r > 0u) {
+            neon_copy_strips_64(d_piv_base, w_buf, plan->rank_r);
+        }
+        if (w_overlaps_x && plan->free_f > 0u) {
+            neon_copy_strips_64(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u, if_buf, plan->free_f);
         }
     } else {
         for (uint32_t i = 0u; i < plan->rank_r; ++i) {
             strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
-                           strip64_loadu(w_buf + static_cast<size_t>(i) * 64u));
+                           strip64_loadu(w_dst + static_cast<size_t>(i) * 64u));
         }
         for (uint32_t c = 0u; c < plan->free_f; ++c) {
             strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
@@ -2349,7 +2441,9 @@ template <typename ColIdx>
 void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, const uint32_t* dst_indices,
                               size_t count, uint32_t max_supp_deg, void* const* dst_ptrs,
                               uint8_t* dst_base, size_t dst_stride, size_t off, size_t strip_len) noexcept {
-    if (strip_len == 64u && max_supp_deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr) {
+    // P2-OPT-05: Strip high flag bits (WH3_EMIT_FLAG_STREAM_NT); baseline ARMv8.0-A uses normal stores.
+    const uint32_t deg = max_supp_deg & 0xFFu;
+    if (strip_len == 64u && deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr) {
         size_t i = 0u;
         for (; i + 1u < count; i += 2u) {
             const ColIdx* c0 = emit_cols + i * 5u;
@@ -2379,7 +2473,7 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
         return;
     }
 
-    if (strip_len == 64u && max_supp_deg == 6u && dst_ptrs != nullptr && dst_indices == nullptr) {
+    if (strip_len == 64u && deg == 6u && dst_ptrs != nullptr && dst_indices == nullptr) {
         auto emit_one_6 = [&](const ColIdx* cs) noexcept -> Strip64 {
             Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                                                   strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
@@ -2401,13 +2495,13 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
     }
 
     for (size_t i = 0u; i < count; ++i) {
-        const ColIdx* cs = emit_cols + i * max_supp_deg;
+        const ColIdx* cs = emit_cols + i * deg;
         Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                                               strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
                                   strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
                                               strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
                                                           strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-        if (max_supp_deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
+        if (deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
             acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
         }
         const size_t slot = (dst_indices != nullptr) ? static_cast<size_t>(dst_indices[i]) : i;
