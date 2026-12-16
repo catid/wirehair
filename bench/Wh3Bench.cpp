@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -105,6 +107,142 @@ struct AlignedBuf {
     AlignedBuf& operator=(const AlignedBuf&) = delete;
 };
 
+enum class PinPolicy : uint8_t {
+    Auto           = 0u,
+    IntraCcdFirst  = 1u,
+    CrossCcdStride = 2u,
+};
+
+inline const char* pin_policy_name(PinPolicy p) noexcept {
+    switch (p) {
+        case PinPolicy::IntraCcdFirst:  return "INTRA_CCD";
+        case PinPolicy::CrossCcdStride: return "XCCD";
+        default:                        return "AUTO";
+    }
+}
+
+inline PinPolicy effective_pin_policy(PinPolicy requested, uint32_t /*n_threads*/, uint32_t K) noexcept {
+    if (requested != PinPolicy::Auto) return requested;
+    // WH3-OPT-MT1: keep small working sets (K <= 4096, <= 5.8 MiB @ S=1408) L3-local on the caller's CCD
+    // across both 8T and 63T (where effective_strip_workers wakes <= 11 workers on 22 strips);
+    // stride 1 physical core/CCD first across all CCDs when K >= 16384 so large working sets use
+    // aggregate multi-CCD L3 (256 MiB on 8-CCD Zen 5) instead of thrashing 32 MiB!
+    if (K <= 4096u) {
+        return PinPolicy::IntraCcdFirst;
+    }
+    return PinPolicy::CrossCcdStride;
+}
+
+#if defined(__linux__)
+inline bool read_first_cpu_id_from_sysfs(const char* path, int* out_id) noexcept {
+    FILE* fp = std::fopen(path, "r");
+    if (!fp) return false;
+    int val = -1;
+    const int rc = std::fscanf(fp, "%d", &val);
+    std::fclose(fp);
+    if (rc == 1 && val >= 0) {
+        *out_id = val;
+        return true;
+    }
+    return false;
+}
+
+inline std::vector<int> build_pinned_cpu_order(const cpu_set_t& avail, PinPolicy policy) {
+    std::vector<int> allowed;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &avail)) allowed.push_back(c);
+    }
+    if (allowed.size() <= 1u) return allowed;
+
+    // Group physical primary cores vs SMT siblings by L3/CCD ID (first CPU in shared_cpu_list).
+    std::map<int, std::vector<int>> ccd_primary;
+    std::map<int, std::vector<int>> ccd_smt;
+    std::map<int, bool> seen_core;
+    int first_ccd = -1;
+
+    for (int c : allowed) {
+        int core_id = c;
+        char core_path[128];
+        std::snprintf(core_path, sizeof(core_path),
+                      "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+        (void)read_first_cpu_id_from_sysfs(core_path, &core_id);
+
+        int ccd_id = 0;
+        char l3_path[128];
+        std::snprintf(l3_path, sizeof(l3_path),
+                      "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", c);
+        if (!read_first_cpu_id_from_sysfs(l3_path, &ccd_id)) {
+            char pkg_path[128];
+            std::snprintf(pkg_path, sizeof(pkg_path),
+                          "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", c);
+            if (!read_first_cpu_id_from_sysfs(pkg_path, &ccd_id)) {
+                ccd_id = 0;
+            }
+        }
+        if (first_ccd < 0) first_ccd = ccd_id;
+
+        if (!seen_core[core_id]) {
+            seen_core[core_id] = true;
+            ccd_primary[ccd_id].push_back(c);
+        } else {
+            ccd_smt[ccd_id].push_back(c);
+        }
+    }
+
+    // Order CCD keys starting from the caller's first allowed CCD, then ascending.
+    std::vector<int> ccd_keys;
+    if (first_ccd >= 0 && (ccd_primary.count(first_ccd) || ccd_smt.count(first_ccd))) {
+        ccd_keys.push_back(first_ccd);
+    }
+    for (const auto& kv : ccd_primary) {
+        if (kv.first != first_ccd) ccd_keys.push_back(kv.first);
+    }
+    for (const auto& kv : ccd_smt) {
+        if (kv.first != first_ccd && !ccd_primary.count(kv.first)) ccd_keys.push_back(kv.first);
+    }
+
+    std::vector<int> order;
+    order.reserve(allowed.size());
+    if (policy == PinPolicy::CrossCcdStride) {
+        // Round-robin 1 physical core per CCD across all CCDs first, then SMT siblings round-robin.
+        auto emit_rr = [&](std::map<int, std::vector<int>>& groups) {
+            size_t max_len = 0u;
+            for (int k : ccd_keys) {
+                const auto it = groups.find(k);
+                if (it != groups.end() && it->second.size() > max_len) {
+                    max_len = it->second.size();
+                }
+            }
+            for (size_t idx = 0u; idx < max_len; ++idx) {
+                for (int k : ccd_keys) {
+                    const auto it = groups.find(k);
+                    if (it != groups.end() && idx < it->second.size()) {
+                        order.push_back(it->second[idx]);
+                    }
+                }
+            }
+        };
+        emit_rr(ccd_primary);
+        emit_rr(ccd_smt);
+    } else {
+        // Intra-CCD first: pack primary physical cores of CCD 0, then CCD 1, ..., then SMT siblings.
+        for (int k : ccd_keys) {
+            const auto it = ccd_primary.find(k);
+            if (it != ccd_primary.end()) {
+                order.insert(order.end(), it->second.begin(), it->second.end());
+            }
+        }
+        for (int k : ccd_keys) {
+            const auto it = ccd_smt.find(k);
+            if (it != ccd_smt.end()) {
+                order.insert(order.end(), it->second.begin(), it->second.end());
+            }
+        }
+    }
+    return order;
+}
+#endif
+
 struct PersistentPool {
     static constexpr uint32_t kRingSize = 64u;
     static constexpr uint32_t kRingMask = kRingSize - 1u;
@@ -120,23 +258,27 @@ struct PersistentPool {
     };
 
     uint32_t                  n_workers;
+    PinPolicy                 policy;
     std::vector<std::thread>  threads;
     std::atomic<uint64_t>     epoch{0};
     std::atomic<bool>         stop{false};
     uint64_t                  retired_epoch = 0;
     CmdSlot                   ring[kRingSize]{};
+#if defined(__linux__)
+    cpu_set_t                 saved_affinity{};
+    bool                      has_saved_affinity = false;
+#endif
 
-    explicit PersistentPool(uint32_t nw) : n_workers(nw) {
+    explicit PersistentPool(uint32_t nw, PinPolicy pin_pol = PinPolicy::IntraCcdFirst)
+        : n_workers(nw), policy(pin_pol) {
         if (nw <= 1u) return;
 
         std::vector<int> pin_cpus;
 #if defined(__linux__)
-        cpu_set_t avail;
-        CPU_ZERO(&avail);
-        if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
-            for (int c = 0; c < CPU_SETSIZE; ++c) {
-                if (CPU_ISSET(c, &avail)) pin_cpus.push_back(c);
-            }
+        CPU_ZERO(&saved_affinity);
+        if (sched_getaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0) {
+            has_saved_affinity = true;
+            pin_cpus = build_pinned_cpu_order(saved_affinity, pin_pol);
         }
         if (pin_cpus.size() >= nw) {
             cpu_set_t self_set;
@@ -208,6 +350,11 @@ struct PersistentPool {
             epoch.fetch_add(1u, std::memory_order_release);
             for (auto& t : threads) t.join();
         }
+#if defined(__linux__)
+        if (has_saved_affinity) {
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
+        }
+#endif
     }
 
     static void cb(void* vself, uint32_t task_count, WirehairV3TaskFn fn, void* tctx) {
@@ -305,6 +452,7 @@ void emit_batch_chunked(
 struct CellResult {
     const char* regime_name     = "Pc16";
     const char* isa_name        = "SCALAR";
+    const char* pin_name        = "1T";
     uint32_t    K               = 0u;
     uint32_t    S               = 0u;
     uint32_t    loss_pct        = 0u;
@@ -319,6 +467,12 @@ struct CellResult {
     double      v2_dec_gbs      = 0.0;
     double      v1_enc_gbs      = 0.0;
     double      v1_dec_gbs      = 0.0;
+    double      cold_init_ms    = 0.0;
+    double      warm_prep_ms    = 0.0;
+    double      emit_rep_ms     = 0.0;
+    double      dec_init_ms     = 0.0;
+    double      dec_ingest_ms   = 0.0;
+    double      dec_solve_ms    = 0.0;
     uint64_t    enc_arena_bytes = 0ULL;
     uint64_t    dec_arena_bytes = 0ULL;
     double      enc_ram_ratio   = 0.0;
@@ -336,7 +490,7 @@ CellResult bench_cell(
     WirehairV3IsaOverride isa_ov,
     bool with_v12)
 {
-    static constexpr uint32_t kMaxExtraRepairs = 32u;
+    static constexpr uint32_t kMaxExtraRepairs = 16u;
     const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
     AlignedBuf msg(static_cast<size_t>(msg_bytes));
     AlignedBuf out(static_cast<size_t>(msg_bytes));
@@ -420,6 +574,7 @@ CellResult bench_cell(
                    : ((K >= 262144u || msg_bytes >= (64ULL << 20)) ? 5
                    : ((K >= 16384u) ? 9 : 19));
     std::vector<double> v3_cold_enc, v3_warm_enc, v3_warm_prep, v3_emit, v3_try_dec, v3_full_dec;
+    std::vector<double> v3_cold_init_ms, v3_warm_prep_ms, v3_emit_rep_ms, v3_dec_init_ms, v3_dec_ingest_ms, v3_dec_solve_ms;
     uint32_t last_extra_v3 = 0u;
 
     for (int it = 0; it < reps; ++it) {
@@ -428,9 +583,11 @@ CellResult bench_cell(
         WirehairV3Encoder* c_enc = nullptr;
         require_v3(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &c_enc),
                    "encoder_init(cold)", K);
+        auto tc_init = std::chrono::steady_clock::now();
         emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         auto tc1 = std::chrono::steady_clock::now();
         v3_cold_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tc1 - tc0).count());
+        v3_cold_init_ms.push_back(std::chrono::duration<double, std::milli>(tc_init - tc0).count());
         enc = c_enc;
 
         // (b) Warm reusable-plan `encode_block` + `emit_repair_batch(n_rep_emit)`
@@ -442,6 +599,8 @@ CellResult bench_cell(
         const double sec_prep = std::chrono::duration<double>(tw_prep - tw0).count();
         v3_warm_prep.push_back((static_cast<double>(msg_bytes) / 1e9) / (sec_prep > 1e-9 ? sec_prep : 1e-9));
         v3_warm_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tw1 - tw0).count());
+        v3_warm_prep_ms.push_back(sec_prep * 1e3);
+        v3_emit_rep_ms.push_back(std::chrono::duration<double, std::milli>(tw1 - tw_prep).count());
 
         // (c) `EmitBatch` (`emit_repair_batch` across `min(K, 4096)` repairs)
         auto te0 = std::chrono::steady_clock::now();
@@ -457,6 +616,7 @@ CellResult bench_cell(
         WirehairV3Decoder* dec = nullptr;
         require_v3(wirehair_v3_decoder_init(&desc, &dopts, darena.ptr, darena.len, &dec),
                    "decoder_init", K);
+        auto td_init = std::chrono::steady_clock::now();
         for (uint32_t i = 0; i < K; ++i) {
             uint32_t sl = 0u, cap = 0u;
             void* p = nullptr;
@@ -492,6 +652,9 @@ CellResult bench_cell(
         const double sec_full = std::chrono::duration<double>(td1 - td0).count();
         v3_try_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / (sec_try > 1e-9 ? sec_try : 1e-9));
         v3_full_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / sec_full);
+        v3_dec_init_ms.push_back(std::chrono::duration<double, std::milli>(td_init - td0).count());
+        v3_dec_ingest_ms.push_back(std::chrono::duration<double, std::milli>(td_solve0 - td_init).count());
+        v3_dec_solve_ms.push_back(sec_try * 1e3);
 
         if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
             std::fprintf(stderr, "FATAL: V3 decode payload mismatch at K=%u it=%d!\n", K, it);
@@ -634,6 +797,7 @@ CellResult bench_cell(
     res.regime_name     = (ereq.regime == WirehairV3Regime_Pc16) ? "Pc16" : "Pc32";
     const char* iname   = wirehair_v3_active_isa_name(isa_ov);
     res.isa_name        = iname ? iname : "UNKNOWN";
+    res.pin_name        = (n_threads <= 1u) ? "1T" : pin_policy_name(pool.policy);
     res.K               = K;
     res.S               = S;
     res.loss_pct        = loss_pct;
@@ -648,6 +812,12 @@ CellResult bench_cell(
     res.v2_dec_gbs      = v2_dec_med;
     res.v1_enc_gbs      = v1_enc_med;
     res.v1_dec_gbs      = v1_dec_med;
+    res.cold_init_ms    = median_of(v3_cold_init_ms);
+    res.warm_prep_ms    = median_of(v3_warm_prep_ms);
+    res.emit_rep_ms     = median_of(v3_emit_rep_ms);
+    res.dec_init_ms     = median_of(v3_dec_init_ms);
+    res.dec_ingest_ms   = median_of(v3_dec_ingest_ms);
+    res.dec_solve_ms    = median_of(v3_dec_solve_ms);
     res.enc_arena_bytes = ereq.arena_bytes;
     res.dec_arena_bytes = dreq.arena_bytes;
     res.enc_ram_ratio   = static_cast<double>(msg_bytes + ereq.arena_bytes) / static_cast<double>(msg_bytes);
@@ -659,7 +829,7 @@ CellResult bench_cell(
         const double max_inc_dec = std::max(v1_dec_med, v2_dec_med);
         res.beats_incumbent =
             (res.warm_enc_gbs >= max_inc_enc) &&
-            (v2_enc_med <= 0.0 || res.cold_enc_gbs >= 0.90 * v2_enc_med) &&
+            (res.cold_enc_gbs >= 0.90 * max_inc_enc) &&
             (res.try_dec_gbs  >= max_inc_dec) &&
             (res.full_dec_gbs >= max_inc_dec);
     }
@@ -745,6 +915,38 @@ bool parse_isa_arg(const char* s, WirehairV3IsaOverride* out) {
     return false;
 }
 
+const char* expected_isa_name(WirehairV3IsaOverride ov) noexcept {
+    switch (ov) {
+        case WirehairV3Isa_Scalar:      return "SCALAR";
+        case WirehairV3Isa_SSSE3:       return "SSSE3";
+        case WirehairV3Isa_AVX2:        return "AVX2";
+        case WirehairV3Isa_AVX2_GFNI:   return "AVX2_GFNI";
+        case WirehairV3Isa_AVX512:      return "AVX512";
+        case WirehairV3Isa_AVX512_GFNI: return "AVX512_GFNI";
+        case WirehairV3Isa_NEON:        return "NEON";
+        default:                        return nullptr;
+    }
+}
+
+bool parse_pin_arg(const char* s, PinPolicy* out) {
+    if (!s) return false;
+    if (std::strcmp(s, "auto") == 0)  { *out = PinPolicy::Auto;           return true; }
+    if (std::strcmp(s, "intra") == 0) { *out = PinPolicy::IntraCcdFirst;  return true; }
+    if (std::strcmp(s, "xccd") == 0)  { *out = PinPolicy::CrossCcdStride; return true; }
+    return false;
+}
+
+void print_stage_prof(const CellResult& r) {
+    std::printf(
+        "  [stage-prof K=%u %uT pin=%s extra=%u] enc_init=%.3fms warm_prep=%.3fms emit_rep=%.3fms | "
+        "dec_init=%.3fms dec_ingest=%.3fms try_dec=%.3fms\n",
+        r.K, r.threads, r.pin_name, r.extra_pkts_v3,
+        r.cold_init_ms, r.warm_prep_ms, r.emit_rep_ms,
+        r.dec_init_ms, r.dec_ingest_ms, r.dec_solve_ms
+    );
+    std::fflush(stdout);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -763,6 +965,8 @@ int main(int argc, char** argv) {
     bool     with_v12       = true;
     bool     gate_mode      = false;
     bool     all_threads    = false;
+    bool     stage_prof     = false;
+    PinPolicy pin_mode      = PinPolicy::Auto;
     WirehairV3IsaOverride isa_ov = WirehairV3Isa_Auto;
 
     for (int i = 1; i < argc; ++i) {
@@ -772,6 +976,13 @@ int main(int argc, char** argv) {
             csv_mode = true;
         } else if (std::strcmp(argv[i], "--gate") == 0) {
             gate_mode = true;
+        } else if (std::strcmp(argv[i], "--stage-prof") == 0) {
+            stage_prof = true;
+        } else if (std::strcmp(argv[i], "--pin") == 0 && i + 1 < argc) {
+            if (!parse_pin_arg(argv[++i], &pin_mode)) {
+                std::fprintf(stderr, "Invalid --pin '%s' (expected auto|intra|xccd)\n", argv[i]);
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             const char* arg = argv[++i];
             if (std::strcmp(arg, "all") == 0) {
@@ -812,7 +1023,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "Usage: %s [--threads 1..1024|all] [--loss 0..99] [--k K] [--s S] "
                          "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon] "
-                         "[--with-v12 0|1] [--csv] [--header] [--gate]\n",
+                         "[--pin auto|intra|xccd] [--with-v12 0|1] [--stage-prof] [--csv] [--header] [--gate]\n",
                          argv[0]);
             return 1;
         }
@@ -842,10 +1053,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FATAL: requested ISA override %d is unavailable on this host\n", static_cast<int>(isa_ov));
         return 1;
     }
+    // BUG-21: Fail closed when an explicit --isa <X> resolves to a fallback ISA name != <X>.
+    if (isa_ov != WirehairV3Isa_Auto) {
+        const char* expected = expected_isa_name(isa_ov);
+        if (!expected || std::strcmp(active_isa, expected) != 0) {
+            std::fprintf(stderr,
+                         "FATAL: explicit --isa %s resolved to fallback '%s' (ISA unavailable on this host)\n",
+                         expected ? expected : "?", active_isa);
+            return 1;
+        }
+    }
 
     if (!csv_mode) {
-        std::printf("=== Wirehair V3.0 Pure-Binary Pencil vs V2.0 vs V1.0 (ISA=%s, S=%u B, Loss=%u%%) ===\n",
-                    active_isa, block_bytes, loss_pct);
+        std::printf("=== Wirehair V3.0 Pure-Binary Pencil vs V2.0 vs V1.0 (ISA=%s, S=%u B, Loss=%u%%, Pin=%s) ===\n",
+                    active_isa, block_bytes, loss_pct, pin_policy_name(pin_mode));
         std::printf(
             "%-4s | %6s | %3s | %6s | %6s | %6s | %6s | %6s | %6s | %11s | %11s | %13s | %13s | %s\n",
             "Reg", "K", "Thr", "ColdE", "WarmE", "WPrep", "EmitB", "TryDec", "FulDec",
@@ -859,20 +1080,31 @@ int main(int argc, char** argv) {
     uint32_t gate_failures = 0u;
     uint32_t gate_checked  = 0u;
     for (uint32_t t : thread_list) {
-        PersistentPool pool(t);
-        WirehairV3Exec ex = pool.exec();
-        if (ex.parallel_for != nullptr) {
-            ex.parallel_for(ex.exec_ctx, t, warmup_spin_worker, nullptr);
-        } else {
-            warmup_spin_worker(nullptr, 0u);
-        }
+        std::unique_ptr<PersistentPool> pool;
+        PinPolicy cur_policy = PinPolicy::Auto;
 
         for (uint32_t K : k_list) {
-            const CellResult r = bench_cell(pool, K, block_bytes, loss_pct, t, isa_ov, with_v12);
+            const PinPolicy need_policy = effective_pin_policy(pin_mode, t, K);
+            if (!pool || (t > 1u && cur_policy != need_policy)) {
+                pool.reset();  // Restore caller affinity & join old workers BEFORE spawning new topology!
+                pool.reset(new PersistentPool(t, need_policy));
+                cur_policy = need_policy;
+                WirehairV3Exec ex = pool->exec();
+                if (ex.parallel_for != nullptr) {
+                    ex.parallel_for(ex.exec_ctx, t, warmup_spin_worker, nullptr);
+                } else {
+                    warmup_spin_worker(nullptr, 0u);
+                }
+            }
+
+            const CellResult r = bench_cell(*pool, K, block_bytes, loss_pct, t, isa_ov, with_v12);
             if (csv_mode) {
                 print_csv_row(r);
             } else {
                 print_table_row(r);
+                if (stage_prof) {
+                    print_stage_prof(r);
+                }
             }
             if (with_v12 && t == 1u && K <= 60000u && (r.v1_enc_gbs > 0.0 || r.v2_enc_gbs > 0.0)) {
                 ++gate_checked;

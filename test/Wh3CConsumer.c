@@ -6,9 +6,47 @@
 #include <wirehair/wirehair.h>
 #include <wirehair/wirehair_v3.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* BUG-34: Compile-time ABI struct size, alignment & offset guards (LP64 & ILP32, C99 & C11) */
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+# define WH3_C_STATIC_ASSERT(cond, name) _Static_assert((cond), #name)
+#else
+# define WH3_C_STATIC_ASSERT(cond, name) typedef char wh3_static_assert_##name[(cond) ? 1 : -1]
+#endif
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Result) == 4u,       enum_result_4b);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Regime) == 4u,       enum_regime_4b);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3SourcePolicy) == 4u, enum_policy_4b);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3IsaOverride) == 4u,  enum_isa_4b);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Descriptor) == 32u,                      desc_size_32b);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Descriptor, encoding_version) == 4u,   desc_off_ver);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Descriptor, profile_id) == 8u,         desc_off_prof);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Descriptor, message_bytes) == 16u,     desc_off_msg);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Descriptor, block_bytes) == 24u,       desc_off_blk);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Descriptor, seed) == 28u,              desc_off_seed);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Requirements) == 40u,                    req_size_40b);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, message_bytes) == 8u,    req_off_msg);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, block_bytes) == 16u,     req_off_blk);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, regime) == 32u,          req_off_regime);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Exec) == 2u * sizeof(void*) + 8u,        exec_size);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Exec, max_workers) == 2u * sizeof(void*), exec_off_mw);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 32u + 2u * sizeof(void*), eopts_size);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, exec) == 16u,              eopts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, reserved) == 24u + 2u * sizeof(void*), eopts_off_res);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 48u + 2u * sizeof(void*), dopts_size);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_buf) == 16u,   dopts_off_buf);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 24u, dopts_off_bytes);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, exec) == 32u,                  dopts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, reserved) == 40u + 2u * sizeof(void*), dopts_off_res);
 
 static void* alloc_aligned64(size_t bytes, void** raw_out)
 {
@@ -159,6 +197,11 @@ int main(void)
         wirehair_v3_encoder_detach_input(enc) != WirehairV3_Success ||
         wirehair_v3_decoder_init(&desc_chk, &dec_opts, dec_arena, (size_t)dec_req.arena_bytes, &dec) != WirehairV3_Success) {
         fprintf(stderr, "encoder/decoder init/encode/detach failed\n");
+        goto cleanup;
+    }
+    /* BUG-16: encode_block() on a detached encoder must return WirehairV3_NotReady */
+    if (wirehair_v3_encoder_encode_block(enc) != WirehairV3_NotReady) {
+        fprintf(stderr, "detached encode_block should return WirehairV3_NotReady\n");
         goto cleanup;
     }
     /* Poison caller message after detach_input() to prove zero dangling dependency */
