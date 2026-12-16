@@ -1,0 +1,11 @@
+[package]
+name = "wirehair-sys"
+version = "3.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+links = "wirehair_v3"
+build = "build.rs"
+description = "Low-level C99 FFI bindings for Wirehair V3 (WIREHAIR_3.0), compiled from source without CMake"
+
+[build-dependencies]
+cc = "1"

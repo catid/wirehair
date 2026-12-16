@@ -14,7 +14,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 WIREHAIR_EXPORT_MAP = ROOT / "abi" / "wirehair.map"
-WIREHAIR_PUBLIC_HEADER = ROOT / "include" / "wirehair" / "wirehair.h"
+WIREHAIR_PUBLIC_HEADERS = (
+    ROOT / "include" / "wirehair" / "wirehair.h",
+    ROOT / "include" / "wirehair" / "wirehair_k6.h",
+    ROOT / "include" / "wirehair" / "wirehair_small.h",
+    ROOT / "include" / "wirehair" / "wirehair_v3.h",
+)
+WIREHAIR_PUBLIC_HEADER = WIREHAIR_PUBLIC_HEADERS[0]
 CI_ONCE_LABEL = r"^ci-once$"
 CI_ONCE_PACKAGE_TESTS = frozenset({
     "package_static_e2e",
@@ -25,42 +31,74 @@ CI_ONCE_PACKAGE_TESTS = frozenset({
 
 def load_wirehair_export_map(path=WIREHAIR_EXPORT_MAP):
     text = Path(path).read_text(encoding="ascii")
-    match = re.fullmatch(
+    stanza_re = re.compile(
         r"\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\{\s*"
         r"global:\s*"
         r"((?:wirehair_[A-Za-z0-9_]+\s*;\s*)+)"
-        r"local:\s*\*\s*;\s*\}\s*;\s*",
-        text,
+        r"(local:\s*\*\s*;\s*)?"
+        r"\}\s*([A-Za-z_][A-Za-z0-9_.]*)?\s*;\s*",
     )
-    if not match:
-        raise RuntimeError("malformed Wirehair ELF export map: " + str(path))
+    pos = 0
+    versions = []
+    all_symbols = set()
+    while pos < len(text):
+        match = stanza_re.match(text, pos)
+        if not match:
+            raise RuntimeError("malformed Wirehair ELF export map: " + str(path))
+        pos = match.end()
+        version, body, has_local, parent = match.groups()
+        if version in versions:
+            raise RuntimeError(
+                "duplicate ABI version in Wirehair ELF export map: " + str(path))
+        if not versions:
+            if not has_local or parent is not None:
+                raise RuntimeError(
+                    "base Wirehair ELF export map stanza must hide locals: "
+                    + str(path))
+        else:
+            if parent not in versions:
+                raise RuntimeError(
+                    "Wirehair ELF export map stanza must inherit prior ABI: "
+                    + str(path))
+        ordered_symbols = re.findall(r"(wirehair_[A-Za-z0-9_]+)\s*;", body)
+        if len(ordered_symbols) != len(set(ordered_symbols)):
+            raise RuntimeError(
+                "duplicate symbol in Wirehair ELF export map: " + str(path))
+        if ordered_symbols != sorted(ordered_symbols):
+            raise RuntimeError(
+                "Wirehair ELF export map is not sorted: " + str(path))
+        if all_symbols.intersection(ordered_symbols):
+            raise RuntimeError(
+                "duplicate symbol across ABI stanzas in Wirehair ELF export map: "
+                + str(path))
+        versions.append(version)
+        all_symbols.update(ordered_symbols)
+    if not versions:
+        raise RuntimeError("empty Wirehair ELF export map: " + str(path))
+    return tuple(versions), frozenset(all_symbols)
 
-    version = match.group(1)
-    ordered_symbols = re.findall(
-        r"(wirehair_[A-Za-z0-9_]+)\s*;", match.group(2))
-    if len(ordered_symbols) != len(set(ordered_symbols)):
+
+def load_wirehair_header_exports(paths=WIREHAIR_PUBLIC_HEADERS):
+    if isinstance(paths, (str, Path)):
+        paths = (Path(paths),)
+    all_symbols = []
+    for path in paths:
+        text = Path(path).read_text(encoding="utf-8")
+        symbols = re.findall(
+            r"\bWIREHAIR(?:_V3)?_EXPORT\b(?:(?!;).)*?\b"
+            r"(wirehair_[A-Za-z0-9_]+)\s*\(",
+            text,
+            flags=re.DOTALL,
+        )
+        all_symbols.extend(symbols)
+    if len(all_symbols) != len(set(all_symbols)):
         raise RuntimeError(
-            "duplicate symbol in Wirehair ELF export map: " + str(path))
-    if ordered_symbols != sorted(ordered_symbols):
-        raise RuntimeError("Wirehair ELF export map is not sorted: " + str(path))
-    return version, frozenset(ordered_symbols)
+            "duplicate WIREHAIR_EXPORT declaration across public headers")
+    return frozenset(all_symbols)
 
 
-def load_wirehair_header_exports(path=WIREHAIR_PUBLIC_HEADER):
-    text = Path(path).read_text(encoding="utf-8")
-    symbols = re.findall(
-        r"\bWIREHAIR_EXPORT\b(?:(?!;).)*?\b"
-        r"(wirehair_[A-Za-z0-9_]+)\s*\(",
-        text,
-        flags=re.DOTALL,
-    )
-    if len(symbols) != len(set(symbols)):
-        raise RuntimeError(
-            "duplicate WIREHAIR_EXPORT declaration in " + str(path))
-    return frozenset(symbols)
-
-
-WIREHAIR_ABI_VERSION, WIREHAIR_C_API_EXPORTS = load_wirehair_export_map()
+WIREHAIR_ABI_VERSIONS, WIREHAIR_C_API_EXPORTS = load_wirehair_export_map()
+WIREHAIR_ABI_VERSION = WIREHAIR_ABI_VERSIONS[-1]
 
 
 def display_command(command):
@@ -352,17 +390,6 @@ def find_executable(build_dir, name, config="Release"):
     raise RuntimeError("cannot find built executable %r under %s" % (name, build_dir))
 
 
-def find_python_module(prefix):
-    prefix = Path(prefix)
-    direct = prefix / "python" / "whirehair.py"
-    if direct.is_file():
-        return direct.resolve()
-    matches = sorted(prefix.rglob("whirehair.py"))
-    if not matches:
-        raise RuntimeError("installed whirehair.py was not found under " + str(prefix))
-    return matches[0].resolve()
-
-
 def find_shared_library(prefix, platform=None):
     platform = platform or sys.platform
     prefix = Path(prefix)
@@ -552,7 +579,6 @@ def python_unit_tests():
         sys.executable, "-m", "unittest", "-v",
         "ci.test_run_ci", "ci.test_run_portability",
     ])
-    run([sys.executable, str(ROOT / "python" / "test_whirehair.py"), "-v"])
 
 
 def run_data_integrity(args):
@@ -579,47 +605,6 @@ def run_data_integrity(args):
     )
     for command in commands:
         run(command)
-
-
-def python_native_test(args):
-    module = find_python_module(args.install_dir)
-    library = find_shared_library(args.install_dir)
-    env = runtime_env(args.install_dir)
-    env.pop("WIREHAIR_LIBRARY", None)
-    env.pop("WIREHAIR_PREFIX", None)
-    auto_code = """
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import wirehair
-native = wirehair.initialize()
-assert Path(wirehair.__file__).resolve().parent == Path(sys.argv[1]).resolve() / 'wirehair'
-assert Path(native._name).resolve() == Path(sys.argv[2]).resolve()
-"""
-    run([
-        sys.executable, "-I", "-c", auto_code,
-        module.parent, library,
-    ], env=env)
-    explicit_env = env.copy()
-    explicit_env["WIREHAIR_LIBRARY"] = str(library)
-    run([
-        sys.executable,
-        str(ROOT / "ci" / "python_native_test.py"),
-        "--module-dir", module.parent,
-        "--library", library,
-    ], env=explicit_env)
-
-
-def python_distribution_test(args):
-    library = find_shared_library(args.install_dir)
-    run([
-        sys.executable,
-        str(ROOT / "ci" / "python_package_test.py"),
-        "--source-dir", ROOT,
-        "--library", library,
-        "--native-prefix", args.install_dir,
-        "--work-dir", Path(args.build_dir) / "python-package-e2e",
-    ], log_path=Path(args.build_dir) / "ci-logs" / "python-package-e2e.log")
 
 
 def large_message_profiles(args, mode):
@@ -700,11 +685,6 @@ def run_matrix(args):
     if should_validate_msvc_exports(args):
         validate_msvc_exports(args)
     package_consumer(args)
-    if shared:
-        if args.repository_gates:
-            python_distribution_test(args)
-        else:
-            python_native_test(args)
 
 
 def sanitizer_flags(kind):
