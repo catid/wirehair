@@ -13,7 +13,7 @@ namespace wirehair_v3 {
 #if defined(__aarch64__) || defined(_M_ARM64)
 namespace {
 
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__ARM_FEATURE_SHA3)
+#if defined(__GNUC__) || defined(__clang__)
 inline uint8x16_t neon_xor128(uint8x16_t a, uint8x16_t b) noexcept {
     uint8x16_t r = veorq_u8(a, b);
     __asm__("" : "+w"(r));
@@ -39,6 +39,13 @@ inline uint64x2_t neon_xor128_u64(uint64x2_t a, uint64x2_t b) noexcept {
 #define WH3_NEON_NOINLINE __declspec(noinline)
 #else
 #define WH3_NEON_NOINLINE
+#endif
+
+// Prevent SVE/EOR3 auto-vectorization of scalar remainder loops on `-mcpu=neoverse-v1` / `neoverse-v2` (FD2-P1-2).
+#if defined(__clang__)
+#define WH3_NEON_SCALAR_TAIL _Pragma("clang loop vectorize(disable)")
+#else
+#define WH3_NEON_SCALAR_TAIL
 #endif
 
 inline void neon_memzero(void* dst, size_t len) noexcept {
@@ -69,6 +76,7 @@ void neon_xor_buf(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
     for (; i + 16 <= len; i += 16) {
         vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i < len; ++i) dst[i] ^= src[i];
 }
 
@@ -99,8 +107,10 @@ void neon_xor_assign_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t co
         for (uint32_t k = 1u; k < count; ++k) a0 = neon_xor128(a0, vld1q_u8(srcs[k] + i));
         vst1q_u8(dst + i, a0);
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i < len; ++i) {
         uint8_t a0 = srcs[0][i];
+        WH3_NEON_SCALAR_TAIL
         for (uint32_t k = 1u; k < count; ++k) a0 ^= srcs[k][i];
         dst[i] = a0;
     }
@@ -131,8 +141,10 @@ void neon_xor_accum_multi(uint8_t* dst, const uint8_t* const* srcs, uint32_t cou
         for (uint32_t k = 0u; k < count; ++k) a0 = neon_xor128(a0, vld1q_u8(srcs[k] + i));
         vst1q_u8(dst + i, a0);
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i < len; ++i) {
         uint8_t a0 = dst[i];
+        WH3_NEON_SCALAR_TAIL
         for (uint32_t k = 0u; k < count; ++k) a0 ^= srcs[k][i];
         dst[i] = a0;
     }
@@ -153,6 +165,7 @@ void neon_build_tag64_table(uint8_t* table_16x16, const uint8_t* aux64, size_t s
                 for (; i + 16 <= strip_len; i += 16) {
                     vst1q_u8(out + i, veorq_u8(vld1q_u8(prev + i), vld1q_u8(src + i)));
                 }
+                WH3_NEON_SCALAR_TAIL
                 for (; i < strip_len; ++i) out[i] = static_cast<uint8_t>(prev[i] ^ src[i]);
             }
         }
@@ -206,6 +219,7 @@ void neon_plane_0transpose_mul_theta(
             vst1q_u8(R + 0 * strip_bytes + off, veorq_u8(vld1q_u8(A + 0 * strip_bytes + off), vqtbl1q_u8(b7, idx_rol8)));
         }
         // Inline 8-byte lane tail (0 external calls -> 0 AAPCS64 caller-save Q-register spills!)
+        WH3_NEON_SCALAR_TAIL
         for (; off + 8 <= strip_bytes; off += 8) {
             const uint64_t b7 = neon_load_u64_unaligned(B + 7 * strip_bytes + off);
             const uint64_t hi = b7 >> 56;
@@ -255,6 +269,7 @@ WH3_NEON_NOINLINE void neon_r0_gf8_mul_add(uint8_t* dst, const uint8_t* src, uin
         const uint8x16_t p = neon_gf2p8mul_11d(v, vc);
         vst1q_u8(dst + i, neon_xor128(vld1q_u8(dst + i), p));
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i < len; ++i) {
         dst[i] ^= gf8_mul_fast(coeff, src[i]);
     }
@@ -278,6 +293,7 @@ WH3_NEON_NOINLINE void neon_r0_gf16_mul_add(uint8_t* dst, const uint8_t* src, ui
         const uint8x16_t p  = neon_xor128(neon_gf2p8mul_11d(v, c_diag), neon_gf2p8mul_11d(vs, c_cross));
         vst1q_u8(dst + i, neon_xor128(vld1q_u8(dst + i), p));
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i + 2 <= even_len; i += 2) {
         const uint16_t sv = static_cast<uint16_t>(src[i]) | (static_cast<uint16_t>(src[i + 1]) << 8);
         const uint16_t pr = gf16_mul_ref(coeff, sv);
@@ -317,6 +333,7 @@ WH3_NEON_NOINLINE void neon_r0_gf32_mul_add(uint8_t* dst, const uint8_t* src, ui
         const uint8x16_t p23 = neon_xor128(neon_gf2p8mul_11d(v2, k2), neon_gf2p8mul_11d(v3, k3));
         vst1q_u8(dst + i, neon_veor3_v80(vld1q_u8(dst + i), p01, p23));
     }
+    WH3_NEON_SCALAR_TAIL
     for (; i + 4 <= mult4_len; i += 4) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
         uint32_t sv = 0u, dv = 0u;
@@ -384,8 +401,10 @@ void neon_r0_gf8_matmul(
             vst1q_u8(d0 + off + 0, a0_0); vst1q_u8(d0 + off + 16, a0_1);
             vst1q_u8(d1 + off + 0, a1_0); vst1q_u8(d1 + off + 16, a1_1);
         }
+        WH3_NEON_SCALAR_TAIL
         for (; off < len; ++off) {
             uint8_t s0 = 0u, s1 = 0u;
+            WH3_NEON_SCALAR_TAIL
             for (uint32_t c = 0; c < n_cols; ++c) {
                 const uint8_t sv = src_ptrs[c][src_off + off];
                 if (cr0[c]) s0 ^= gf8_mul_fast(cr0[c], sv);

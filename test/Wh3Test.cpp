@@ -217,7 +217,9 @@ void run_roundtrip_case(
     uint64_t rng = (static_cast<uint64_t>(seed) << 1) | 1ULL;
     auto next_u32 = [&](uint32_t mod) -> uint32_t {
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-        return static_cast<uint32_t>((static_cast<test_u128>(rng) * mod) >> 64);
+        uint64_t hi = 0ULL;
+        (void)wirehair_v3::wh3_umul128(rng, mod, hi);
+        return static_cast<uint32_t>(hi);
     };
 
     const uint32_t burst_start = (K / 5u) + 67u;
