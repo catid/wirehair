@@ -140,6 +140,8 @@ def check_local_syntax_and_links(files: list[Path]) -> list[str]:
         fence_ch = ""
         fence_len = 0
         for ln, line in enumerate(lines, 1):
+            if not in_fence and re.match(r"^[ \t]+```math\b", line):
+                errs.append(f"{fp}:{ln}: indented '```math' inside a list item fails to render on GitHub (<pre lang=\"math\">); place '```math' at column 0")
             m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
             if not in_fence and m:
                 in_fence = True
@@ -152,6 +154,9 @@ def check_local_syntax_and_links(files: list[Path]) -> list[str]:
                 continue
             if re.search(r"(?<!\*)\*\$(?=`)|(?<=`)\$\*(?!\*)", line):
                 errs.append(f"{fp}:{ln}: single '*' directly touching $`...`$ breaks GitHub MathJax")
+            for im in re.finditer(r"\$`([^`\n]+)`\$", line):
+                if "<" in im.group(1) or ">" in im.group(1):
+                    errs.append(f"{fp}:{ln}: raw '<' or '>' inside $`...`$ gets double-escaped (&amp;lt;/&amp;gt;) on GitHub and causes MathJax 'Misplaced &'; use \\lt / \\gt instead: {im.group(0)[:100]}")
             if re.match(r"^[ \t>]*\$\$\s*$", line):
                 errs.append(f"{fp}:{ln}: raw '$$' display fence found; use fenced '```math' instead so GitHub cmark-gfm cannot strip \\\\ or \\&")
             for lm in link_re.finditer(line):
@@ -215,6 +220,8 @@ def main() -> int:
                     gfm_errs.append(f"{fp}: missing rendered marker segment")
                     continue
                 seg = m.group(1)
+                for pm in re.finditer(r'<pre\b[^>]*\blang="math"[^>]*>.*?</pre>', seg, re.S):
+                    gfm_errs.append(f"{fp}: unrendered <pre lang=\"math\"> block (GitHub failed to convert ```math to <math-renderer>): {pm.group(0)[:140]}")
                 for bm in re.finditer(r"\$<code[^>]*>.*?</code>\$", seg, re.S):
                     gfm_errs.append(f"{fp}: broken backtick math: {bm.group(0)[:140]}")
                 for mr in re.finditer(r"<math-renderer\b([^>]*)>(.*?)</math-renderer>", seg, re.S):
@@ -222,9 +229,9 @@ def main() -> int:
                     is_display = "js-display-math" in attrs
                     if re.search(r"</?(?:em|strong|code|a|br)\b", raw_body):
                         gfm_errs.append(f"{fp}: HTML tag leaked inside <math-renderer>: {raw_body[:140]}")
+                    # Match browser DOM textContent: unescape HTML entities ONCE (never twice!),
+                    # so GitHub cmark-gfm double-escaping (&amp;lt; -> &lt;) is caught by MathJax!
                     tex = html_mod.unescape(raw_body).strip()
-                    if not is_display:
-                        tex = html_mod.unescape(tex)
                     if is_display and tex.startswith("$$") and tex.endswith("$$"):
                         tex = tex[2:-2].strip()
                     elif not is_display and tex.startswith("$") and tex.endswith("$"):

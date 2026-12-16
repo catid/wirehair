@@ -157,15 +157,15 @@ Update `README.md`, benchmark tables/charts (`docs/charts/*.png`), `math.md`, `m
 GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeatedly break on GitHub even when regex checks pass:
 1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`, where `cmark-gfm` eats `_` subscripts into `<em>`, `*` superscripts, `\{`/`\}`, and hyphen-prefixed `degree-$\le 3$`).
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``** (`*$`x`$*` breaks into `$<code>x</code>$`; bold `**$`x`$**` and punctuation before `*` like `... $`x`$.*` are safe).
-3. **Display math MUST use fenced ` ```math ` blocks** (never raw `$$ ... $$`, where `cmark-gfm` strips `\\` -> `\` and `\&` -> `&`, causing MathJax `Misplaced &` errors).
-4. **Strict MathJax v3 TeX hygiene:** Never use `\[...\]`/`\(...\)`, never put `\textbackslash` inside `\text{...}`/`\texttt{...}`, always write `\mathbin{\&}` instead of bare `&`, avoid raw `|` inside GFM table math (`\mid`, `\lvert`/`\rvert`), and stick strictly to GitHub's supported MathJax v3 packages (never `physics`).
+3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, where `cmark-gfm` strips `\\` -> `\` and `\&` -> `&`, causing MathJax `Misplaced &` errors; and **never indent ` ```math ` inside a list item**, where GitHub fails to convert it into `<math-renderer>` and leaves a raw `<pre lang="math">` code block!).
+4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!** (`cmark-gfm` double-escapes `<`/`>` in backtick inline math as `&amp;lt;`/`&amp;gt;`, which browser DOM `textContent` decodes once into `&lt;`/`&gt;`, triggering MathJax `Misplaced &` errors on GitHub!)
+5. **Strict MathJax v3 TeX hygiene:** Never use `\[...\]`/`\(...\)`, never put `\textbackslash` inside `\text{...}`/`\texttt{...}`, always write `\mathbin{\&}` instead of bare `&`, avoid raw `|` inside GFM table math (`\mid`, `\lvert`/`\rvert`), and stick strictly to GitHub's supported MathJax v3 packages (never `physics`).
 
 ### Mandatory Verification Gate Before Every Docs Push (No Exceptions)
-Before committing or pushing **any** edit to `README.md`, `BENCHMARKS.md`, `math.md`, `math_details.md`, or `docs/math/*.md`, run the 3-stage live-GitHub + real-MathJax-v3 verifier and require `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`:
+Before committing or pushing **any** edit to `README.md`, `BENCHMARKS.md`, `math.md`, `math_details.md`, or `docs/math/*.md`, run the 3-stage live-GitHub + real-MathJax-v3 verifier (browser-exact single-unescape + `<pre lang="math">` rejection) and require `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`:
 
 ```bash
-python3 -B scripts/verify_github_math.py README.md
-# Add math.md math_details.md docs/math docs/BENCHMARKS.md as they are added/edited.
+python3 -B scripts/verify_github_math.py README.md docs/BENCHMARKS.md math.md math_details.md docs/math
 ```
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:7510c1e2 -->
