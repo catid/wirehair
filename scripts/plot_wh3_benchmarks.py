@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""Generate clean, uncluttered benchmark charts for Wirehair V3 (WIREHAIR_3.0).
+
+Reads exclusively from verified CSV files produced by `Wh3Bench --csv`
+(zero hardcoded performance numbers) and writes crisp 200-DPI PNGs:
+  1. wh3_1t_vs_v1_v2.png  - 1T Encode & Decode vs Wirehair V2 & V1 (S = 1,408 B)
+  2. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, S = 1,408 B & S = 65,536 B)
+  3. wh3_loss_and_ram.png - Loss-Rate Stability (L10 / L50 / L99) & Zero-Copy Decoder RAM Overhead (%)
+  4. wh3_isa_speedup.png  - Multi-ISA Speedup (Scalar -> SSSE3 -> AVX2 -> AVX2+GFNI -> AVX-512 -> AVX-512+GFNI)
+
+Strict integrity gates:
+  - Rejects any unverified row (`verified != 1`), non-zero `hot_alloc`, non-positive
+    primary V3 throughput, or invalid RAM ratio (`< 1.0`).
+  - Validates all requested inputs before writing any output PNG.
+  - Requires explicit `SCALAR` baseline rows when generating Chart 4.
+  - Designed to pass cleanly under `python3 -B -W error::UserWarning`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+import re
+import sys
+from typing import Any
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+# Okabe-Ito-inspired colorblind-safe palette
+NAVY = "#004488"
+TEAL = "#009988"
+SKY = "#00A8E8"
+AMBER = "#E67E00"
+CRIMSON = "#CC3311"
+SLATE = "#334155"
+MUTED = "#64748B"
+GRID_COLOR = "#E2E8F0"
+
+REQUIRED_COLS = (
+    "regime", "isa", "K", "S", "loss_pct", "threads",
+    "cold_enc_emit_gbs", "warm_enc_emit_gbs", "emit_batch_gbs",
+    "try_dec_gbs", "full_dec_gbs",
+    "v2_enc_emit_gbs", "v2_dec_gbs", "v1_enc_emit_gbs", "v1_dec_gbs",
+    "dec_ram_ratio", "verified", "hot_alloc",
+)
+
+ISA_ORDER = ["SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"]
+ISA_LABELS = {
+    "SCALAR": "Scalar",
+    "SSSE3": "SSSE3",
+    "AVX2": "AVX2",
+    "AVX2_GFNI": "AVX2\n+GFNI",
+    "AVX512": "AVX-512",
+    "AVX512_GFNI": "AVX-512\n+GFNI",
+    "NEON": "ARM64\nNEON",
+}
+ISA_DISPLAY = {
+    "SCALAR": "Scalar",
+    "SSSE3": "SSSE3",
+    "AVX2": "AVX2",
+    "AVX2_GFNI": "AVX2+GFNI",
+    "AVX512": "AVX-512",
+    "AVX512_GFNI": "AVX-512+GFNI",
+    "NEON": "ARMv8.0-A NEON",
+}
+
+
+def norm_isa(raw: str) -> str:
+    s = re.sub(r"[^A-Z0-9]+", "", raw.strip().upper())
+    aliases = {
+        "SCALAR": "SCALAR",
+        "SSSE3": "SSSE3",
+        "AVX2": "AVX2",
+        "AVX2GFNI": "AVX2_GFNI",
+        "AVX512": "AVX512",
+        "AVX512GFNI": "AVX512_GFNI",
+        "NEON": "NEON",
+        "ARM64NEON": "NEON",
+    }
+    return aliases.get(s, raw.strip().upper())
+
+
+def fmt_k(k: int) -> str:
+    return f"{k:,}"
+
+
+def load_wh3_csv(path: str) -> list[dict[str, Any]]:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Benchmark CSV not found: {path}")
+    rows: list[dict[str, Any]] = []
+    with open(path, newline="", encoding="utf-8") as fp:
+        reader = csv.DictReader(fp)
+        if not reader.fieldnames:
+            raise ValueError(f"Empty CSV header: {path}")
+        missing = [c for c in REQUIRED_COLS if c not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"{os.path.basename(path)}: missing required columns {missing}")
+        for line_no, raw in enumerate(reader, start=2):
+            verified = int(raw["verified"])
+            hot_alloc = int(raw["hot_alloc"])
+            if verified != 1:
+                raise ValueError(f"{path}:{line_no}: refusing unverified row (verified={verified})")
+            if hot_alloc != 0:
+                raise ValueError(f"{path}:{line_no}: refusing row with hot_alloc={hot_alloc}")
+            rec: dict[str, Any] = {
+                "regime": raw["regime"].strip(),
+                "isa": norm_isa(raw["isa"]),
+                "K": int(raw["K"]),
+                "S": int(raw["S"]),
+                "loss_pct": int(raw["loss_pct"]),
+                "threads": int(raw["threads"]),
+            }
+            for col in (
+                "cold_enc_emit_gbs", "warm_enc_emit_gbs", "emit_batch_gbs",
+                "try_dec_gbs", "full_dec_gbs",
+            ):
+                val = float(raw[col])
+                if not math.isfinite(val) or val <= 0.0:
+                    raise ValueError(f"{path}:{line_no}: invalid non-positive {col}={val}")
+                rec[col] = val
+            for col in ("v2_enc_emit_gbs", "v2_dec_gbs", "v1_enc_emit_gbs", "v1_dec_gbs"):
+                val = float(raw[col])
+                if not math.isfinite(val) or val < 0.0:
+                    raise ValueError(f"{path}:{line_no}: invalid {col}={val}")
+                rec[col] = val
+            ram_val = float(raw["dec_ram_ratio"])
+            if not math.isfinite(ram_val) or ram_val < 1.0:
+                raise ValueError(f"{path}:{line_no}: invalid dec_ram_ratio={ram_val} (< 1.0)")
+            rec["dec_ram_ratio"] = ram_val
+            rows.append(rec)
+    if not rows:
+        raise ValueError(f"No data rows found in {path}")
+    return rows
+
+
+def setup_rcparams() -> None:
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 10.5,
+        "axes.titlesize": 11.8,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 10.4,
+        "axes.labelcolor": SLATE,
+        "axes.edgecolor": "#94A3B8",
+        "axes.linewidth": 0.9,
+        "xtick.color": SLATE,
+        "ytick.color": SLATE,
+        "legend.frameon": True,
+        "legend.facecolor": "white",
+        "legend.edgecolor": "#CBD5E1",
+        "legend.framealpha": 0.96,
+        "savefig.dpi": 200,
+    })
+
+
+def style_axis(ax: plt.Axes) -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.yaxis.grid(True, linestyle="--", linewidth=0.7, color=GRID_COLOR, zorder=0)
+    ax.set_axisbelow(True)
+
+
+def index_rows(rows: list[dict[str, Any]]) -> dict[tuple[str, int, int, int, int], dict[str, Any]]:
+    idx: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
+    for r in rows:
+        key = (r["isa"], r["K"], r["S"], r["threads"], r["loss_pct"])
+        if key in idx:
+            raise ValueError(f"Duplicate benchmark key in CSV: {key}")
+        idx[key] = r
+    return idx
+
+
+def safe_max(series_list: list[list[float]]) -> float:
+    vals = [v for s in series_list for v in s if math.isfinite(v)]
+    if not vals:
+        raise ValueError("No finite data points to scale axis")
+    return max(vals)
+
+
+def validate_inputs(
+    main_idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    isa_idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    primary_isa: str,
+    loss_pct: int,
+    isa_k: int,
+    require_isa: bool,
+) -> list[str]:
+    """Validate all chart requirements upfront before creating any output file."""
+    ks_c1 = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 1408 and t == 1 and l == loss_pct})
+    if len(ks_c1) < 4:
+        raise ValueError(f"Chart 1: expected >= 4 K points at {primary_isa} S=1408 1T L{loss_pct}, got {ks_c1}")
+    v2_rows = [k for k in ks_c1 if main_idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_dec_gbs"] > 0.0]
+    if not v2_rows:
+        raise ValueError(f"Chart 1: no nonzero Wirehair V2 baseline rows found at {primary_isa} S=1408 1T L{loss_pct}")
+
+    ks_mtu = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 1408 and t == 63 and l == loss_pct and k >= 1024})
+    ks_bulk = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 65536 and t == 8 and l == loss_pct and k >= 64})
+    if not ks_mtu or not ks_bulk:
+        raise ValueError(f"Chart 2: missing MT rows (ks_mtu={ks_mtu}, ks_bulk={ks_bulk})")
+    for k in ks_mtu:
+        for t in (1, 8, 63):
+            if (primary_isa, k, 1408, t, loss_pct) not in main_idx:
+                raise ValueError(f"Chart 2: missing MTU row ({primary_isa}, K={k}, S=1408, {t}T, L{loss_pct})")
+    for k in ks_bulk:
+        for t in (1, 8):
+            if (primary_isa, k, 65536, t, loss_pct) not in main_idx:
+                raise ValueError(f"Chart 2: missing bulk row ({primary_isa}, K={k}, S=65536, {t}T, L{loss_pct})")
+
+    ks_c3 = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 1408 and t == 1 and l == 50})
+    ks_ram = [k for k in ks_c3 if k >= 1024]
+    if len(ks_c3) < 4 or len(ks_ram) < 4:
+        raise ValueError(f"Chart 3: insufficient K points ({ks_c3})")
+    for k in ks_c3:
+        for lp in (10, 50, 99):
+            if (primary_isa, k, 1408, 1, lp) not in main_idx:
+                raise ValueError(f"Chart 3: missing loss row ({primary_isa}, K={k}, S=1408, 1T, L{lp})")
+
+    present_isas = [isa for isa in ISA_ORDER + ["NEON"] if (isa, isa_k, 1408, 1, loss_pct) in isa_idx]
+    if require_isa:
+        if len(present_isas) < 2:
+            raise ValueError(
+                f"Chart 4 (--require-isa): fewer than 2 ISAs found at K={isa_k}, S=1408, 1T, L{loss_pct}"
+            )
+        if "SCALAR" not in present_isas:
+            raise ValueError(
+                f"Chart 4 (--require-isa): required SCALAR baseline missing at K={isa_k}, S=1408, 1T, L{loss_pct}"
+            )
+    elif len(present_isas) >= 2 and "SCALAR" not in present_isas:
+        raise ValueError(
+            f"Chart 4: multi-ISA input is missing required SCALAR baseline at K={isa_k}, S=1408, 1T, L{loss_pct}"
+        )
+    return present_isas
+
+
+def plot_chart1_1t_vs_v1_v2(
+    idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    primary_isa: str,
+    loss_pct: int,
+    out_path: str,
+) -> None:
+    """Chart 1: Single-Core Throughput vs Wirehair V2 & V1 (S = 1,408 B)."""
+    ks = sorted({k for (isa, k, s, t, l) in idx if isa == primary_isa and s == 1408 and t == 1 and l == loss_pct})
+    x = np.arange(len(ks))
+    xlabels = [fmt_k(k) for k in ks]
+    isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
+
+    v3_warm = [idx[(primary_isa, k, 1408, 1, loss_pct)]["warm_enc_emit_gbs"] for k in ks]
+    v3_cold = [idx[(primary_isa, k, 1408, 1, loss_pct)]["cold_enc_emit_gbs"] for k in ks]
+    v3_try = [idx[(primary_isa, k, 1408, 1, loss_pct)]["try_dec_gbs"] for k in ks]
+    v3_full = [idx[(primary_isa, k, 1408, 1, loss_pct)]["full_dec_gbs"] for k in ks]
+
+    v2_enc = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_enc_emit_gbs"] or np.nan for k in ks]
+    v1_enc = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v1_enc_emit_gbs"] or np.nan for k in ks]
+    v2_dec = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_dec_gbs"] or np.nan for k in ks]
+    v1_dec = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v1_dec_gbs"] or np.nan for k in ks]
+
+    fig, (ax_e, ax_d) = plt.subplots(1, 2, figsize=(14.2, 5.5), constrained_layout=True)
+
+    ceil_idx = next((i for i, k in enumerate(ks) if k > 64000), None)
+
+    for ax in (ax_e, ax_d):
+        style_axis(ax)
+        ax.set_xticks(x)
+        ax.set_xticklabels(xlabels, fontsize=9.1)
+        ax.set_xlabel("Source Packets per Block (K)")
+        ax.set_ylabel("Throughput (GB/s)")
+        if ceil_idx is not None:
+            ax.axvspan(ceil_idx - 0.45, len(ks) - 0.35, color="#F1F5F9", zorder=0)
+            ax.axvline(ceil_idx - 0.45, color="#94A3B8", linestyle=":", linewidth=1.1, zorder=1)
+
+    # Left: Encode
+    ax_e.plot(x, v3_warm, color=NAVY, lw=2.8, marker="o", ms=7.0, mec="white", mew=1.0,
+              label="Wirehair V3 (warm reused plan)", zorder=6)
+    ax_e.plot(x, v3_cold, color=SKY, lw=2.3, ls="--", marker="s", ms=6.0, mec="white", mew=0.9,
+              label="Wirehair V3 (cold one-shot)", zorder=5)
+    ax_e.plot(x, v2_enc, color=AMBER, lw=2.1, ls="-.", marker="^", ms=6.5, mec="white", mew=0.9,
+              label="Wirehair V2 (one-shot)", zorder=4)
+    ax_e.plot(x, v1_enc, color=CRIMSON, lw=2.0, ls=":", marker="D", ms=5.8, mec="white", mew=0.9,
+              label="Wirehair V1 (one-shot)", zorder=3)
+
+    ymax_e = safe_max([v3_warm, v3_cold, v2_enc, v1_enc]) * 1.25
+    ax_e.set_ylim(0, ymax_e)
+    ax_e.set_title("Single-Core Encode + Repair Emission", pad=10, color=SLATE)
+    ax_e.legend(loc="upper right", fontsize=8.9)
+
+    enc_offsets = {0: (0, 9), 2: (0, 9), 3: (16, 6), 5: (8, 9), len(ks) - 1: (0, 9)}
+    for i, off in enc_offsets.items():
+        if i < len(ks):
+            ax_e.annotate(
+                f"{v3_warm[i]:.2f}",
+                (x[i], v3_warm[i]),
+                xytext=off,
+                textcoords="offset points",
+                ha="center",
+                fontsize=8.7,
+                fontweight="bold",
+                color=NAVY,
+            )
+    if ceil_idx is not None:
+        ax_e.text(
+            ceil_idx - 0.35, ymax_e * 0.56,
+            "Beyond V1/V2\n64,000 limit",
+            fontsize=8.4, color=MUTED, style="italic", va="center",
+        )
+
+    # Right: Decode
+    ax_d.plot(x, v3_try, color=NAVY, lw=2.8, marker="o", ms=7.0, mec="white", mew=1.0,
+              label="Wirehair V3 (solve-only try_decode)", zorder=6)
+    ax_d.plot(x, v3_full, color=TEAL, lw=2.3, ls="--", marker="s", ms=6.0, mec="white", mew=0.9,
+              label="Wirehair V3 (full end-to-end)", zorder=5)
+    ax_d.plot(x, v2_dec, color=AMBER, lw=2.1, ls="-.", marker="^", ms=6.5, mec="white", mew=0.9,
+              label="Wirehair V2 (full end-to-end)", zorder=4)
+    ax_d.plot(x, v1_dec, color=CRIMSON, lw=2.0, ls=":", marker="D", ms=5.8, mec="white", mew=0.9,
+              label="Wirehair V1 (full end-to-end)", zorder=3)
+
+    ymax_d = safe_max([v3_try, v3_full, v2_dec, v1_dec]) * 1.27
+    ax_d.set_ylim(0, ymax_d)
+    ax_d.set_title(f"Single-Core Recovery ({loss_pct}% Systematic Loss)", pad=10, color=SLATE)
+    ax_d.legend(loc="upper right", fontsize=8.9)
+
+    # Offset first label left+up so the rising curve never crosses the digits of 3.26
+    dec_offsets = {0: (-4, 11), 2: (0, 9), 3: (2, 9), 5: (8, 9), len(ks) - 1: (0, 9)}
+    for i, off in dec_offsets.items():
+        if i < len(ks):
+            ax_d.annotate(
+                f"{v3_try[i]:.2f}",
+                (x[i], v3_try[i]),
+                xytext=off,
+                textcoords="offset points",
+                ha="center",
+                fontsize=8.7,
+                fontweight="bold",
+                color=NAVY,
+            )
+    if ceil_idx is not None:
+        ax_d.text(
+            ceil_idx - 0.35, ymax_d * 0.56,
+            "Beyond V1/V2\n64,000 limit",
+            fontsize=8.4, color=MUTED, style="italic", va="center",
+        )
+
+    # Apples-to-apples full end-to-end speedup strictly over nonzero V2 baseline rows
+    v2_ks = [k for i, k in enumerate(ks) if not math.isnan(v2_dec[i]) and v2_dec[i] > 0.0]
+    full_vs_v2 = [
+        v3_full[i] / v2_dec[i]
+        for i in range(len(ks))
+        if not math.isnan(v2_dec[i]) and v2_dec[i] > 0.0
+    ]
+    sp_lo, sp_hi = min(full_vs_v2), max(full_vs_v2)
+
+    fig.suptitle(
+        f"Wirehair V3: {sp_lo:.2f}×–{sp_hi:.2f}× Faster Full Recovery Than V2 (K = {v2_ks[0]:,}–{v2_ks[-1]:,}), Scaling to K = {ks[-1]:,}",
+        fontsize=13.0, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.025,
+        f"Higher is better  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, 1T, S = 1,408 B packets, {loss_pct}% systematic drops + sequential repairs, verified byte-exact)",
+        ha="center", fontsize=9.0, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
+def plot_chart2_mt_scaling(
+    idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    primary_isa: str,
+    loss_pct: int,
+    out_path: str,
+) -> None:
+    """Chart 2: Multi-Thread Scaling (1T vs 8T vs 63T, S = 1,408 B & S = 65,536 B)."""
+    ks_mtu = sorted({
+        k for (isa, k, s, t, l) in idx
+        if isa == primary_isa and s == 1408 and t == 63 and l == loss_pct and k >= 1024
+    })
+    ks_bulk = sorted({
+        k for (isa, k, s, t, l) in idx
+        if isa == primary_isa and s == 65536 and t == 8 and l == loss_pct and k >= 64
+    })
+    has_bulk_63 = all((primary_isa, k, 65536, 63, loss_pct) in idx for k in ks_bulk)
+    isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.4, 5.5), constrained_layout=True)
+
+    # Left panel: S = 1,408 B (MTU), Warm Encode 1T vs 8T vs 63T
+    style_axis(ax_l)
+    x_l = np.arange(len(ks_mtu)) * 1.12
+    w_l = 0.27
+    e1 = [idx[(primary_isa, k, 1408, 1, loss_pct)]["warm_enc_emit_gbs"] for k in ks_mtu]
+    e8 = [idx[(primary_isa, k, 1408, 8, loss_pct)]["warm_enc_emit_gbs"] for k in ks_mtu]
+    e63 = [idx[(primary_isa, k, 1408, 63, loss_pct)]["warm_enc_emit_gbs"] for k in ks_mtu]
+
+    b1 = ax_l.bar(x_l - w_l - 0.02, e1, width=w_l, color=SKY, label="1 Thread")
+    b8 = ax_l.bar(x_l, e8, width=w_l, color=TEAL, label="8 Threads")
+    b63 = ax_l.bar(x_l + w_l + 0.02, e63, width=w_l, color=NAVY, label="63 Threads")
+
+    ymax_l = safe_max([e1, e8, e63]) * 1.22
+    ax_l.set_ylim(0, ymax_l)
+    ax_l.set_xticks(x_l)
+    ax_l.set_xticklabels([fmt_k(k) for k in ks_mtu], fontsize=9.1)
+    ax_l.set_xlabel("Source Packets per Block (K)")
+    ax_l.set_ylabel("Warm Encode Throughput (GB/s)")
+    ax_l.set_title("MTU Packets (S = 1,408 B): Warm Encode Scaling", pad=10, color=SLATE)
+    ax_l.legend(loc="upper right", fontsize=9.0)
+
+    for bars, col, dx in ((b1, SLATE, -1.5), (b8, "#0F766E", 0.0), (b63, NAVY, 1.5)):
+        for bar in bars:
+            h = bar.get_height()
+            ax_l.annotate(
+                f"{h:.1f}",
+                (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(dx, 3.5),
+                textcoords="offset points",
+                ha="center", va="bottom",
+                fontsize=8.0, fontweight="bold", color=col,
+            )
+
+    # Right panel: S = 65,536 B (64 KiB bulk), strictly paired decode scaling (1T vs 8T [vs 63T])
+    style_axis(ax_r)
+    x_r = np.arange(len(ks_bulk))
+    d1 = [idx[(primary_isa, k, 65536, 1, loss_pct)]["try_dec_gbs"] for k in ks_bulk]
+    d8 = [idx[(primary_isa, k, 65536, 8, loss_pct)]["try_dec_gbs"] for k in ks_bulk]
+    if has_bulk_63:
+        w_r = 0.25
+        d63 = [idx[(primary_isa, k, 65536, 63, loss_pct)]["try_dec_gbs"] for k in ks_bulk]
+        rb1 = ax_r.bar(x_r - w_r - 0.015, d1, width=w_r, color=SKY, label="1T Decode (solve-only)")
+        rb8 = ax_r.bar(x_r, d8, width=w_r, color=TEAL, label="8T Decode (solve-only)")
+        rb63 = ax_r.bar(x_r + w_r + 0.015, d63, width=w_r, color=NAVY, label="63T Decode (solve-only)")
+        bar_sets = ((rb1, SLATE), (rb8, "#0F766E"), (rb63, NAVY))
+        ymax_r = safe_max([d1, d8, d63]) * 1.22
+        peak_bulk = safe_max([d1, d8, d63])
+        ax_r.set_title("Bulk Objects (S = 65,536 B): 1T vs 8T vs 63T Decode", pad=10, color=SLATE)
+    else:
+        w_r = 0.34
+        rb1 = ax_r.bar(x_r - w_r / 2.0 - 0.02, d1, width=w_r, color=SKY, label="1T Decode (solve-only)")
+        rb8 = ax_r.bar(x_r + w_r / 2.0 + 0.02, d8, width=w_r, color=NAVY, label="8T Decode (solve-only)")
+        bar_sets = ((rb1, SLATE), (rb8, NAVY))
+        ymax_r = safe_max([d1, d8]) * 1.22
+        peak_bulk = safe_max([d1, d8])
+        ax_r.set_title("Bulk Objects (S = 65,536 B): 1T vs 8T Decode Scaling", pad=10, color=SLATE)
+
+    ax_r.set_ylim(0, ymax_r)
+    ax_r.set_xticks(x_r)
+    ax_r.set_xticklabels([fmt_k(k) for k in ks_bulk], fontsize=9.1)
+    ax_r.set_xlabel("Source Packets per Block (K)")
+    ax_r.set_ylabel("Solve-Only Decode Throughput (GB/s)")
+    ax_r.legend(loc="upper right", fontsize=9.0)
+
+    for bars, col in bar_sets:
+        for bar in bars:
+            h = bar.get_height()
+            ax_r.annotate(
+                f"{h:.1f}",
+                (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(0, 3.5),
+                textcoords="offset points",
+                ha="center", va="bottom",
+                fontsize=8.4, fontweight="bold", color=col,
+            )
+
+    peak_mtu = safe_max([e1, e8, e63])
+    peak_bulk_full = max(idx[(primary_isa, k, 65536, 8, loss_pct)]["full_dec_gbs"] for k in ks_bulk)
+    fig.suptitle(
+        f"Multi-Thread Scaling Reaches {peak_mtu:.1f} GB/s Warm Encode (MTU) and {peak_bulk:.1f} GB/s Solve-Only Decode (Bulk)",
+        fontsize=12.9, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.025,
+        f"Higher is better  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, {loss_pct}% systematic loss, zero hot-path allocations; full 8T bulk decode peaks at {peak_bulk_full:.1f} GB/s)",
+        ha="center", fontsize=9.0, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
+def plot_chart3_loss_and_ram(
+    idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    primary_isa: str,
+    out_path: str,
+) -> None:
+    """Chart 3: Loss-Rate Stability (L10 / L50 / L99) & Zero-Copy Decoder RAM Overhead (%)."""
+    ks_all = sorted({
+        k for (isa, k, s, t, l) in idx
+        if isa == primary_isa and s == 1408 and t == 1 and l == 50
+    })
+    ks_ram = [k for k in ks_all if k >= 1024]
+    isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.4, 5.5), constrained_layout=True)
+
+    # Left panel: Loss-rate stability (L10, L50, L99) at 1T S = 1,408 B
+    style_axis(ax_l)
+    x_l = np.arange(len(ks_all))
+    l10 = [idx[(primary_isa, k, 1408, 1, 10)]["try_dec_gbs"] for k in ks_all]
+    l50 = [idx[(primary_isa, k, 1408, 1, 50)]["try_dec_gbs"] for k in ks_all]
+    l99 = [idx[(primary_isa, k, 1408, 1, 99)]["try_dec_gbs"] for k in ks_all]
+
+    ax_l.plot(x_l, l10, color=NAVY, lw=2.6, marker="o", ms=6.8, mec="white", mew=1.0, label="10% systematic loss", zorder=5)
+    ax_l.plot(x_l, l50, color=TEAL, lw=2.4, ls="--", marker="s", ms=6.2, mec="white", mew=0.9, label="50% systematic loss", zorder=4)
+    ax_l.plot(x_l, l99, color=AMBER, lw=2.4, ls="-.", marker="^", ms=6.6, mec="white", mew=0.9, label="99% systematic loss", zorder=3)
+
+    ymax_l = safe_max([l10, l50, l99]) * 1.24
+    ax_l.set_ylim(0, ymax_l)
+    ax_l.set_xticks(x_l)
+    ax_l.set_xticklabels([fmt_k(k) for k in ks_all], fontsize=9.0)
+    ax_l.set_xlabel("Source Packets per Block (K)")
+    ax_l.set_ylabel("Solve-Only Decode Throughput (GB/s)")
+    ax_l.set_title("1T MTU Recovery Across 10%, 50%, and 99% Loss", pad=10, color=SLATE)
+    ax_l.legend(loc="upper right", fontsize=9.0)
+
+    loss_offsets = {4096: (0, -28), 60000: (-6, -28), 262144: (-20, -24)}
+    for target_k, off in loss_offsets.items():
+        if target_k in ks_all:
+            i = ks_all.index(target_k)
+            ratio = l99[i] / l10[i]
+            ax_l.annotate(
+                f"L99: {l99[i]:.2f}\n({ratio:.0%} of L10)",
+                (x_l[i], l99[i]),
+                xytext=off,
+                textcoords="offset points",
+                ha="center", va="top",
+                fontsize=8.3, fontweight="bold", color="#B45309",
+                arrowprops=dict(arrowstyle="-", color="#D97706", lw=0.8),
+            )
+
+    # Right panel: Zero-Copy Decoder RAM Overhead (%) from true 0% baseline
+    style_axis(ax_r)
+    x_r = np.arange(len(ks_ram))
+    ov_mtu = [(idx[(primary_isa, k, 1408, 1, 50)]["dec_ram_ratio"] - 1.0) * 100.0 for k in ks_ram]
+    ov_bulk = [
+        (idx[(primary_isa, k, 65536, 1, 50)]["dec_ram_ratio"] - 1.0) * 100.0
+        if (primary_isa, k, 65536, 1, 50) in idx else np.nan
+        for k in ks_ram
+    ]
+
+    w_pair = 0.37
+    w_solo = 0.48
+    mtu_xs = [float(xi) - (w_pair / 2.0 + 0.02) if not math.isnan(ov_bulk[i]) else float(xi)
+              for i, xi in enumerate(x_r)]
+    mtu_ws = [w_pair if not math.isnan(ov_bulk[i]) else w_solo for i in range(len(x_r))]
+    bars_mtu = ax_r.bar(mtu_xs, ov_mtu, width=mtu_ws, color=NAVY, label="MTU packets (S = 1,408 B)", zorder=3)
+
+    bulk_xs = [float(xi) + (w_pair / 2.0 + 0.02) for i, xi in enumerate(x_r) if not math.isnan(ov_bulk[i])]
+    bulk_vals = [v for v in ov_bulk if not math.isnan(v)]
+    bars_bulk = (
+        ax_r.bar(bulk_xs, bulk_vals, width=w_pair, color=TEAL, label="Bulk objects (S = 65,536 B)", zorder=3)
+        if bulk_vals else []
+    )
+
+    # Start 10% ceiling line cleanly at K = 4,096 (so K = 1,024 at 12.8% is never misrepresented)
+    k4_idx = next((i for i, k in enumerate(ks_ram) if k >= 4096), 0)
+    ax_r.plot(
+        [k4_idx - 0.45, len(ks_ram) - 0.45], [10.0, 10.0],
+        color=CRIMSON, linestyle="--", linewidth=1.4,
+        label="10% overhead ceiling (K ≥ 4,096)", zorder=4,
+    )
+
+    ymax_r = max(16.5, safe_max([ov_mtu, bulk_vals if bulk_vals else [0.0]]) * 1.28)
+    ax_r.set_ylim(0.0, ymax_r)
+    ax_r.set_xticks(x_r)
+    ax_r.set_xticklabels([fmt_k(k) for k in ks_ram], fontsize=9.1)
+    ax_r.set_xlabel("Source Packets per Block (K)")
+    ax_r.set_ylabel("Decoder Arena Overhead Above Message Size (%)")
+    ax_r.set_title("Zero-Copy Decoder Memory Overhead (1T, 32 Extra Slots)", pad=10, color=SLATE)
+    ax_r.legend(loc="upper right", fontsize=8.9)
+
+    for bar, val in zip(bars_mtu, ov_mtu):
+        cx = bar.get_x() + bar.get_width() / 2.0
+        # Put labels near the 10% line cleanly inside the navy bar in readable white bold
+        if 7.8 <= val <= 10.4:
+            ax_r.annotate(
+                f"{val:.1f}%",
+                (cx, val),
+                xytext=(0, -7),
+                textcoords="offset points",
+                ha="center", va="top",
+                fontsize=8.3, fontweight="bold", color="white", zorder=5,
+            )
+        else:
+            ax_r.annotate(
+                f"{val:.1f}%",
+                (cx, val),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center", va="bottom",
+                fontsize=8.5, fontweight="bold", color=NAVY, zorder=5,
+            )
+    for bar, val in zip(bars_bulk, bulk_vals):
+        cx = bar.get_x() + bar.get_width() / 2.0
+        ax_r.annotate(
+            f"{val:.1f}%",
+            (cx, val),
+            xytext=(0, 4),
+            textcoords="offset points",
+            ha="center", va="bottom",
+            fontsize=8.4, fontweight="bold", color="#0F766E", zorder=5,
+        )
+
+    fig.suptitle(
+        "Wirehair V3: Recovery Under High Packet Loss and Zero-Copy Decoder Memory Overhead (1T)",
+        fontsize=13.0, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.025,
+        f"Left: Higher is better  ·  Right: Lower is better (0% = message buffer only; K = 64/256 & MT in README)  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, 1T)",
+        ha="center", fontsize=8.9, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
+def plot_chart4_isa_speedup(
+    isa_idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
+    present: list[str],
+    target_k: int,
+    loss_pct: int,
+    out_path: str,
+) -> bool:
+    """Chart 4: Multi-ISA Speedup relative to explicit SCALAR baseline."""
+    if len(present) < 2:
+        return False
+
+    x = np.arange(len(present))
+    w = 0.35
+    enc = [isa_idx[(isa, target_k, 1408, 1, loss_pct)]["warm_enc_emit_gbs"] for isa in present]
+    dec = [isa_idx[(isa, target_k, 1408, 1, loss_pct)]["try_dec_gbs"] for isa in present]
+
+    base_enc = isa_idx[("SCALAR", target_k, 1408, 1, loss_pct)]["warm_enc_emit_gbs"]
+    base_dec = isa_idx[("SCALAR", target_k, 1408, 1, loss_pct)]["try_dec_gbs"]
+
+    fig, ax = plt.subplots(figsize=(12.2, 5.4), constrained_layout=True)
+    style_axis(ax)
+
+    b_enc = ax.bar(x - w / 2.0 - 0.015, enc, width=w, color=NAVY, label="Warm Encode (GB/s)")
+    b_dec = ax.bar(x + w / 2.0 + 0.015, dec, width=w, color=TEAL, label="Solve-Only Decode (GB/s)")
+
+    ymax = safe_max([enc, dec]) * 1.28
+    ax.set_ylim(0, ymax)
+    ax.set_xticks(x)
+    ax.set_xticklabels([ISA_LABELS.get(isa, isa) for isa in present], fontsize=9.8)
+    ax.set_ylabel("Single-Core Throughput (GB/s)")
+    ax.legend(loc="upper left", fontsize=9.6)
+
+    for isa, bar in zip(present, b_enc):
+        h = bar.get_height()
+        sp = h / base_enc
+        lbl = f"{h:.2f}\n({sp:.1f}×)" if isa != "SCALAR" else f"{h:.2f}\n(1.0×)"
+        ax.annotate(
+            lbl, (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 4), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.9, fontweight="bold", color=NAVY,
+        )
+    for isa, bar in zip(present, b_dec):
+        h = bar.get_height()
+        sp = h / base_dec
+        lbl = f"{h:.2f}\n({sp:.1f}×)" if isa != "SCALAR" else f"{h:.2f}\n(1.0×)"
+        ax.annotate(
+            lbl, (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 4), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.9, fontweight="bold", color="#0F766E",
+        )
+
+    top_isa = ISA_DISPLAY.get(present[-1], present[-1])
+    host_note = (
+        "Cross-host x86 + ARM64 comparison"
+        if "NEON" in present
+        else "AMD Ryzen Threadripper 9980X"
+    )
+    fig.suptitle(
+        f"Runtime Multi-ISA Dispatch Across Scalar Through {top_isa} (K = {target_k:,})",
+        fontsize=13.0, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.025,
+        f"Higher is better  ·  {host_note} (1T, K = {target_k:,}, S = 1,408 B, {loss_pct}% systematic loss, bit-identical wire packets)",
+        ha="center", fontsize=9.0, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate uncluttered Wirehair V3 benchmark PNG charts.")
+    ap.add_argument("--csv", required=True, help="Primary 9980X benchmark CSV from Wh3Bench --csv")
+    ap.add_argument("--isa-csv", default=None, help="Optional multi-ISA CSV (if separate from --csv)")
+    ap.add_argument("--out-dir", default="docs/charts", help="Output PNG directory")
+    ap.add_argument("--primary-isa", default="AVX512_GFNI", help="Primary ISA for Charts 1-3")
+    ap.add_argument("--loss", type=int, default=50, help="Primary loss percentage for Charts 1, 2, 4")
+    ap.add_argument("--isa-k", type=int, default=4096, help="K value for Chart 4 Multi-ISA speedup")
+    ap.add_argument("--require-isa", action="store_true", help="Fail if multi-ISA rows for Chart 4 are missing")
+    args = ap.parse_args()
+
+    setup_rcparams()
+    main_rows = load_wh3_csv(args.csv)
+    main_idx = index_rows(main_rows)
+    primary_isa = norm_isa(args.primary_isa)
+
+    isa_rows = load_wh3_csv(args.isa_csv) if args.isa_csv else main_rows
+    isa_idx = index_rows(isa_rows)
+
+    # Validate ALL requested charts before writing any PNG to disk
+    present_isas = validate_inputs(main_idx, isa_idx, primary_isa, args.loss, args.isa_k, args.require_isa)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    c1 = os.path.join(args.out_dir, "wh3_1t_vs_v1_v2.png")
+    c2 = os.path.join(args.out_dir, "wh3_mt_scaling.png")
+    c3 = os.path.join(args.out_dir, "wh3_loss_and_ram.png")
+    c4 = os.path.join(args.out_dir, "wh3_isa_speedup.png")
+
+    plot_chart1_1t_vs_v1_v2(main_idx, primary_isa, args.loss, c1)
+    plot_chart2_mt_scaling(main_idx, primary_isa, args.loss, c2)
+    plot_chart3_loss_and_ram(main_idx, primary_isa, c3)
+    print(f"Wrote: {c1}")
+    print(f"Wrote: {c2}")
+    print(f"Wrote: {c3}")
+
+    wrote_c4 = plot_chart4_isa_speedup(isa_idx, present_isas, args.isa_k, args.loss, c4)
+    if wrote_c4:
+        print(f"Wrote: {c4}")
+    else:
+        print(f"Skipped {c4}: only 1 ISA present in input CSV (pass --isa-csv once multi-ISA sweep lands)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
