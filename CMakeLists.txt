@@ -805,7 +805,7 @@ if (BUILD_TESTS)
     set_target_properties(test_wh3 PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     wirehair_apply_project_options(test_wh3)
-    if(MSVC)
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
     endif()
     target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
