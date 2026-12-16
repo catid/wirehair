@@ -1,8 +1,3 @@
-> [!NOTE]
-> **Related project: [Serval (`catid/serval`)](https://github.com/catid/serval)** — a companion C++20 exact-MDS rateless erasure code (Mode 1: `FountainEncoder` / `FountainDecoder`; Mode 2: sliding-window streaming).
-> - **Choose Serval** when you need zero-overhead exact-MDS fountain recovery ($`\varepsilon = 0`$ across all $`K \le 16,777,215`$), higher single-core and multi-core decode throughput across $`K = 288 .. 16.7\text{M}`$, or low-latency sliding-window streaming FEC.
-> - **Choose Wirehair** when you want a zero-dependency **strict-C99 caller-owned arena ABI (`WIREHAIR_3.0`, zero heap allocations)**, ultra-compact **`1.0025x–1.094x` live decoder RAM** up to **$`K = 4,194,304`$** blocks ($`138.6\text{ MB}`$ arena on a $`1.48\text{ GB}`$ message), exact unpadded repair packets for arbitrary lengths $`S \ge 7\text{ B}`$, $`O(1)`$ isolated random repair emission (`18–56 GB/s` batched), blazing $`K < 288`$ `R0-Cauchy` MDS (`15–62 GB/s` `1T`, `135 GB/s` `63T`), or drop-in `WIREHAIR_2.0` / Python `wirehair-fec` compatibility.
-
 # Wirehair
 ## Fast, Zero-Allocation & Portable Fountain Codes in C
 
