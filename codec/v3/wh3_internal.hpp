@@ -350,6 +350,12 @@ static inline constexpr Wh3U128 wh3_tail_inv(Wh3U128 a, uint32_t tail_bytes) noe
 static inline void wh3_split_sparse_lanes(uint32_t block_bytes,
                                    uint32_t& out_num_u64_lanes,
                                    uint32_t& out_tail_bytes) noexcept {
+    // P2A-P0-13: Guard sub-7-byte inputs against `(block_bytes >> 3u) - 1u` unsigned wraparound.
+    if (block_bytes < 7u) {
+        out_num_u64_lanes = 0u;
+        out_tail_bytes    = block_bytes;
+        return;
+    }
     const uint32_t rem = block_bytes & 7u;
     if (rem == 0u) {
         out_num_u64_lanes = block_bytes >> 3u;

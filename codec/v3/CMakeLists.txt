@@ -31,7 +31,8 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x8
             -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2
             -mno-avx -mno-avx2 -mno-avx512f
             -mno-pclmul -mno-vpclmulqdq -mno-gfni -mno-aes -mno-sha
-            -mno-popcnt -mno-bmi -mno-bmi2 -mno-lzcnt)
+            -mno-popcnt -mno-bmi -mno-bmi2 -mno-lzcnt
+            -mno-movbe -mno-adx -mno-f16c -mno-fma)
         string(MAKE_C_IDENTIFIER "wh3_rst${_rst}" _rst_var)
         check_cxx_compiler_flag("${_rst}" ${_rst_var})
         if(${_rst_var})
@@ -59,10 +60,10 @@ elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
             endif()
             if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 list(APPEND _wh3_arm64_baseline_flags
-                    -Xclang -target-feature -Xclang -sha3
-                    -Xclang -target-feature -Xclang -crypto
-                    -Xclang -target-feature -Xclang -sve
-                    -Xclang -target-feature -Xclang -lse)
+                    "SHELL:-Xclang -target-feature -Xclang -sha3"
+                    "SHELL:-Xclang -target-feature -Xclang -crypto"
+                    "SHELL:-Xclang -target-feature -Xclang -sve"
+                    "SHELL:-Xclang -target-feature -Xclang -lse")
             endif()
         endif()
     endif()
@@ -84,15 +85,17 @@ function(wirehair_v3_configure_object target export_def pic_flag)
     endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /GR- /EHs-c-)
-        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            target_compile_options(${target} PRIVATE /constexpr:steps1000000)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${target} PRIVATE /clang:-fno-lto /clang:-Wvla /clang:-Werror=vla)
+        else()
+            target_compile_options(${target} PRIVATE /GL- /constexpr:steps1000000)
         endif()
         if(WIREHAIR_STRICT_WARNINGS)
             target_compile_options(${target} PRIVATE /WX)
         endif()
     else()
         target_compile_options(${target} PRIVATE
-            -Wall -Wextra -fno-exceptions -fno-rtti -fno-lto)
+            -Wall -Wextra -Wvla -Werror=vla -fno-exceptions -fno-rtti -fno-lto)
         if(WIREHAIR_STRICT_WARNINGS)
             target_compile_options(${target} PRIVATE -Wpedantic -Werror)
         endif()
@@ -117,7 +120,8 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
 
     set(_obj_exprs "$<TARGET_OBJECTS:${_core_tgt}>")
 
-    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    # P2A-P1-24: Runtime x86 CPUID+XGETBV dispatch is x86_64-only; do not compile dead SIMD TUs on 32-bit i386.
+    if(NOT MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         if(_wh3_f_ssse3 AND _wh3_f_sse41 AND _wh3_f_pclmul)
             set(_t "wirehair_v3_isa_ssse3${suffix}")
             add_library(${_t} OBJECT kernels/wh3_kernels_ssse3.cpp)

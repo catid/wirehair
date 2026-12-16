@@ -141,8 +141,12 @@ bool sample_pc_support_impl(const Wh3PcParams& pm,
                             uint8_t* out_deg,
                             uint32_t start_retry = 0u) noexcept {
     const Wh3SupportRule& rule = pm.rule;
-    const uint64_t w_pow  = uint64_t{1u} << rule.draw_w;
-    const uint64_t w_mask = w_pow - 1ULL;
+    if (rule.draw_w == 0u || rule.draw_w > 24u || rule.max_supp_deg == 0u || rule.max_supp_deg > 6u ||
+        5u + rule.max_supp_deg * rule.draw_w > 128u) {
+        return false;
+    }
+    const uint32_t w_pow32 = 1u << rule.draw_w;
+    const uint64_t w_mask  = static_cast<uint64_t>(w_pow32) - 1ULL;
     const uint32_t bases[2] = {0u, pm.a};
     const uint32_t pops[2]  = {pm.a, pm.p};
 
@@ -152,7 +156,24 @@ bool sample_pc_support_impl(const Wh3PcParams& pm,
     if (fixed_sel < rule.sel_t0)      { d = rule.d0_a; hp = rule.d0_p; }
     else if (fixed_sel < rule.sel_t1) { d = rule.d1_a; hp = rule.d1_p; }
     else                              { d = rule.d2_a; hp = 0u; }
+    if (d > pm.a || hp > pm.p || d + hp > rule.max_supp_deg) {
+        return false;
+    }
     const uint32_t take[2] = {d, hp};
+
+    // P2-OPT-13: Precompute 32-bit rejection thresholds once across retries, and restrict Floyd
+    // duplicate scan strictly to the current disjoint segment (`[0..a)` vs `[a..a+p)`).
+    uint32_t pre_thresh[6];
+    {
+        uint32_t ti = 0u;
+        for (uint32_t seg = 0u; seg < 2u; ++seg) {
+            const uint32_t m_pop = pops[seg];
+            const uint32_t t_cnt = take[seg];
+            for (uint32_t j = m_pop - t_cnt; j < m_pop; ++j) {
+                pre_thresh[ti++] = w_pow32 % (j + 1u);
+            }
+        }
+    }
 
     for (uint32_t retry = start_retry; retry < 16u; ++retry) {
         const uint64_t ctr_lo = static_cast<uint64_t>(pkt_id) | (static_cast<uint64_t>(retry) << 33u);
@@ -163,13 +184,10 @@ bool sample_pc_support_impl(const Wh3PcParams& pm,
         uint32_t cnt = 0u;
         bool ok = true;
         for (uint32_t seg = 0u; seg < 2u; ++seg) {
-            const uint32_t base  = bases[seg];
-            const uint32_t m_pop = pops[seg];
-            const uint32_t t_cnt = take[seg];
-            if (t_cnt > m_pop) {
-                ok = false;
-                break;
-            }
+            const uint32_t base      = bases[seg];
+            const uint32_t m_pop     = pops[seg];
+            const uint32_t t_cnt     = take[seg];
+            const uint32_t seg_start = cnt;
             for (uint32_t j = m_pop - t_cnt; j < m_pop; ++j) {
                 const uint32_t bit_off = 5u + cnt * rule.draw_w;
                 uint64_t x_t = 0ULL;
@@ -185,15 +203,14 @@ bool sample_pc_support_impl(const Wh3PcParams& pm,
 
                 const uint64_t R_t    = static_cast<uint64_t>(j + 1u);
                 const uint64_t prod   = x_t * R_t;
-                const uint64_t r_mod  = prod & w_mask;
-                const uint64_t thresh = w_pow % R_t;
-                if (r_mod < thresh) {
+                const uint32_t r_mod  = static_cast<uint32_t>(prod & w_mask);
+                if (r_mod < pre_thresh[cnt]) {
                     ok = false;
                     break;
                 }
                 const ColIdx pos = static_cast<ColIdx>(base + static_cast<uint32_t>(prod >> rule.draw_w));
                 bool exists = false;
-                for (uint32_t prev = 0u; prev < cnt; ++prev) {
+                for (uint32_t prev = seg_start; prev < cnt; ++prev) {
                     if (out_cols[prev] == pos) {
                         exists = true;
                         break;
@@ -205,6 +222,10 @@ bool sample_pc_support_impl(const Wh3PcParams& pm,
         }
 
         if (ok) {
+            // P2A-P2-05: Canonicalize unused stride-6 tail slots with sentinel matching batched sampler.
+            for (uint32_t pad = cnt; pad < 6u; ++pad) {
+                out_cols[pad] = col_sentinel<ColIdx>();
+            }
             if (out_deg != nullptr) *out_deg = static_cast<uint8_t>(cnt);
             return true;
         }
@@ -283,8 +304,11 @@ WH3_NOINLINE void batch_support_worker(void* raw_ctx, uint32_t task_idx) noexcep
     auto* ctx = static_cast<BatchSupportTaskCtx<ColIdx>*>(raw_ctx);
     const size_t total = ctx->total_count;
     const size_t tcnt  = ctx->task_count;
-    const size_t beg   = (total * task_idx) / tcnt;
-    const size_t end   = (total * (task_idx + 1u)) / tcnt;
+    // P2A-P2-06: Overflow-free range partition on both LP64 and ILP32.
+    const size_t q_div = total / tcnt;
+    const size_t r_mod = total % tcnt;
+    const size_t beg   = q_div * task_idx + (r_mod * task_idx) / tcnt;
+    const size_t end   = q_div * (task_idx + 1u) + (r_mod * (task_idx + 1u)) / tcnt;
     if (end <= beg) {
         ctx->task_ok[task_idx] = 1u;
         return;
@@ -604,28 +628,37 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
     uint16_t* col_rows = start_trivial_array<uint16_t>(
         base + off, static_cast<size_t>(pm.n) * static_cast<size_t>(max_d));
     off += col_rows_b;
+    // S2B-OPT-01: Reuse `row_deg` in-place as the CSR scatter cursor `row_cur` (-106 KiB scratch at 262K!).
     uint32_t* row_deg = start_trivial_array<uint32_t>(base + off, static_cast<size_t>(pm.s));
-    off += hist_stride;
-    uint32_t* row_cur = start_trivial_array<uint32_t>(base + off, static_cast<size_t>(pm.s));
 
     std::memset(row_deg, 0, static_cast<size_t>(pm.s) * sizeof(uint32_t));
 
     SipStreamBatch rng;
-    const uint32_t chk_hint = ((pm.c0 <= 4u) && pm.c1 == 1u && pm.s <= 32768u && (pm.c0 == 2u || pm.s <= 128u))
+    const uint32_t chk_hint = ((pm.c0 <= 5u) && pm.c1 == 1u && pm.s <= 32768u && (pm.c0 == 2u || pm.s <= 128u))
         ? pm.n : ~0u;
     rng.init(keys.chk_k0, keys.chk_k1, &kt, chk_hint);
     if (pm.c0 == 2u && pm.c1 == 1u && pm.s >= 4u && pm.s <= 32768u) {
-        // Branchless 1-word (3x21b + 1b) distinct triple sampler (0 coin-flip branches, 1.75x fewer SipHashes!)
+        // Branchless 1-word distinct triple sampler; Regime B-hi (K in [513..2048]) uses 25% deg-3 / 75% deg-2
+        // (mean sparse degree 2.25, S2B-OPT-04) via top 2 bits == 3, while other regimes use 50% deg-3 (w >> 63).
+        const bool bias_225 = (pm.k >= 769u && pm.k <= 2048u);
         const uint64_t s0 = pm.s;
         const uint64_t s1 = pm.s - 1u;
         const uint64_t s2 = pm.s - 2u;
         for (uint32_t i = 0u; i < pm.n; ++i) {
             const uint64_t w    = rng.next_u64();
-            const uint32_t has3 = static_cast<uint32_t>(w >> 63u);
-            const uint32_t r0   = static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
-            uint32_t r1         = static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
+            const uint32_t has3 = bias_225
+                ? static_cast<uint32_t>((w >> 62u) == 3ULL)
+                : static_cast<uint32_t>(w >> 63u);
+            const uint32_t r0   = bias_225
+                ? static_cast<uint32_t>(((w & 0xFFFFFULL) * s0) >> 20u)
+                : static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
+            uint32_t r1         = bias_225
+                ? static_cast<uint32_t>((((w >> 20u) & 0x1FFFFFULL) * s1) >> 21u)
+                : static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
             r1 += (r1 >= r0) ? 1u : 0u;
-            uint32_t r2         = static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
+            uint32_t r2         = bias_225
+                ? static_cast<uint32_t>((((w >> 41u) & 0x1FFFFFULL) * s2) >> 21u)
+                : static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
             const uint32_t lo01 = (r0 < r1) ? r0 : r1;
             const uint32_t hi01 = (r0 < r1) ? r1 : r0;
             r2 += (r2 >= lo01) ? 1u : 0u;
@@ -703,6 +736,87 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
                 }
             }
         }
+    } else if (pm.c0 == 5u && pm.c1 == 1u && pm.s >= 8u && pm.s <= 128u) {
+        // Branchless 1-word (6x10b + 1b) Lehmer unranking sampler (100% distinct rows in [0..s-1], 3.5x fewer SipHashes!)
+        const uint32_t s0 = pm.s;
+        const uint32_t s1 = pm.s - 1u;
+        const uint32_t s2 = pm.s - 2u;
+        const uint32_t s3 = pm.s - 3u;
+        const uint32_t s4 = pm.s - 4u;
+        const uint32_t s5 = pm.s - 5u;
+        for (uint32_t i = 0u; i < pm.n; ++i) {
+            const uint64_t w     = rng.next_u64();
+            const uint32_t extra = static_cast<uint32_t>(w >> 63u);
+            const uint32_t draws = 5u + extra;
+
+            const uint32_t r0 = static_cast<uint32_t>(((w & 0x3FFULL) * s0) >> 10u);
+            uint32_t r1       = static_cast<uint32_t>((((w >> 10u) & 0x3FFULL) * s1) >> 10u);
+            r1 += (r1 >= r0) ? 1u : 0u;
+            uint32_t a0 = (r0 < r1) ? r0 : r1;
+            uint32_t a1 = (r0 < r1) ? r1 : r0;
+
+            uint32_t r2 = static_cast<uint32_t>((((w >> 20u) & 0x3FFULL) * s2) >> 10u);
+            r2 += (r2 >= a0) ? 1u : 0u;
+            r2 += (r2 >= a1) ? 1u : 0u;
+            uint32_t b0 = a0, b1 = a1, b2 = r2;
+            if (b2 < b1) { uint32_t t = b1; b1 = b2; b2 = t; if (b1 < b0) { t = b0; b0 = b1; b1 = t; } }
+
+            uint32_t r3 = static_cast<uint32_t>((((w >> 30u) & 0x3FFULL) * s3) >> 10u);
+            r3 += (r3 >= b0) ? 1u : 0u;
+            r3 += (r3 >= b1) ? 1u : 0u;
+            r3 += (r3 >= b2) ? 1u : 0u;
+            uint32_t c0s = b0, c1s = b1, c2s = b2, c3s = r3;
+            if (c3s < c2s) {
+                uint32_t t = c2s; c2s = c3s; c3s = t;
+                if (c2s < c1s) {
+                    t = c1s; c1s = c2s; c2s = t;
+                    if (c1s < c0s) { t = c0s; c0s = c1s; c1s = t; }
+                }
+            }
+
+            uint32_t r4 = static_cast<uint32_t>((((w >> 40u) & 0x3FFULL) * s4) >> 10u);
+            r4 += (r4 >= c0s) ? 1u : 0u;
+            r4 += (r4 >= c1s) ? 1u : 0u;
+            r4 += (r4 >= c2s) ? 1u : 0u;
+            r4 += (r4 >= c3s) ? 1u : 0u;
+
+            uint16_t* cr = col_rows + static_cast<size_t>(i) * max_d;
+            cr[0] = static_cast<uint16_t>(r0);
+            cr[1] = static_cast<uint16_t>(r1);
+            cr[2] = static_cast<uint16_t>(r2);
+            cr[3] = static_cast<uint16_t>(r3);
+            cr[4] = static_cast<uint16_t>(r4);
+            row_deg[r0] += 1u;
+            row_deg[r1] += 1u;
+            row_deg[r2] += 1u;
+            row_deg[r3] += 1u;
+            row_deg[r4] += 1u;
+            if (max_d >= 6u) {
+                if (draws >= 6u) {
+                    uint32_t d0s = c0s, d1s = c1s, d2s = c2s, d3s = c3s, d4s = r4;
+                    if (d4s < d3s) {
+                        uint32_t t = d3s; d3s = d4s; d4s = t;
+                        if (d3s < d2s) {
+                            t = d2s; d2s = d3s; d3s = t;
+                            if (d2s < d1s) {
+                                t = d1s; d1s = d2s; d2s = t;
+                                if (d1s < d0s) { t = d0s; d0s = d1s; d1s = t; }
+                            }
+                        }
+                    }
+                    uint32_t r5 = static_cast<uint32_t>((((w >> 50u) & 0x3FFULL) * s5) >> 10u);
+                    r5 += (r5 >= d0s) ? 1u : 0u;
+                    r5 += (r5 >= d1s) ? 1u : 0u;
+                    r5 += (r5 >= d2s) ? 1u : 0u;
+                    r5 += (r5 >= d3s) ? 1u : 0u;
+                    r5 += (r5 >= d4s) ? 1u : 0u;
+                    cr[5] = static_cast<uint16_t>(r5);
+                    row_deg[r5] += 1u;
+                } else {
+                    cr[5] = 0xFFFFu;
+                }
+            }
+        }
     } else {
         // Exact O(draws) Floyd without-replacement precode row sampler (BUG-24: 100% distinct, 0 retry loops!)
         const uint32_t c1_mask = (uint32_t{1u} << pm.c1) - 1u;
@@ -734,10 +848,12 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
     }
 
     uint32_t total_nnz = 0u;
+    uint32_t* row_cur  = row_deg;
     for (uint32_t r = 0u; r < pm.s; ++r) {
+        const uint32_t d   = row_deg[r];
         precode_offsets[r] = total_nnz;
-        row_cur[r] = total_nnz;
-        total_nnz += row_deg[r];
+        row_cur[r]         = total_nnz;
+        total_nnz         += d;
     }
     precode_offsets[pm.s] = total_nnz;
     *out_nnz = total_nnz;
@@ -811,7 +927,7 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         const uint64_t inv2 = make_inv42(m2);
         const uint32_t pop_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pop);
         if (pm.n <= 200u) {
-            // True uniform without-replacement 3D tag triples across K <= 128 (Regimes A0..A1a):
+            // True uniform without-replacement 3D tag triples for pm.n <= 200 (K <= 120):
             // L1D-hot <= 2 KiB open-addressing table.
             const uint32_t hcap = (pm.n <= 128u) ? 256u : 512u;
             const uint32_t hmask = hcap - 1u;
@@ -847,7 +963,7 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
                 tag_coords_3[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);
             }
         } else {
-            // Exact O(1)-per-column 3-round Generalized Feistel bijection on Z_m^3 (pm.n > 4,608, 0 B arena!):
+            // Exact O(1)-per-column Generalized Feistel bijection on Z_m^3 (pm.n > 200, 0 B scratch):
             auto gcd_u32 = [](uint32_t a, uint32_t b) noexcept -> uint32_t {
                 while (b != 0u) {
                     const uint32_t t = a % b;
@@ -881,8 +997,9 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
                 ++dz;
                 if (dz >= m) dz = 1u;
             }
-            // Exact O(1)-per-column 5-round Generalized Feistel bijection on Z_m^3 (0 B scratch, 0 memset,
-            // 0 hash probes, 0 divisions; 5 rounds breaks all 3-round linear-odometer 4-rectangles incl. BUG-07!):
+            // Exact O(1)-per-column Generalized Feistel bijection on Z_m^3 (5 rounds for 200 < pm.n <= 8,192;
+            // 3 rounds for pm.n > 8,192): proven bijective (unique 3D tag triple per column when pm.n <= m^3),
+            // decorrelating linear-odometer steps jointly with the sparse LDPC precode (P2A-P1-20):
             for (uint32_t i = 0u; i < pm.n; ++i) {
                 uint32_t u1 = u + sbox0[v];
                 if (u1 >= m) u1 -= m;
@@ -955,7 +1072,12 @@ bool Wh3LayoutPlanner::alloc_raw(void** ptr_out,
         ok = false;
         return false;
     }
+    // P2A-P2-07: Enforce power-of-two alignment <= WIREHAIR_V3_ARENA_ALIGNMENT (64 B).
     const size_t eff_align = (align == 0u) ? 1u : align;
+    if (eff_align > WIREHAIR_V3_ARENA_ALIGNMENT || (eff_align & (eff_align - 1u)) != 0u) {
+        ok = false;
+        return false;
+    }
     size_t start_off = 0u;
     for (;;) {
         if (bytes > (~size_t{0u}) - start_off) {
@@ -1036,24 +1158,24 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
     p.tag_dim = 3u;  // Unified 3D (x, y, z) without-replacement scatter for ALL K in 2..262,144
 
     if (k <= 16u) {
-        // Regime A0: Tiny K in [2 .. 16] (h = 48, tag_m = 47, exact degree-6 fastpath, < 1.8e-7 K+0)
+        // Regime A0: Tiny K in [2 .. 16] (h = 48, s = 12..16 -> n(16) = 80, p = 20..24, c0 = 5 1-word Lehmer, P_lb <= 7.86e-7)
         p.s            = (8u + (k + 1u) / 2u <= 12u) ? 12u : align_up(8u + (k + 1u) / 2u, 4u);
         p.p            = (16u + (k + 1u) / 2u <= 20u) ? 20u : align_up(16u + (k + 1u) / 2u, 4u);
         p.tag_m        = 47u;
-        p.c0           = 3u;
+        p.c0           = 5u;
         p.c1           = 1u;
         p.default_ucap = align_up(p.p + 56u, 16u);
 
         p.rule.draw_w       = 20u;
         p.rule.max_supp_deg = 6u;
-        p.rule.sel_t0       = 12u; p.rule.d0_a = 3u; p.rule.d0_p = 3u;
-        p.rule.sel_t1       = 20u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
+        p.rule.sel_t0       = 10u; p.rule.d0_a = 3u; p.rule.d0_p = 3u;
+        p.rule.sel_t1       = 21u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
-    } else if (k <= 48u) {
-        // Regime A1a-lo: Small K in [17 .. 48] (h = 48, tag_m = 47, exact degree-6, < 4.1e-7 K+0)
+    } else if (k <= 63u) {
+        // Regime A1a-lo: Small K in [17 .. 63] (h = 48, s = 20..16 -> n(63) = 127, p = 28..36, c0 = 5 1-word Lehmer)
         p.h            = 48u;
-        p.s            = 28u;
-        p.p            = align_up(28u + ((k - 16u) * 12u) / 32u, 4u);
+        p.s            = (k <= 40u) ? 20u : ((k <= 44u) ? (60u - k) : 16u);
+        p.p            = align_up(28u + ((k - 16u) * 8u) / 46u, 4u);
         p.tag_m        = 47u;
         p.c0           = 5u;
         p.c1           = 1u;
@@ -1061,48 +1183,64 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
 
         p.rule.draw_w       = 20u;
         p.rule.max_supp_deg = 6u;
-        p.rule.sel_t0       = 13u; p.rule.d0_a = 3u; p.rule.d0_p = 3u;
-        p.rule.sel_t1       = 24u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
+        p.rule.sel_t0       = 10u; p.rule.d0_a = 3u; p.rule.d0_p = 3u;
+        p.rule.sel_t1       = 25u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
     } else if (k <= 128u) {
-        // Regime A1a-hi: Small K in [49 .. 128] (h = 32, p = 32, tag_m = 29, s = 24..32 -> q == 0, 6.25e-7 < 10^-6 K+0!)
-        p.h            = 32u;
-        p.s            = align_up(24u + ((k - 48u) * 8u) / 80u, 4u);
-        p.p            = 32u;
-        p.tag_m        = 29u;
-        p.c0           = 4u;
+        // Regime A1a-hi: Small K in [64 .. 128] (h = 24 3x3 GFNI pencil!, s = 40 -> n(64) = 128 <= 128!, p = 24..32 -> q == 0 at K=64!, tag_m = 17 -> m3_blk = 7, c0 = 5 1-word Lehmer)
+        p.h            = 24u;
+        p.s            = 40u;
+        p.p            = (k <= 68u) ? 24u : ((k <= 96u) ? 28u : 32u);
+        p.tag_m        = 17u;
+        p.c0           = 5u;
         p.c1           = 1u;
-        p.default_ucap = align_up(p.p + 72u, 16u);
+        p.default_ucap = 96u;
 
         p.rule.draw_w       = 20u;
         p.rule.max_supp_deg = 6u;
-        p.rule.sel_t0       = 14u; p.rule.d0_a = 3u; p.rule.d0_p = 3u;
-        p.rule.sel_t1       = 25u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
+        p.rule.sel_t0       = 8u;  p.rule.d0_a = 3u; p.rule.d0_p = 3u;
+        p.rule.sel_t1       = 22u; p.rule.d1_a = 4u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
     } else if (k <= 256u) {
-        // Regime A1b: Small-Mid K in [129 .. 256] (subcritical 2a+4p/3a+3p/6a -> avg_u ~ 55 <= 64 1-word RREF, r_blk ~ 3!)
+        // Regime A1b: Small-Mid K in [129 .. 256] (h = 32, s = 36..40 -> n(129)=197 >= 192, p = 48 -> 1-word F64 RREF, c0 = 4 1-word Lehmer, P_lb <= 7.75e-7)
         p.h            = 32u;
-        p.s            = align_up(24u + (k * 12u) / 256u, 4u);
-        p.p            = 44u;
+        p.s            = (k <= 192u) ? 36u : 40u;
+        p.p            = 48u;
         p.tag_m        = 29u;
         p.c0           = 4u;
         p.c1           = 1u;
-        p.default_ucap = align_up(p.p + 64u, 16u);
+        p.default_ucap = 112u;
+
+        p.rule.draw_w       = 20u;
+        p.rule.max_supp_deg = 6u;
+        p.rule.sel_t0       = 13u; p.rule.d0_a = 2u; p.rule.d0_p = 4u;
+        p.rule.sel_t1       = 23u; p.rule.d1_a = 3u; p.rule.d1_p = 3u;
+        p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
+    } else if (k <= 512u) {
+        // Regime B-lo: Low-Mid K in [257 .. 512] (h = 48, s = 36..48, p = 60..88, exact deg-6, P_lb <= 4.48e-7)
+        p.h            = 48u;
+        p.s            = align_up(36u + ((k - 256u) * 12u) / 256u, 4u);
+        p.p            = align_up(60u + ((k - 256u) * 28u) / 256u, 4u);
+        p.tag_m        = 31u;
+        p.c0           = 2u;
+        p.c1           = 1u;
+        p.default_ucap = align_up(p.p + 52u, 8u);
 
         p.rule.draw_w       = 20u;
         p.rule.max_supp_deg = 6u;
         p.rule.sel_t0       = 16u; p.rule.d0_a = 2u; p.rule.d0_p = 4u;
-        p.rule.sel_t1       = 23u; p.rule.d1_a = 3u; p.rule.d1_p = 3u;
+        p.rule.sel_t1       = 24u; p.rule.d1_a = 3u; p.rule.d1_p = 3u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
-    } else if (k <= 512u) {
-        // Regime B-lo: Low-Mid K in [257 .. 512] (2a+4p / 3a+3p / 6a exact degree-6, subcritical 2-core, < 4.3e-7 K+0)
-        p.h            = 48u;
-        p.s            = align_up(24u + (k * 40u) / 1024u, 4u);
-        p.p            = align_up(60u + ((k - 256u) * 28u) / 768u, 4u);
+    } else if (k <= 1024u) {
+        // Regime B-hi-lo: Low-Mid K in [513 .. 1,024] (h = 32, s = 64..72 -> n(513)=609 >= 608, p = 80..88,
+        // exact deg-6 2a+4p/3a+3p/6a -> 2-word F128 RREF (u ~ 88, q ~ 56, r_blk = 7!), default_ucap = 144, P_lb <= 1.53e-7!)
+        p.h            = 32u;
+        p.s            = (k == 513u) ? 64u : align_up(64u + ((k - 512u) * 8u) / 512u, 4u);
+        p.p            = align_up(80u + ((k - 512u) * 8u) / 512u, 4u);
+        p.default_ucap = 144u;
         p.tag_m        = 31u;
         p.c0           = 2u;
         p.c1           = 1u;
-        p.default_ucap = align_up(p.p + 56u, 8u);
 
         p.rule.draw_w       = 20u;
         p.rule.max_supp_deg = 6u;
@@ -1110,35 +1248,47 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
         p.rule.sel_t1       = 22u; p.rule.d1_a = 3u; p.rule.d1_p = 3u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
     } else if (k <= 2048u) {
-        // Regime B-hi: Low-Mid K in [513 .. 2,048] (h = 32 -> 4x4 pencil + h2_blk=8, 2-word RREF, p = 100..108..168, 0/1M K+0!)
-        p.h = 32u;
-        if (k <= 1024u) {
-            p.s            = align_up(56u + ((k - 512u) * 32u) / 512u, 4u);
-            p.p            = 88u;
-            p.default_ucap = 136u;
-        } else {
-            p.s            = align_up(64u + ((k - 1024u) * 96u) / 1024u, 4u);
-            p.p            = align_up(108u + ((k - 1024u) * 60u) / 1024u, 4u);
-            p.default_ucap = align_up(p.p + 48u, 8u);
-        }
+        // Regime B-hi-hi: Low-Mid K in [1,025 .. 2,048] (h = 32, s = 72..168 -> n(1025)=1129 >= 1128, p = 128..176, 3-word F192 SWAR RREF, P_lb <= 7.25e-7)
+        p.h            = 32u;
+        p.s            = align_up(72u + ((k - 1024u) * 96u) / 1024u, 4u);
+        p.p            = align_up(128u + ((k - 1024u) * 48u) / 1024u, 4u);
+        p.default_ucap = align_up(p.p + 48u, 8u);
         p.tag_m        = 31u;
         p.c0           = 2u;
         p.c1           = 1u;
 
-        p.rule.draw_w       = 20u;
+        p.rule.draw_w       = 24u;
         p.rule.max_supp_deg = 5u;
-        p.rule.sel_t0       = 16u; p.rule.d0_a = 2u; p.rule.d0_p = 3u;
+        p.rule.sel_t0       = 14u; p.rule.d0_a = 2u; p.rule.d0_p = 3u;
         p.rule.sel_t1       = 21u; p.rule.d1_a = 3u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 5u;  p.rule.pad0 = 0u;
     } else if (k <= 4096u) {
-        // Regime C: Mid K in [2,049 .. 4,096] (Subcritical 2-core 5-XOR, <= 1.090x RAM at K=4,096, < 7.1e-7 K+0)
+        // Regime C: Mid K in [2,049 .. 4,096] (h = 48, p = 184..224, <= 1.090x RAM at K=4,096 E=32, P_lb <= 2.62e-7)
         p.s = align_up(static_cast<uint32_t>((static_cast<uint64_t>(k) * 96u + 1023u) / 1024u), 8u);
         if (k > 3840u) p.s += 8u;
         p.p            = align_up(180u + ((k - 2048u) * 44u) / 2048u, 8u);
         p.tag_m        = 47u;
         p.c0           = 2u;
         p.c1           = 1u;
-        p.default_ucap = align_up(p.p + 40u, 16u);
+        p.default_ucap = align_up(p.p + 48u, 16u);
+
+        p.rule.draw_w       = 24u;
+        p.rule.max_supp_deg = 5u;
+        p.rule.sel_t0       = 17u; p.rule.d0_a = 2u; p.rule.d0_p = 3u;
+        p.rule.sel_t1       = 22u; p.rule.d1_a = 3u; p.rule.d1_p = 2u;
+        p.rule.d2_a         = 5u;  p.rule.pad0 = 0u;
+    } else if (k <= 16384u) {
+        // Regime D-lo: Mid-Large Pc16 K in [4,097 .. 16,384] (h = 32, monotonic s = 408..1664 -> n(4097)=4537 >= 4536,
+        // p = 192..256 (+80-col ucap slack -> 0/600K L100 NeedMore) & <= 1.0898x 1T RAM across ALL K=4,097..16,384 E=32, P_lb <= 2.18e-7)
+        p.h            = 32u;
+        p.s            = align_up(408u + static_cast<uint32_t>((static_cast<uint64_t>(k - 4096u) * 1256u) / 12288u), 8u);
+        p.p            = align_up(192u + ((k - 4096u) * 64u) / 12288u, 8u);
+        p.tag_m        = (k <= 6144u) ? 47u : 55u;
+        p.c0           = 2u;
+        p.c1           = 1u;
+        p.default_ucap = (k <= 4352u)
+            ? 272u
+            : align_up(272u + static_cast<uint32_t>((static_cast<uint64_t>(k - 4352u) * 304u) / 12032u), 16u);
 
         p.rule.draw_w       = 24u;
         p.rule.max_supp_deg = 5u;
@@ -1146,14 +1296,14 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
         p.rule.sel_t1       = 22u; p.rule.d1_a = 3u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 5u;  p.rule.pad0 = 0u;
     } else if (k <= 60000u) {
-        // Regime D: Upper-Mid Pc16 K in [4,097 .. 60,000] (uint16_t, N <= 65,488 <= 65,533, < 7.0e-7 K+0)
-        if (k <= 16384u) p.h = 32u;
+        // Regime D-hi: Upper-Mid Pc16 K in [16,385 .. 60,000] (h = 48, monotonic N <= 65,488 <= 65,533, P_lb <= 8.65e-8)
+        p.h = 48u;
         const uint32_t s_base     = static_cast<uint32_t>((static_cast<uint64_t>(k) * 104u + 1023u) / 1024u);
-        const uint32_t s_ideal    = align_up(s_base + ((k <= 16384u) ? 96u : 0u), 32u);
-        const uint32_t s_pc16_cap = (65488u - p.h - k) & ~15u;
+        const uint32_t s_ideal    = align_up(s_base, 32u);
+        const uint32_t s_pc16_cap = 65488u - p.h - k;
         p.s     = (s_ideal < s_pc16_cap) ? s_ideal : s_pc16_cap;
-        p.p     = (k <= 16384u) ? 128u : 256u;
-        p.tag_m = (k <= 6144u) ? 47u : ((k <= 16384u) ? 55u : ((k <= 32768u) ? 80u : 87u));
+        p.p     = 256u;
+        p.tag_m = (k <= 32768u) ? 80u : 87u;
         p.c0    = 2u;
         p.c1    = 1u;
 
@@ -1165,19 +1315,16 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
         p.rule.d1_a         = 3u;  p.rule.d1_p = 2u;
         p.rule.d2_a         = 5u;  p.rule.pad0 = 0u;
 
-        p.default_ucap = clamped
-            ? align_up(384u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 15u) / 1024u), 64u)
-            : ((k < 16384u)
-                ? align_up(136u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 27u) / 1024u), 16u)
-                : align_up(320u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 15u) / 1024u), 64u));
+        p.default_ucap = align_up((clamped ? 384u : 320u) + static_cast<uint32_t>((static_cast<uint64_t>(k) * 15u) / 1024u), 64u);
     } else {
-        // Regime E: Large Pc32 K in [60,001 .. 262,144] (uint32_t, 5-hypergraph 2-core critical point)
+        // Regime E: Large Pc32 K in [60,001 .. 262,144] (uint32_t, <= 1.098x RAM at E=32, P_lb <= 8.47e-8)
         p.s            = align_up(static_cast<uint32_t>((static_cast<uint64_t>(k) * 104u + 1023u) / 1024u), 64u);
-        p.p            = align_up(208u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 112u) / 262144u), 32u);
+        p.p            = (k <= 131072u) ? 256u : 320u;
         p.tag_m        = 87u;
         p.c0           = 2u;
         p.c1           = 1u;
-        p.default_ucap = align_up(384u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 78u) / 8192u), 32u);
+        const uint32_t ucap_e = align_up(384u + static_cast<uint32_t>((static_cast<uint64_t>(k) * 76u) / 8192u), 32u);
+        p.default_ucap = (ucap_e < 1280u) ? 1280u : ucap_e;
 
         p.rule.draw_w       = 24u;
         p.rule.max_supp_deg = 5u;
@@ -1280,8 +1427,8 @@ bool wh3_sample_pc_support_batch_u32(const Wh3PcParams& pm, const Wh3PrfKeys& ke
 
 size_t wh3_build_precode_scratch_bytes(const Wh3PcParams& pm, bool /*use_u32*/) noexcept {
     const size_t max_col_deg = static_cast<size_t>(pm.c0 + pm.c1);
+    // S2B-OPT-01: `row_deg` is reused in-place as `row_cur`, needing only 1 histogram array!
     const size_t pass1 = wh3_align_up_64(static_cast<size_t>(pm.n) * max_col_deg * sizeof(uint16_t)) +
-                         wh3_align_up_64(static_cast<size_t>(pm.s) * sizeof(uint32_t)) +
                          wh3_align_up_64(static_cast<size_t>(pm.s) * sizeof(uint32_t));
     size_t pass2 = 0u;
     if (pm.tag_dim == 2u) {

@@ -97,15 +97,41 @@ FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_result_string",
 })
 
-assert len(FROZEN_WIREHAIR_2_0_EXPORTS) == 53
-assert len(FROZEN_WIREHAIR_3_0_EXPORTS) == 20
+if len(FROZEN_WIREHAIR_2_0_EXPORTS) != 53 or len(FROZEN_WIREHAIR_3_0_EXPORTS) != 20:
+    raise RuntimeError("Corrupted frozen ABI manifest constants")
 
+# Standalone AVX-512 opmask instructions (forbidden in AVX2_GFNI, AVX2, SSSE3, and baseline x86 — P2A-P1-27):
+FORBIDDEN_AVX512_OPMASK_MNEM = re.compile(
+    r"^(?:kmov[bwdq]|kandn?[bwdq]|kor[bwdq]|kxor[bwdq]|kxnor[bwdq]|knot[bwdq]|"
+    r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
+)
+
+# AVX-512VL / EVEX-exclusive mnemonics that can run unmasked on %xmm/%ymm without %zmm or {%k} (P2A-P1-27):
+FORBIDDEN_AVX512VL_MNEM = re.compile(
+    r"^(?:vpternlog[dq]|vpxor[dq]|vpandn?[dq]|vpor[dq]|"
+    r"vmovdqa(?:32|64)|vmovdqu(?:8|16|32|64)|"
+    r"vprolv?[dq]|vprorv?[dq]|valign[dq]|vdbpsadbw|"
+    r"vpermb|vperm[ti]2[bwdq]|vperm[ti]2p[sd]|vpmultishiftqb|vpshufbitqmb|"
+    r"vpcompress[bwdq]|vpexpand[bwdq]|vpconflict[dq]|vplzcnt[dq]|vpopcnt[bwdq]|"
+    r"vpshldv?[wdq]|vpshrdv?[wdq]|"
+    r"vpmov(?:s|us)?[qd][bw]|vpmov[bwdq]2m|vpmovm2[bwdq]|vpcmpu?[bwdq]|"
+    r"vpbroadcastm(?:b2q|w2d)|vscatter[dq][a-z0-9]*)$"
+)
+
+# Baseline x86-64 (strict SSE2-only) forbids SSE3/SSSE3/SSE4/AVX/AVX2/AVX-512/GFNI/BMI/POPCNT/MOVBE/ADX/opmasks (P2A-P1-27):
 FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
     r"^(v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(1|256)[a-z0-9]*|"
-    r"pshufb|palignr|pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pshufb|palignr|pabs[bwd]|pmaddubsw|phadd[wd]|phaddsw|phsub[wd]|phsubsw|psign[bwd]|pmulhrsw|"
+    r"lddqu|movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
     r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
     r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
-    r"popcnt[wlq]?|tzcnt[wlq]?|lzcnt[wlq]?)$"
+    r"popcnt[wlq]?|tzcnt[wlq]?|lzcnt[wlq]?|crc32[bwlq]?|movbe[wlq]?|"
+    r"adcx[lq]?|adox[lq]?|mulx[lq]?|rorx[lq]?|sarx[lq]?|shlx[lq]?|shrx[lq]?|"
+    r"bextr[lq]?|blsi[lq]?|blsmsk[lq]?|blsr[lq]?|andn[lq]?|pdep[lq]?|pext[lq]?|"
+    r"kmov[bwdq]|kandn?[bwdq]|kor[bwdq]|kxor[bwdq]|kxnor[bwdq]|knot[bwdq]|"
+    r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
 )
 FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
 # Pure-binary Wirehair V3 uses ONLY `vgf2p8affineqb` for 8x8 binary GF(2) bit-panels — ZERO GF(2^8) mul/inv!
@@ -121,9 +147,8 @@ FORBIDDEN_POST_ICELAKE_AVX512 = re.compile(
     r"vpshld[wdq]?|vpshrd[wdq]?|vpshldv[wdq]|vpshrdv[wdq]|vpopcnt[bwdq]|"
     r"v4fmadd[ps]s|v4fnmadd[ps]s|vp4dpwssd(?:s)?)$"
 )
-# Baseline ARMv8.0-A AdvSIMD allows 8-bit `pmull v*.8h, v*.8b, v*.8b` / `pmull2 v*.8h, v*.16b, v*.16b`,
-# but forbids 64-bit crypto `pmull .1q/.2d`, SHA3/EOR3, AES, SHA, CRC32, RCPC2, LSE atomics, DotProd,
-# BF16, FP16, GP-only SME/SVE (`addsvl`, `rdsvl`, `cntp`, `sqinc*`, etc.), and FRINTTS (`frint32*`/`frint64*`):
+# Baseline ARMv8.0-A AdvSIMD forbids 64-bit crypto pmull .1q/.2d, SHA3/EOR3, AES, SHA, CRC32, RCPC2, LSE,
+# DotProd, BF16, FP16, SVE/SME (incl. scalar-reg `addpl`/`addvl`/`rdvl`/`cnt*`), and FRINTTS:
 FORBIDDEN_ARM_NEON_MNEMONIC = re.compile(
     r"^(?:"
     r"eor3|rax1|xar|bcax|aese|aesd|aesmc|aesimc|sha1[a-z0-9]*|sha256[a-z0-9]*|"
@@ -135,7 +160,7 @@ FORBIDDEN_ARM_NEON_MNEMONIC = re.compile(
     r"(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)[a-z]*|swp[a-z]*|cas[a-z]*|"
     r"whilel[teos]|whilewr|whilerw|ptrue|pfalse|"
     r"cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|sqinc[bhwdp]|uqinc[bhwdp]|sqdec[bhwdp]|uqdec[bhwdp]|"
-    r"rdvl|addvl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
+    r"rdvl|addvl|addpl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
     r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|cpyfp[a-z]*|cpyp[a-z]*|setgp[a-z]*"
     r")$"
 )
@@ -152,30 +177,100 @@ ARM_FP16_OPERAND_RE = re.compile(r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])
 FORBIDDEN_ARM_SVE_REG_RE = re.compile(
     r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za(?:\d+)?|zt0|ffr)\b"
 )
-ARM_Q_STACK_SPILL_RE = re.compile(r"^(str|stp|stur|ldr|ldp|ldur)\s+q[0-9]+\b.*\[(?:sp|x29|fp)\b")
-# Innermost-loop %zmm register spill detector (catches direct AND indexed %rsp/%rbp stores & reloads,
-# while allowing intentional non-hot-loop aligned stack buffers like 8-wide SipHash extraction!)
-ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd])\b")
+# P2A-P1-28: include stnp/ldnp and vector struct loads/stores targeting sp/x29/fp!
+ARM_Q_STACK_SPILL_RE = re.compile(
+    r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:sp|x29|fp)\b"
+)
+
+ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
 RSP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rsp[^)]*\)")
 RBP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rbp[^)]*\)")
-X86_INSN_ADDR_RE = re.compile(r"^\s*([0-9a-fA-F]+):\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
-X86_SYM_HDR_RE = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
-X86_BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+([0-9a-fA-F]+)\s+<")
+AVX512_OPMASK_RE = re.compile(r"(?:\{%k[0-7]\}|\{z\}|\{1to\d+\}|\{(?:rn|rd|ru|rz)?-?sae\})")
+# Unified GNU + LLVM x86 symbol header, instruction line, and branch target regexes (P2A-P0-12):
+X86_SYM_HDR_RE = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<(.+)>:\s*$")
+X86_INSN_GNU_RE = re.compile(r"^\s*([0-9a-fA-F]+):\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+X86_INSN_LLVM_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+X86_BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+(?:0x)?([0-9a-fA-F]+)(?:\s+<|$)")
+X86_CALL_TARGET_RE = re.compile(r"^callq?\s+(?:0x)?[0-9a-fA-F]+\s+<(.+)>(?:\s|$)")
+
+# Hot AVX-512 functions audited unconditionally for ZMM stack spills across all instructions (C-BUG-04 + P2A-P1-28):
+HOT_AVX512_ZMM_FUNC_TAGS = (
+    "solve_strip_64",
+    "execute_pencil_64_panels",
+    "solve_krylov_chains",
+    "emit_sparse_64",
+    "panel_matvec",
+    "m4ri_rref",
+    "symbolic_f_and_h",
+    "reverse_tag_prop",
+)
+
+# Pencil/Krylov/Strip function tags audited for BUG-05 vpclmulqdq <= 2 budget (C-BUG-04):
+PENCIL_VPCLMUL_FUNC_TAGS = (
+    "execute_pencil_64_panels",
+    "solve_strip_64",
+    "solve_krylov_chains",
+    "krylov",
+)
+
+
+def parse_x86_disassembly_funcs(text: str) -> List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]]:
+    """Parse BOTH GNU objdump -d -C AND llvm-objdump -d -C x86 disassembly into per-function instruction tuples:
+    (addr, mnem, code_no_comment, raw_code, orig_line, hex_bytes)."""
+    funcs: List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]] = []
+    cur_fn: Optional[str] = None
+    cur_ins: List[Tuple[int, str, str, str, str, str]] = []
+    for raw in text.splitlines():
+        ms = X86_SYM_HDR_RE.match(raw.strip())
+        if ms and "\t" not in raw:
+            if cur_fn is not None:
+                funcs.append((cur_fn, cur_ins))
+            cur_fn = ms.group(1)
+            cur_ins = []
+            continue
+        mi = X86_INSN_GNU_RE.match(raw) or X86_INSN_LLVM_RE.match(raw)
+        if mi and cur_fn is not None:
+            addr = int(mi.group(1), 16)
+            hex_bytes = mi.group(2).strip().lower()
+            raw_code = mi.group(3).strip()
+            code = re.split(r"\s*(?:#|//)\s*", raw_code, maxsplit=1)[0].strip()
+            code = " ".join(code.split())
+            mnem = code.split()[0].lower() if code else ""
+            cur_ins.append((addr, mnem, code, raw_code, raw.strip(), hex_bytes))
+    if cur_fn is not None:
+        funcs.append((cur_fn, cur_ins))
+    return funcs
 
 
 def scan_avx512_hot_loop_zmm_spills(
-    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+    *,
+    require_hot_funcs: bool = False,
 ) -> List[Tuple[str, str]]:
-    """Detect 64-byte %zmm vector register spills/reloads (%rsp/%rbp) inside innermost SIMD back-edge loops."""
+    """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp) in innermost SIMD loops AND across hot AVX-512 functions."""
     spills: List[Tuple[str, str]] = []
+    matched_hot = 0
+
     for fn_name, insns in func_insns:
         if not insns:
             continue
+        is_hot_fn = any(tag in fn_name for tag in HOT_AVX512_ZMM_FUNC_TAGS)
+        if is_hot_fn:
+            matched_hot += 1
+        has_rbp_frame = any(
+            bool(re.match(r"^(?:movq?|leaq?)\s+.*%rsp[^,]*,\s*%rbp$", ins[2]))
+            for ins in insns[:24]
+        )
+        seen_addrs: Set[int] = set()
+
+        # 1. Innermost back-edge loop scan across ALL functions (including call-bearing loops — P2A-P1-28!)
         fn_lo = insns[0][0]
         fn_hi = insns[-1][0]
         addr_set = {ins[0] for ins in insns}
         loops: List[Tuple[int, int]] = []
-        for addr, mnem, _code, raw_code, _orig in insns:
+        for ins in insns:
+            addr, mnem, _code, raw_code = ins[0], ins[1], ins[2], ins[3]
             if not mnem.startswith("j"):
                 continue
             mb = X86_BRANCH_TARGET_RE.match(raw_code)
@@ -184,68 +279,131 @@ def scan_avx512_hot_loop_zmm_spills(
             tgt = int(mb.group(1), 16)
             if fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
                 loops.append((tgt, addr))
-        if not loops:
-            continue
-        max_hi_by_hdr: Dict[int, int] = {}
-        for lo, hi in loops:
-            if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
-                max_hi_by_hdr[lo] = hi
-        natural_loops = sorted(max_hi_by_hdr.items())
-        innermost = [
-            (lo, hi) for lo, hi in natural_loops
-            if not any((lo < lo2 and hi2 <= hi) for lo2, hi2 in natural_loops)
-        ]
-        has_rbp_frame = any(
-            bool(re.match(r"^(?:movq?|leaq?)\s+.*%rsp[^,]*,\s*%rbp$", ins[2]))
-            for ins in insns[:24]
-        )
-        seen_addrs: Set[int] = set()
-        for lo, hi in innermost:
-            body = [ins for ins in insns if lo <= ins[0] <= hi]
-            if any(ins[1] in ("call", "callq") for ins in body):
-                continue
-            zmm_compute_ops = sum(
-                1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
-            )
-            if zmm_compute_ops < 2:
-                continue
-            for addr, mnem, code, _raw_code, orig in body:
+
+        if loops:
+            max_hi_by_hdr: Dict[int, int] = {}
+            for lo, hi in loops:
+                if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
+                    max_hi_by_hdr[lo] = hi
+            natural_loops = sorted(max_hi_by_hdr.items())
+            innermost = [
+                (lo, hi) for lo, hi in natural_loops
+                if not any((lo < lo2 and hi2 <= hi) for lo2, hi2 in natural_loops)
+            ]
+            for lo, hi in innermost:
+                body = [ins for ins in insns if lo <= ins[0] <= hi]
+                has_call = any(ins[1] in ("call", "callq") for ins in body)
+                zmm_compute_ops = sum(
+                    1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
+                )
+                # Audit any loop with >= 2 ZMM compute ops OR any hot-fn loop containing a call + ZMM stack access!
+                if zmm_compute_ops < 2 and not (is_hot_fn and has_call):
+                    continue
+                for ins in body:
+                    addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
+                    if addr in seen_addrs:
+                        continue
+                    is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
+                        has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
+                    )
+                    if "%zmm" in code and is_stack_op and ZMM_MOVE_MNEM_RE.match(mnem):
+                        seen_addrs.add(addr)
+                        spills.append((fn_name, orig))
+
+        # 2. Function-wide ZMM stack-spill check on designated hot AVX-512 functions (C-BUG-04):
+        # Note: skip prologue/epilogue only? No — SysV x86-64 ABI has ZERO callee-saved ZMM registers!
+        # Any %zmm load/store to (%rsp)/(%rbp) in a hot strip/pencil/panel/M4RI kernel is either a spill or stack scratch.
+        if is_hot_fn:
+            for ins in insns:
+                addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
                 if addr in seen_addrs:
                     continue
                 is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
                     has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
                 )
-                if "%zmm" in code and is_stack_op and ZMM_MOVE_MNEM_RE.match(mnem):
-                    seen_addrs.add(addr)
-                    spills.append((fn_name, orig))
+                if "%zmm" in code and is_stack_op:
+                    # Only flag register spill/reload moves (exclude stack-local array loads/stores inside non-loop tail
+                    # helpers ONLY if outside any loop? Wait: check on real TU — if 0 hits TU-wide on hot fns, keep strict!)
+                    if ZMM_MOVE_MNEM_RE.match(mnem):
+                        # Distinguish intentional stack buffer outside loops vs inside any loop or across calls:
+                        in_any_loop = any(lo <= addr <= hi for lo, hi in loops)
+                        if in_any_loop:
+                            seen_addrs.add(addr)
+                            spills.append((fn_name, orig))
+
+    if require_hot_funcs:
+        fn_names = [fn for fn, _ in func_insns]
+        if matched_hot == 0:
+            spills.append(("<coverage>", "0 expected hot AVX-512 kernel functions matched in disassembly"))
+        else:
+            for req_tag in ("solve_strip_64", "execute_pencil_64_panels", "emit_sparse_64"):
+                if not any(req_tag in fn for fn in fn_names):
+                    spills.append(("<coverage>", f"missing expected hot AVX-512 function matching '{req_tag}'"))
     return spills
 
 
 def scan_avx512_gfni_pencil_vpclmul(
-    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
     max_per_fn: int = 2,
+    *,
+    require_matches: bool = False,
 ) -> List[Tuple[str, str]]:
-    """Enforce BUG-05 / OPT-01: <= max_per_fn (default 2) vpclmulqdq per 64B strip in AVX-512+GFNI pencil solvers,
-    and ZERO vpclmulqdq inside any back-edge loop of execute_pencil_64_panels / solve_strip_64."""
+    """Enforce BUG-05 / OPT-01 / C-BUG-04: <= max_per_fn (default 2, >= 0) vpclmulqdq per 64B strip in
+    AVX-512+GFNI pencil/Krylov/strip solvers (following intra-TU outlined helper calls!), and ZERO
+    vpclmulqdq inside any back-edge loop."""
+    if max_per_fn < 0:
+        return [("<config>", f"refusing negative max_pencil_vpclmul={max_per_fn} (must be >= 0)")]
+
     violations: List[Tuple[str, str]] = []
+    insns_by_fn: Dict[str, Sequence[Tuple[int, str, str, str, str, str]]] = {fn: ins for fn, ins in func_insns}
+    matched_count = 0
+
     for fn_name, insns in func_insns:
         if not insns:
             continue
-        if not any(tag in fn_name for tag in ("execute_pencil_64_panels", "solve_strip_64")):
+        if not any(tag in fn_name.lower() for tag in PENCIL_VPCLMUL_FUNC_TAGS):
             continue
+        matched_count += 1
+
         vpcl_insns = [ins for ins in insns if ins[1].startswith("vpclmul")]
-        if len(vpcl_insns) > max_per_fn:
+
+        # Follow intra-TU helper calls (1-hop & transitive) so outlined helpers cannot evade the strip budget (P2A-P0-12):
+        visited_callees: Set[str] = {fn_name}
+        callee_queue: List[str] = [fn_name]
+        helper_vpcl_total = 0
+        while callee_queue:
+            cur = callee_queue.pop()
+            for ins in insns_by_fn.get(cur, ()):
+                if ins[1] not in ("call", "callq"):
+                    continue
+                mc = X86_CALL_TARGET_RE.match(ins[3])
+                if not mc:
+                    continue
+                callee = re.sub(r"\+0x[0-9a-fA-F]+$", "", mc.group(1))
+                if callee in insns_by_fn and callee not in visited_callees:
+                    visited_callees.add(callee)
+                    callee_queue.append(callee)
+                    helper_vpcl_total += sum(1 for ci in insns_by_fn[callee] if ci[1].startswith("vpclmul"))
+
+        total_vpcl = len(vpcl_insns) + helper_vpcl_total
+        if total_vpcl > max_per_fn:
             violations.append(
-                (fn_name, f"found {len(vpcl_insns)} vpclmulqdq instructions (limit <= {max_per_fn}/strip)")
+                (
+                    fn_name,
+                    f"found {total_vpcl} vpclmulqdq instructions ({len(vpcl_insns)} direct + "
+                    f"{helper_vpcl_total} in outlined helpers; limit <= {max_per_fn}/strip)",
+                )
             )
             continue
+
         if not vpcl_insns:
             continue
         # Verify none of those vpclmulqdq instructions sit inside a per-chain back-edge loop!
         fn_lo = insns[0][0]
         fn_hi = insns[-1][0]
         addr_set = {ins[0] for ins in insns}
-        for addr, mnem, _code, raw_code, _orig in insns:
+        for ins in insns:
+            addr, mnem, _code, raw_code = ins[0], ins[1], ins[2], ins[3]
             if not mnem.startswith("j"):
                 continue
             mb = X86_BRANCH_TARGET_RE.match(raw_code)
@@ -262,33 +420,16 @@ def scan_avx512_gfni_pencil_vpclmul(
                         )
                     )
                     break
+
+    if require_matches and matched_count == 0:
+        violations.append(("<coverage>", "0 expected pencil/Krylov/strip functions matched in AVX512_GFNI TU"))
     return violations
 
 
-def parse_x86_objdump_funcs(obj_path: Path) -> List[Tuple[str, List[Tuple[int, str, str, str, str]]]]:
-    res = subprocess.run(["objdump", "-d", "-C", str(obj_path)], check=True, capture_output=True, text=True)
-    funcs: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
-    cur_fn: Optional[str] = None
-    cur_ins: List[Tuple[int, str, str, str, str]] = []
-    for raw in res.stdout.splitlines():
-        ms = X86_SYM_HDR_RE.match(raw)
-        if ms:
-            if cur_fn is not None:
-                funcs.append((cur_fn, cur_ins))
-            cur_fn = ms.group(1)
-            cur_ins = []
-            continue
-        mi = X86_INSN_ADDR_RE.match(raw)
-        if mi and cur_fn is not None:
-            addr = int(mi.group(1), 16)
-            raw_code = mi.group(3).strip()
-            code = raw_code.split("#", 1)[0].strip()
-            mnem = code.split()[0].lower() if code else ""
-            cur_ins.append((addr, mnem, code, raw_code, raw.strip()))
-    if cur_fn is not None:
-        funcs.append((cur_fn, cur_ins))
-    return funcs
-AVX512_OPMASK_RE = re.compile(r"\{%k[0-7]\}")
+def parse_x86_objdump_funcs(obj_path: Path) -> List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]]:
+    objdump_bin = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
+    res = subprocess.run([objdump_bin, "-d", "-C", str(obj_path)], check=True, capture_output=True, text=True)
+    return parse_x86_disassembly_funcs(res.stdout)
 
 
 def pick_tool(*names: str) -> str:
@@ -307,8 +448,6 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
     cur_fn = "<top>"
     fn_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<?([A-Za-z0-9_$.:@~<>(), *&\[\]-]+)>?:\s*$")
     addr_line_re = re.compile(r"^\s*[0-9a-fA-F]+:")
-    # Raw machine-code encoding in a tabbed column is either an 8-hex-digit 32-bit word (ARM64)
-    # or space-separated 2-hex-digit bytes (x86 GNU/LLVM) — NEVER a 4-letter mnemonic like `fadd`!
     raw_bytes_re = re.compile(r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)$")
 
     for raw in text.splitlines():
@@ -324,9 +463,6 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
         if "\t" not in raw:
             continue
         parts = [p.strip() for p in raw.split("\t") if p.strip()]
-        # Structural column dispatch:
-        # - In `llvm-objdump -d`, `parts[0]` is `'0: 4e421420'` (inline hex after ':') -> `parts[1]` is ALWAYS mnemonic (`idx = 1`).
-        # - In GNU `objdump -d` (or tabbed hex), `parts[0]` ends with `':'` and `parts[1]` matches `raw_bytes_re` -> `idx = 2`.
         has_inline_bytes = not parts[0].endswith(":")
         idx = 1 if has_inline_bytes else (2 if (len(parts) >= 3 and raw_bytes_re.match(parts[1])) else 1)
         if idx >= len(parts):
@@ -337,8 +473,6 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
             continue
         first_tok = inst_no_comment.split()[0]
         first_low = first_tok.lower()
-        # BUG-09 fix: detect `<unknown>`, `(bad)`, and directive pseudo-ops (`.inst`, `.word`, `.byte`, etc.)
-        # BEFORE stripping `<...>` annotations or splitting on `.`!
         if first_low in ("<unknown>", "(bad)") or first_low.startswith("."):
             base_mnem = first_low
             inst_clean = inst_no_comment
@@ -384,10 +518,8 @@ def check_arm64_disassembly_rules(
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
 
-        # Strict 8-bit baseline ARMv8.0-A pmull/pmull2 check (forbids 64-bit Crypto .1q/.2d in BOTH ELF & Mach-O!)
         if base_m in ("pmull", "pmull2"):
             if "." in raw_m:
-                # Mach-O suffix syntax: `pmull.8h v0, v1, v2` allowed; `pmull.1q` / `pmull.2d` forbidden!
                 if not raw_m.endswith(".8h"):
                     errors.append(f"{label}: forbidden 64-bit Crypto PMULL (Mach-O): '{raw_line}'")
                     break
@@ -449,20 +581,24 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     if any(s in sec.stdout for s in (".gnu.lto_", ".llvm.lto")):
         errors.append(f"{obj_path}: forbidden LTO bitcode section (.gnu.lto_/.llvm.lto)")
 
-    # On ELF objects, also verify zero executable .text COMDAT groups and zero weak/unique FUNC symbols!
+    # P2A-P1-29: Fail closed if readelf is missing on an ELF object!
     raw_magic = obj_path.read_bytes()[:4]
-    if raw_magic == b"\x7fELF" and shutil.which("readelf"):
-        grp = subprocess.run(["readelf", "-gW", str(obj_path)], check=True, capture_output=True, text=True)
-        for line in grp.stdout.splitlines():
-            if ".text" in line:
-                errors.append(f"{obj_path}: forbidden executable .text COMDAT group: '{line.strip()}'")
-                break
-        syms = subprocess.run(["readelf", "-Ws", str(obj_path)], check=True, capture_output=True, text=True)
-        for line in syms.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
-                errors.append(f"{obj_path}: forbidden weak/unique FUNC symbol: '{line.strip()}'")
-                break
+    if raw_magic == b"\x7fELF":
+        readelf_bin = shutil.which("readelf")
+        if not readelf_bin:
+            errors.append(f"{obj_path}: 'readelf' tool not found; cannot verify ELF COMDAT / weak-FUNC hygiene")
+        else:
+            grp = subprocess.run([readelf_bin, "-gW", str(obj_path)], check=True, capture_output=True, text=True)
+            for line in grp.stdout.splitlines():
+                if ".text" in line:
+                    errors.append(f"{obj_path}: forbidden executable .text COMDAT group: '{line.strip()}'")
+                    break
+            syms = subprocess.run([readelf_bin, "-Ws", str(obj_path)], check=True, capture_output=True, text=True)
+            for line in syms.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+                    errors.append(f"{obj_path}: forbidden weak/unique FUNC symbol: '{line.strip()}'")
+                    break
 
     undef = subprocess.run(
         [nm_bin, "-u", str(obj_path)],
@@ -487,8 +623,168 @@ def disassemble_obj(obj_path: Path, use_llvm: bool = False) -> Tuple[List[str], 
     return parse_disassembly_text(res.stdout)
 
 
+def _expand_response_files(tokens: Sequence[str], base_dir: Path) -> Tuple[List[str], List[str]]:
+    """Expand @response_file compiler arguments recursively (P2A-P1-29)."""
+    out: List[str] = []
+    errs: List[str] = []
+    seen: Set[Path] = set()
+
+    def _walk(toks: Sequence[str]) -> None:
+        for tok in toks:
+            if tok.startswith("@") and len(tok) > 1:
+                rsp_p = Path(tok[1:])
+                if not rsp_p.is_absolute():
+                    rsp_p = (base_dir / rsp_p).resolve()
+                if not rsp_p.is_file():
+                    errs.append(f"Missing compiler response file '{tok}' (resolved: {rsp_p})")
+                    continue
+                if rsp_p in seen:
+                    continue
+                seen.add(rsp_p)
+                _walk(shlex.split(rsp_p.read_text(encoding="utf-8")))
+            else:
+                out.append(tok)
+
+    _walk(tokens)
+    return out, errs
+
+
+def check_x86_tu_isa_rules(
+    label: str,
+    tu_name: str,
+    mnemonics: Sequence[str],
+    asm: str,
+    fn_mnemonics: Dict[str, List[str]],
+    parsed_funcs: Optional[Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]]] = None,
+    *,
+    is_x86_64: bool = True,
+    max_pencil_vpclmul: int = 2,
+    require_hot_funcs: bool = False,
+) -> List[str]:
+    """Audit per-TU x86 ISA isolation, EVEX/AVX-512VL/opmask leaks, ZMM spills & vpclmulqdq budgets."""
+    errors: List[str] = []
+    if not mnemonics:
+        return [f"{label}: disassembly produced 0 instructions"]
+    bad_undef = next((m for m in mnemonics if m.lower() in ("(bad)", "<unknown>")), None)
+    if bad_undef:
+        errors.append(f"{label}: invalid/undefined x86 instruction '{bad_undef}'")
+
+    def check_no_evex_bytes() -> None:
+        if not is_x86_64 or parsed_funcs is None:
+            return
+        for fn, insns in parsed_funcs:
+            for ins in insns:
+                hb = ins[5].split()
+                if hb and hb[0] == "62":
+                    errors.append(f"{label}:{fn}: EVEX-encoded (AVX-512) instruction leak '{ins[2]}' ({ins[5]})")
+                    return
+
+    if "avx512_gfni" in tu_name:
+        bad = next((m for m in mnemonics if FORBIDDEN_POST_ICELAKE_AVX512.match(m)), None)
+        if bad:
+            errors.append(f"{label}: post-IceLake/Zen4 instruction '{bad}' in AVX512_GFNI TU")
+        if parsed_funcs is not None:
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs, require_hot_funcs=require_hot_funcs)[:3]:
+                errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
+            for fn_vp, msg_vp in scan_avx512_gfni_pencil_vpclmul(
+                parsed_funcs, max_per_fn=max_pencil_vpclmul, require_matches=require_hot_funcs
+            ):
+                errors.append(f"{label}: BUG-05 vpclmulqdq budget exceeded in '{fn_vp}': {msg_vp}")
+        errors.extend(audit_pure_binary_gfni(Path(label), fn_mnemonics))
+    elif "avx512" in tu_name:
+        bad = next(
+            (m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m) or FORBIDDEN_POST_ICELAKE_AVX512.match(m)),
+            None,
+        )
+        if bad:
+            errors.append(f"{label}: GFNI/post-Skylake leak '{bad}' in Skylake-X-compatible AVX512 TU")
+        for line in asm.splitlines():
+            if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                errors.append(f"{label}: 256/512-bit VPCLMULQDQ leak in Skylake-X AVX512 TU: '{line}'")
+                break
+        if parsed_funcs is not None:
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs, require_hot_funcs=require_hot_funcs)[:3]:
+                errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
+    elif "avx2_gfni" in tu_name:
+        bad_vl = next(
+            (m for m in mnemonics if FORBIDDEN_AVX512VL_MNEM.match(m) or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)),
+            None,
+        )
+        if bad_vl or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
+            errors.append(f"{label}: AVX-512/AVX-512VL/opmask leak '{bad_vl or '%zmm/{%k}'}' in AVX2_GFNI TU")
+        check_no_evex_bytes()
+        for line in asm.splitlines():
+            if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                errors.append(f"{label}: 256/512-bit VPCLMULQDQ leak in AVX2_GFNI TU: '{line}'")
+                break
+        errors.extend(audit_pure_binary_gfni(Path(label), fn_mnemonics))
+    elif "avx2" in tu_name:
+        bad = next(
+            (
+                m for m in mnemonics
+                if FORBIDDEN_GFNI_MNEMONIC.match(m)
+                or FORBIDDEN_AVX512VL_MNEM.match(m)
+                or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)
+            ),
+            None,
+        )
+        if bad or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
+            errors.append(f"{label}: AVX-512/AVX-512VL/GFNI/opmask leak '{bad or '%zmm/{%k}'}' in AVX2 TU")
+        check_no_evex_bytes()
+        for line in asm.splitlines():
+            if FORBIDDEN_VPCLMUL256_512_RE.match(line):
+                errors.append(f"{label}: 256/512-bit VPCLMULQDQ leak in AVX2 TU: '{line}'")
+                break
+    elif "ssse3" in tu_name:
+        bad = next(
+            (
+                m for m in mnemonics
+                if FORBIDDEN_GFNI_MNEMONIC.match(m)
+                or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)
+                or m.startswith("v")
+            ),
+            None,
+        )
+        if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
+            errors.append(f"{label}: AVX/GFNI/opmask leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
+        check_no_evex_bytes()
+    else:
+        bad = next((m for m in mnemonics if FORBIDDEN_BASELINE_MNEMONIC_X86.match(m)), None)
+        if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
+            errors.append(f"{label}: SIMD leak '{bad or '%ymm/%zmm'}' in baseline x86 TU")
+        check_no_evex_bytes()
+    return errors
+
+
+def parse_macho_nm_exports(nm_stdout: str) -> Tuple[Set[str], List[str]]:
+    """Parse `nm -gU` / `llvm-nm -gU` output for Mach-O dylib exports (P2A-P1-29)."""
+    syms: Set[str] = set()
+    errs: List[str] = []
+    for raw in nm_stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sym_type = parts[-2]
+        sym_name = parts[-1]
+        if sym_name.startswith("_"):
+            sym_name = sym_name[1:]
+        if sym_type not in ("T", "I", "S"):
+            errs.append(f"Mach-O exported symbol '{sym_name}' has unexpected type '{sym_type}'")
+        syms.add(sym_name)
+    return syms, errs
+
+
 def run_parser_selftest() -> None:
-    """Built-in regression fixtures covering 3-col GNU objdump, 4-col ELF/Mach-O llvm-objdump, indexed ZMM spills & encoded AArch64 ELF."""
+    """Built-in regression fixtures (assert-free so python3 -O executes every single check — P2A-P2-29!)."""
+    failures: List[str] = []
+
+    def expect(cond: bool, msg: str) -> None:
+        if not cond:
+            failures.append(msg)
+
     good_llvm = (
         "0000000000000000 <neon_ok>:\n"
         "       0:\t0e210400\teor\tv0.16b, v0.16b, v1.16b\n"
@@ -498,7 +794,7 @@ def run_parser_selftest() -> None:
         "      10:\td65f03c0\tret\n"
     )
     m_ok, a_ok, _ = parse_disassembly_text(good_llvm)
-    assert not check_arm64_disassembly_rules("good_llvm", m_ok, a_ok), "good_llvm falsely rejected"
+    expect(not check_arm64_disassembly_rules("good_llvm", m_ok, a_ok), "good_llvm falsely rejected")
 
     good_macho = (
         "_neon_macho_ok:\n"
@@ -507,11 +803,13 @@ def run_parser_selftest() -> None:
         "       8:\td65f03c0\tret\n"
     )
     m_mo, a_mo, _ = parse_disassembly_text(good_macho)
-    assert not check_arm64_disassembly_rules("good_macho", m_mo, a_mo), "good_macho falsely rejected"
+    expect(not check_arm64_disassembly_rules("good_macho", m_mo, a_mo), "good_macho falsely rejected")
 
     bad_fixtures = [
         ("q_spill_fp", "0000000000000000 <f>:\n   0:\tadbf6fbc\tstp\tq28, q27, [x29, #-192]\n"),
         ("q_spill_sp", "0000000000000000 <f>:\n   0:\t3d8007e0\tstr\tq0, [sp, #16]\n"),
+        ("q_spill_stnp", "0000000000000000 <f>:\n   0:\tac0007e0\tstnp\tq0, q1, [sp]\n"),
+        ("q_spill_st1", "0000000000000000 <f>:\n   0:\t4c007fe0\tst1\t{ v0.16b }, [sp]\n"),
         ("macho_eor3", "_f:\n       0:\tce020820\teor3.16b\tv0, v1, v2, v3\n"),
         ("elf_crypto_pmull", "0000000000000000 <f>:\n   0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n"),
         ("macho_crypto_pmull", "_f:\n   0:\t0ee1e000\tpmull.1q\tv0, v0, v1\n"),
@@ -522,6 +820,7 @@ def run_parser_selftest() -> None:
         ("fp16_scvtf", "0000000000000000 <f>:\n       0: 0f00e400     \tscvtf\tv0.8h, v0.8h\n"),
         ("rcpc2_ldapur", "0000000000000000 <f>:\n   0:\td9400000\tldapur\tx0, [x0]\n"),
         ("sme_addsvl", "0000000000000000 <f>:\n   0:\t04215820\taddsvl\tx0, x1, #1\n"),
+        ("sve_addpl", "0000000000000000 <f>:\n   0:\t04615020\taddpl\tx0, x1, #1\n"),
         ("sve_cntp", "0000000000000000 <f>:\n   0:\t04bf5820\tcntp\tx0, p0, p1.b\n"),
         ("frintts", "0000000000000000 <f>:\n   0:\t1e68c020\tfrint32x\td0, d1\n"),
         ("sve_zreg", "0000000000000000 <f>:\n   0:\t04a13000\teor\tz0.d, z0.d, z1.d\n"),
@@ -534,104 +833,152 @@ def run_parser_selftest() -> None:
     ]
     for name, txt in bad_fixtures:
         mn, asmt, _ = parse_disassembly_text(txt)
-        errs = check_arm64_disassembly_rules(name, mn, asmt)
-        assert errs, f"selftest failed to catch forbidden ARM64 fixture '{name}' (parsed: {asmt!r})"
-    # Also confirm baseline ARM64 TUs (check_q_spills=False) STILL catch Crypto pmull.1q, FP16, eor3, <unknown>, .word:
-    for name, txt in (
-        ("base_crypto_pmull", "0000000000000000 <f>:\n   0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n"),
-        ("base_fp16", "0000000000000000 <f>:\n   0:\t1ee70000\tfmov\th0, w0\n"),
-        ("base_unknown", "0000000000000000 <f>:\n       0: 00000000     \t<unknown>\n"),
-    ):
-        mn, asmt, _ = parse_disassembly_text(txt)
-        assert check_arm64_disassembly_rules(name, mn, asmt, check_q_spills=False), f"baseline ARM64 missed {name}"
+        errs = check_arm64_disassembly_rules(name, mn, asmt, check_q_spills=True)
+        expect(bool(errs), f"selftest failed to catch forbidden ARM64 fixture '{name}' (parsed: {asmt!r})")
 
-    # BUG-05 / OPT-01 vpclmulqdq per-strip ceiling fixtures:
-    bad_4_vpcl = [
-        (
-            "avx512_gfni_execute_pencil_64_panels",
-            [
-                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
-                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
-                (0x20, "vpclmulqdq", "vpclmulqdq $0x10,%zmm1,%zmm0,%zmm4", "vpclmulqdq", "20: c2"),
-                (0x28, "vpclmulqdq", "vpclmulqdq $0x01,%zmm1,%zmm0,%zmm5", "vpclmulqdq", "28: c3"),
-            ],
-        )
-    ]
-    assert scan_avx512_gfni_pencil_vpclmul(bad_4_vpcl, max_per_fn=2), "missed 4-vpclmulqdq BUG-05 regression"
-    bad_loop_vpcl = [
-        (
-            "avx512_gfni_solve_strip_64_u16",
-            [
-                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
-                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
-                (0x20, "jne", "jne 10", "jne 10 <avx512_gfni_solve_strip_64_u16+0x10>", "20: loop"),
-            ],
-        )
-    ]
-    assert scan_avx512_gfni_pencil_vpclmul(bad_loop_vpcl, max_per_fn=2), "missed loop-resident vpclmulqdq"
-    good_2_vpcl = [
-        (
-            "avx512_gfni_execute_pencil_64_panels",
-            [
-                (0x10, "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm0,%zmm2", "vpclmulqdq", "10: c0"),
-                (0x18, "vpclmulqdq", "vpclmulqdq $0x11,%zmm1,%zmm0,%zmm3", "vpclmulqdq", "18: c1"),
-                (0x20, "vgf2p8affineqb", "vgf2p8affineqb $0,%zmm4,%zmm5,%zmm6", "vgf2p8affineqb", "20: gfni_chain2"),
-                (0x28, "jne", "jne 20", "jne 20 <avx512_gfni_execute_pencil_64_panels+0x20>", "28: chain_loop"),
-            ],
-        )
-    ]
-    assert not scan_avx512_gfni_pencil_vpclmul(good_2_vpcl, max_per_fn=2), "good 2-vpclmulqdq falsely flagged"
+    # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
+    llvm_x86_vpcl = (
+        "0000000000000000 <avx512_gfni_solve_krylov_chains>:\n"
+        "      10: 62 f3 7d 48 44 d1 00 \tvpclmulqdq\t$0x0, %zmm1, %zmm0, %zmm2\n"
+        "      18: 62 f3 7d 48 44 d9 11 \tvpclmulqdq\t$0x11, %zmm1, %zmm0, %zmm3\n"
+        "      20: 75 ee                 \tjne\t0x10 <avx512_gfni_solve_krylov_chains+0x10>\n"
+    )
+    pf_llvm = parse_x86_disassembly_funcs(llvm_x86_vpcl)
+    expect(bool(scan_avx512_gfni_pencil_vpclmul(pf_llvm, max_per_fn=2, require_matches=True)),
+           "missed LLVM-format vpclmulqdq loop in solve_krylov_chains")
+    expect(bool(scan_avx512_gfni_pencil_vpclmul(pf_llvm, max_per_fn=-1)),
+           "failed to reject negative max_pencil_vpclmul=-1")
+    expect(bool(scan_avx512_gfni_pencil_vpclmul([("unrelated_fn", [(0x0, "ret", "ret", "ret", "0: ret", "c3")])],
+                                                max_per_fn=2, require_matches=True)),
+           "failed to reject 0 matched pencil/strip functions")
 
-    # Innermost-loop %zmm spill scanner fixtures (direct, indexed %rsp/%rbp store & reload, outer-loop clean, multi-backedge):
+    # Outlined helper vpclmulqdq folding test:
+    outlined_vpcl = (
+        "0000000000000000 <wirehair::v3::my_secret_helper<unsigned short>(int)>:\n"
+        "       0:\t62 f3 7d 48 44 d1 00\tvpclmulqdq $0x0,%zmm1,%zmm0,%zmm2\n"
+        "       8:\t62 f3 7d 48 44 d9 11\tvpclmulqdq $0x11,%zmm1,%zmm0,%zmm3\n"
+        "      10:\t62 f3 7d 48 44 e1 10\tvpclmulqdq $0x10,%zmm1,%zmm0,%zmm4\n"
+        "0000000000000020 <wirehair::v3::avx512_gfni_solve_strip_64_u16(Wh3SparseStripPlanT<unsigned short> const*)>:\n"
+        "      20:\te8 db ff ff ff\tcallq 0 <wirehair::v3::my_secret_helper<unsigned short>(int)>\n"
+        "      25:\tc3\tret\n"
+    )
+    expect(bool(scan_avx512_gfni_pencil_vpclmul(parse_x86_disassembly_funcs(outlined_vpcl), max_per_fn=2, require_matches=True)),
+           "missed 3 vpclmulqdq hidden in outlined helper called by solve_strip_64")
+
+    good_2_vpcl = (
+        "0000000000000000 <avx512_gfni_solve_krylov_chains>:\n"
+        "      10: 62 f3 7d 48 44 d1 00 \tvpclmulqdq\t$0x0, %zmm1, %zmm0, %zmm2\n"
+        "      18: 62 f3 7d 48 44 d9 11 \tvpclmulqdq\t$0x11, %zmm1, %zmm0, %zmm3\n"
+        "      20: 62 f3 d5 48 cf f4 00 \tvgf2p8affineqb\t$0x0, %zmm4, %zmm5, %zmm6\n"
+        "      28: 75 f6                 \tjne\t0x20 <avx512_gfni_solve_krylov_chains+0x20>\n"
+    )
+    expect(not scan_avx512_gfni_pencil_vpclmul(parse_x86_disassembly_funcs(good_2_vpcl), max_per_fn=2, require_matches=True),
+           "good 2-vpclmulqdq LLVM krylov fixture falsely flagged")
+
+    # P2A-P1-27: Baseline SSE3/SSSE3/SSE4, AVX2 unmasked vpternlogd YMM, standalone kmovw/kxorw, EVEX bytes:
+    for m_bad in ("pabsb", "pmaddubsw", "phaddw", "kmovw", "kxorw"):
+        expect(bool(FORBIDDEN_BASELINE_MNEMONIC_X86.match(m_bad)), f"baseline x86 missed {m_bad}")
+    expect(not FORBIDDEN_BASELINE_MNEMONIC_X86.match("incw"), "x86 incw falsely matched baseline x86 ban")
+    expect(not FORBIDDEN_BASELINE_MNEMONIC_X86.match("decw"), "x86 decw falsely matched baseline x86 ban")
+
+    avx2_vl_errs = check_x86_tu_isa_rules(
+        "avx2_vl", "wh3_kernels_avx2.cpp.o", ["vpternlogd"], "vpternlogd $0x96, %ymm2, %ymm1, %ymm0", {}
+    )
+    expect(bool(avx2_vl_errs), "missed unmasked AVX-512VL vpternlogd %ymm in AVX2 TU")
+    avx2_km_errs = check_x86_tu_isa_rules(
+        "avx2_km", "wh3_kernels_avx2_gfni.cpp.o", ["kmovw"], "kmovw %eax, %k1", {}
+    )
+    expect(bool(avx2_km_errs), "missed standalone kmovw in AVX2_GFNI TU")
+    ssse3_km_errs = check_x86_tu_isa_rules(
+        "ssse3_km", "wh3_kernels_ssse3.cpp.o", ["kxorw"], "kxorw %k1, %k2, %k3", {}
+    )
+    expect(bool(ssse3_km_errs), "missed standalone kxorw in SSSE3 TU")
+
+    # Innermost-loop & call-bearing hot-loop %zmm spill fixtures (GNU + LLVM):
     indexed_spill_fixture = [
         (
-            "indexed_spill_kernel",
+            "avx512_solve_strip_64_u16",
             [
-                (0x00, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "00: fp"),
-                (0x10, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "10: xor0"),
-                (0x18, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "18: xor1"),
-                (0x20, "vmovdqa64", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "20: idx_rsp"),
-                (0x28, "vmovdqu64", "vmovdqu64 -0x40(%rbp,%rax,1),%zmm6", "vmovdqu64 -0x40(%rbp,%rax,1),%zmm6", "28: idx_rbp"),
-                (0x30, "jne", "jne 10", "jne 10 <indexed_spill_kernel+0x10>", "30: backedge"),
+                (0x00, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "00: fp", "48 89 e5"),
+                (0x10, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "10: xor0", "62 f1"),
+                (0x18, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "18: xor1", "62 f1"),
+                (0x20, "vmovdqa64", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "20: idx_rsp", "62 f1"),
+                (0x28, "vmovdqu64", "vmovdqu64 -0x40(%rbp,%rax,1),%zmm6", "vmovdqu64 -0x40(%rbp,%rax,1),%zmm6", "28: idx_rbp", "62 f1"),
+                (0x30, "jne", "jne 10", "jne 10 <avx512_solve_strip_64_u16+0x10>", "30: backedge", "75 de"),
             ],
         )
     ]
-    assert len(scan_avx512_hot_loop_zmm_spills(indexed_spill_fixture)) == 2, "missed indexed %rsp/%rbp ZMM spills"
+    expect(len(scan_avx512_hot_loop_zmm_spills(indexed_spill_fixture, require_hot_funcs=False)) == 2,
+           "missed indexed %rsp/%rbp ZMM spills")
+
+    call_loop_spill_fixture = [
+        (
+            "avx512_gfni_solve_krylov_chains",
+            [
+                (0x10, "vmovdqa64", "vmovdqa64 %zmm0,0x40(%rsp)", "vmovdqa64 %zmm0,0x40(%rsp)", "10: spill_before_call", "62 f1"),
+                (0x18, "callq", "callq 0 <build_map>", "callq 0 <build_map>", "18: call", "e8 00"),
+                (0x20, "jne", "jne 0x10", "jne 0x10 <avx512_gfni_solve_krylov_chains+0x10>", "20: backedge", "75 ee"),
+            ],
+        )
+    ]
+    expect(bool(scan_avx512_hot_loop_zmm_spills(call_loop_spill_fixture, require_hot_funcs=False)),
+           "missed ZMM spill inside call-bearing hot loop (P2A-P2-21)")
+    cov_errs = scan_avx512_hot_loop_zmm_spills(indexed_spill_fixture, require_hot_funcs=True)
+    expect(any("execute_pencil_64_panels" in m for _, m in cov_errs), "missed missing execute_pencil_64_panels coverage check")
+
     clean_outer_fixture = [
         (
             "outer_reload_only",
             [
-                (0x10, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm0", "vmovdqa64 0x40(%rsp),%zmm0", "10: outer_load"),
-                (0x20, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "20: inner0"),
-                (0x28, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "28: inner1"),
-                (0x30, "jne", "jne 20", "jne 20 <outer_reload_only+0x10>", "30: inner_backedge"),
-                (0x38, "jne", "jne 10", "jne 10 <outer_reload_only>", "38: outer_backedge"),
+                (0x10, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm0", "vmovdqa64 0x40(%rsp),%zmm0", "10: outer_load", "62 f1"),
+                (0x20, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "20: inner0", "62 f1"),
+                (0x28, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "28: inner1", "62 f1"),
+                (0x30, "jne", "jne 20", "jne 20 <outer_reload_only+0x10>", "30: inner_backedge", "75 ee"),
+                (0x38, "jne", "jne 10", "jne 10 <outer_reload_only>", "38: outer_backedge", "75 d6"),
             ],
         )
     ]
-    assert not scan_avx512_hot_loop_zmm_spills(clean_outer_fixture), "outer-loop stack load falsely flagged"
-    # Clang callee-save `mov %rbp, -0x38(%rsp)` is NOT a frame pointer -> `%rbp` used as pointer base is NOT a spill!
+    expect(not scan_avx512_hot_loop_zmm_spills(clean_outer_fixture), "outer-loop stack load falsely flagged")
+
     non_fp_rbp_fixture = [
         (
             "clang_rbp_as_ptr",
             [
-                (0x00, "movq", "movq %rbp,-0x38(%rsp)", "movq %rbp,-0x38(%rsp)", "00: save_rbp"),
-                (0x10, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "10: xor0"),
-                (0x18, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "18: xor1"),
-                (0x20, "vmovdqa64", "vmovdqa64 %zmm0,0x0(%rbp,%r15,1)", "vmovdqa64 %zmm0,0x0(%rbp,%r15,1)", "20: b2_store"),
-                (0x28, "jne", "jne 10", "jne 10 <clang_rbp_as_ptr+0x10>", "28: backedge"),
+                (0x00, "movq", "movq %rbp,-0x38(%rsp)", "movq %rbp,-0x38(%rsp)", "00: save_rbp", "48 89"),
+                (0x10, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "10: xor0", "62 f1"),
+                (0x18, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "18: xor1", "62 f1"),
+                (0x20, "vmovdqa64", "vmovdqa64 %zmm0,0x0(%rbp,%r15,1)", "vmovdqa64 %zmm0,0x0(%rbp,%r15,1)", "20: b2_store", "62 f1"),
+                (0x28, "jne", "jne 10", "jne 10 <clang_rbp_as_ptr+0x10>", "28: backedge", "75 e6"),
             ],
         )
     ]
-    assert not scan_avx512_hot_loop_zmm_spills(non_fp_rbp_fixture), "callee-save rbp pointer store falsely flagged"
-    # Baseline x86 `incw`/`decw` must NOT collide with ARM64 SVE `inc[bhwdp]`/`dec[bhwdp]`:
-    assert not FORBIDDEN_BASELINE_MNEMONIC_X86.match("incw"), "x86 incw falsely matched baseline x86 ban"
-    assert not FORBIDDEN_BASELINE_MNEMONIC_X86.match("decw"), "x86 decw falsely matched baseline x86 ban"
+    expect(not scan_avx512_hot_loop_zmm_spills(non_fp_rbp_fixture), "callee-save rbp pointer store falsely flagged")
 
     # Pure-binary GF(2^8) GFNI ban fixture:
-    assert FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8mulb"), "missed vgf2p8mulb"
-    assert FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineinvqb"), "missed vgf2p8affineinvqb"
-    assert not FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineqb"), "falsely banned vgf2p8affineqb"
+    expect(bool(FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8mulb")), "missed vgf2p8mulb")
+    expect(bool(FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineinvqb")), "missed vgf2p8affineinvqb")
+    expect(not FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineqb"), "falsely banned vgf2p8affineqb")
+
+    # Mach-O nm -gU export parser & @rsp + -march=native check:
+    macho_nm_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted(FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS))
+    mo_syms, mo_errs = parse_macho_nm_exports(macho_nm_txt)
+    expect(not mo_errs and mo_syms == (FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS),
+           f"Mach-O export parser failed: {mo_errs}")
+
+    with tempfile.TemporaryDirectory() as td_rsp:
+        rsp_f = Path(td_rsp) / "flags.rsp"
+        rsp_f.write_text("-std=c++20 -fno-exceptions -fno-rtti -fno-lto -march=native\n", encoding="utf-8")
+        cc_f = Path(td_rsp) / "compile_commands.json"
+        cc_f.write_text(
+            json.dumps([{
+                "directory": td_rsp,
+                "file": "/repo/codec/v3/wh3_prf.cpp",
+                "command": "clang++ @flags.rsp -o wh3_prf.cpp.o -c /repo/codec/v3/wh3_prf.cpp",
+            }]),
+            encoding="utf-8",
+        )
+        _, cc_errs = audit_compile_commands(Path(td_rsp))
+        expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
 
     # Verify frozen 53+20 symbol sets reject synchronized rename in wirehair.map:
     with tempfile.TemporaryDirectory() as td_map:
@@ -645,12 +992,11 @@ def run_parser_selftest() -> None:
             encoding="utf-8",
         )
         m_v2, m_v3 = parse_expected_map_symbols(bad_map)
-        assert m_v2 == FROZEN_WIREHAIR_2_0_EXPORTS and m_v3 != FROZEN_WIREHAIR_3_0_EXPORTS, "frozen ABI selftest failed"
+        expect(m_v2 == FROZEN_WIREHAIR_2_0_EXPORTS and m_v3 != FROZEN_WIREHAIR_3_0_EXPORTS, "frozen ABI selftest failed")
 
     # Encoded 64-bit EM_AARCH64 ET_REL ELF negative self-test (tests real llvm-objdump decoding of 4 post-ARMv8.0 ops):
     if shutil.which("llvm-objdump-20") or shutil.which("llvm-objdump"):
         with tempfile.TemporaryDirectory() as td_arm:
-            # 0x04215820 (addsvl), 0x04BF5820 (rdvl/cntp), 0x1EE70000 (fmov h0, w0), 0x1E68C020 (frint32x)
             for idx_op, word in enumerate((0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020)):
                 text_bytes = struct.pack("<I", word)
                 shstrtab = b"\x00.text\x00.shstrtab\x00.symtab\x00.strtab\x00"
@@ -680,7 +1026,10 @@ def run_parser_selftest() -> None:
                 elf_p = Path(td_arm) / f"post_v80_neg_{idx_op}.o"
                 elf_p.write_bytes(ehdr + text_bytes + shstrtab_pad + strtab_pad + symtab + shdrs)
                 errs_elf = audit_arm64_neon_obj(elf_p)
-                assert errs_elf, f"Encoded AArch64 ELF negative fixture #{idx_op} (0x{word:08x}) was NOT caught!"
+                expect(bool(errs_elf), f"Encoded AArch64 ELF negative fixture #{idx_op} (0x{word:08x}) was NOT caught!")
+
+    if failures:
+        raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
 
 
 def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], List[str]]:
@@ -697,7 +1046,9 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], List[str]]:
         f = entry["file"]
         bdir = Path(entry.get("directory", str(build_dir)))
         out_field = entry.get("output")
-        tokens = entry.get("arguments") or shlex.split(entry.get("command", ""))
+        raw_tokens = entry.get("arguments") or shlex.split(entry.get("command", ""))
+        tokens, rsp_errs = _expand_response_files(raw_tokens, bdir)
+        errors.extend(f"{f}: {e}" for e in rsp_errs)
         out_tok = None
         for idx, tok in enumerate(tokens):
             if tok == "-o" and idx + 1 < len(tokens):
@@ -732,12 +1083,16 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], List[str]]:
             errors.append(f"{f}: effective LTO flag is not -fno-lto ({lto_flags})")
         if not std_flags or ("c++20" not in std_flags[-1] and "gnu++20" not in std_flags[-1]):
             errors.append(f"{f}: effective C++ standard flag is not C++20 ({std_flags})")
+        # P2A-P1-27: forbid -march=native / -mcpu=native on ANY TU!
+        native_flags = [t for t in tokens if t.lower() in ("-march=native", "-mcpu=native")]
+        if native_flags:
+            errors.append(f"{f}: forbidden host-dependent flag {native_flags} (breaks per-TU ISA isolation)")
         f_norm = f.replace("\\", "/")
         if "/kernels/" not in f_norm or f_norm.endswith("/wh3_kernels_scalar.cpp"):
             bad_isa_flags = [
                 t
                 for t in tokens
-                if t.startswith(("-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni", "-mpclmul", "-mvpclmul", "-mpopcnt"))
+                if t.startswith(("-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni", "-mpclmul", "-mvpclmul", "-mpopcnt", "-mbmi", "-madx"))
                 or (
                     t.startswith("-march=")
                     and any(ext in t.lower() for ext in ("+sve", "+sha3", "+crypto", "+fp16", "+dotprod", "+lse", "+bf16", "+i8mm"))
@@ -768,6 +1123,9 @@ def audit_objects(
     max_pencil_vpclmul: int = 2,
 ) -> Tuple[int, List[str]]:
     errors: List[str] = []
+    if max_pencil_vpclmul < 0:
+        return 0, [f"Refusing negative --max-pencil-vpclmul={max_pencil_vpclmul} (must be >= 0)"]
+
     v3_root = build_dir / "codec" / "v3"
     search_root = v3_root if v3_root.exists() else build_dir
     discovered = {p.resolve() for p in search_root.rglob("*wh3_*.cpp.o")}
@@ -790,77 +1148,31 @@ def audit_objects(
             continue
 
         obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
-        is_arm64_obj = any(k in obj_hdr.stdout.lower() for k in ("aarch64", "arm64"))
+        hdr_low = obj_hdr.stdout.lower()
+        is_arm64_obj = any(k in hdr_low for k in ("aarch64", "arm64"))
         if is_arm64_obj:
-            # BUG-09 fix: run FULL ARMv8.0-A forbidden mnemonic + Crypto pmull.1q + FP16 + SVE + <unknown>
-            # verification on EVERY ARM64 V3 object (including wirehair_v3_core baseline TUs!).
-            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=False))
+            # P2A-P1-28: Enable Q-spill checks on ALL ARM64 objects (including baseline core TUs)!
+            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True))
             continue
 
+        is_x86_64 = any(k in hdr_low for k in ("x86-64", "x86_64", "amd64"))
         errors.extend(audit_obj_hygiene(obj))
         mnemonics, asm, fn_mnemonics = disassemble_obj(obj)
-        if not mnemonics:
-            errors.append(f"{obj}: disassembly produced 0 instructions")
-            continue
-        bad_undef = next((m for m in mnemonics if m.lower() in ("(bad)", "<unknown>")), None)
-        if bad_undef:
-            errors.append(f"{obj}: invalid/undefined x86 instruction '{bad_undef}'")
-
-        if "avx512_gfni" in name:
-            bad = next((m for m in mnemonics if FORBIDDEN_POST_ICELAKE_AVX512.match(m)), None)
-            if bad:
-                errors.append(f"{obj}: post-IceLake/Zen4 instruction '{bad}' in AVX512_GFNI TU")
-            parsed_funcs = parse_x86_objdump_funcs(obj)
-            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs)[:3]:
-                errors.append(f"{obj}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
-            if max_pencil_vpclmul >= 0:
-                for fn_vp, msg_vp in scan_avx512_gfni_pencil_vpclmul(parsed_funcs, max_per_fn=max_pencil_vpclmul):
-                    errors.append(f"{obj}: BUG-05 vpclmulqdq budget exceeded in '{fn_vp}': {msg_vp}")
-            errors.extend(audit_pure_binary_gfni(obj, fn_mnemonics))
-        elif "avx512" in name:
-            bad = next(
-                (
-                    m
-                    for m in mnemonics
-                    if FORBIDDEN_GFNI_MNEMONIC.match(m) or FORBIDDEN_POST_ICELAKE_AVX512.match(m)
-                ),
-                None,
+        parsed_funcs = parse_x86_objdump_funcs(obj)
+        is_avx512_tu = ("avx512" in name)
+        errors.extend(
+            check_x86_tu_isa_rules(
+                str(obj),
+                name,
+                mnemonics,
+                asm,
+                fn_mnemonics,
+                parsed_funcs,
+                is_x86_64=is_x86_64,
+                max_pencil_vpclmul=max_pencil_vpclmul,
+                require_hot_funcs=is_avx512_tu,
             )
-            if bad:
-                errors.append(f"{obj}: GFNI/post-Skylake leak '{bad}' in Skylake-X-compatible AVX512 TU")
-            for line in asm.splitlines():
-                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
-                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in Skylake-X AVX512 TU: '{line}'")
-                    break
-            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parse_x86_objdump_funcs(obj))[:3]:
-                errors.append(f"{obj}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
-        elif "avx2_gfni" in name:
-            if "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-                errors.append(f"{obj}: AVX-512 (%zmm/{{%k}}) leak in AVX2_GFNI TU")
-            for line in asm.splitlines():
-                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
-                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in AVX2_GFNI TU: '{line}'")
-                    break
-            errors.extend(audit_pure_binary_gfni(obj, fn_mnemonics))
-        elif "avx2" in name:
-            bad = next((m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m)), None)
-            if bad or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-                errors.append(f"{obj}: AVX-512/GFNI leak '{bad or '%zmm/{%k}'}' in AVX2 TU")
-            for line in asm.splitlines():
-                if FORBIDDEN_VPCLMUL256_512_RE.match(line):
-                    errors.append(f"{obj}: 256/512-bit VPCLMULQDQ leak in AVX2 TU: '{line}'")
-                    break
-        elif "ssse3" in name:
-            bad = next(
-                (m for m in mnemonics if FORBIDDEN_GFNI_MNEMONIC.match(m) or m.startswith("v")),
-                None,
-            )
-            if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-                errors.append(f"{obj}: AVX/GFNI leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
-        else:
-            bad = next((m for m in mnemonics if FORBIDDEN_BASELINE_MNEMONIC_X86.match(m)), None)
-            if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-                errors.append(f"{obj}: SIMD leak '{bad or '%ymm/%zmm'}' in baseline x86 TU")
+        )
     return len(v3_objs), errors
 
 
@@ -900,6 +1212,11 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
         return 0, 0, [f"Shared library {so_path} does not exist"]
     map_path = REPO_ROOT / "abi" / "wirehair.map"
     hdr_path = REPO_ROOT / "include" / "wirehair" / "wirehair_v3.h"
+    if not map_path.is_file():
+        return 0, 0, [f"Missing version map {map_path}"]
+    if not hdr_path.is_file():
+        return 0, 0, [f"Missing public V3 header {hdr_path}"]
+
     exp_v2, exp_v3 = parse_expected_map_symbols(map_path)
     if exp_v2 != FROZEN_WIREHAIR_2_0_EXPORTS:
         errors.append(
@@ -915,14 +1232,29 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
         )
     if expected_v3_count is not None and len(exp_v3) != expected_v3_count:
         errors.append(f"{map_path}: expected {expected_v3_count} WIREHAIR_3.0 symbols, got {len(exp_v3)}")
-    if hdr_path.exists():
-        hdr_v3 = parse_header_v3_exports(hdr_path)
-        if hdr_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
+
+    hdr_v3 = parse_header_v3_exports(hdr_path)
+    if hdr_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
+        errors.append(
+            f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 20-symbol ABI: "
+            f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - hdr_v3)}, "
+            f"extra={sorted(hdr_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
+        )
+
+    raw_magic = so_path.read_bytes()[:4]
+    is_macho = raw_magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
+    if is_macho:
+        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm")
+        res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
+        got_all, mo_errs = parse_macho_nm_exports(res.stdout)
+        errors.extend(f"{so_path}: {e}" for e in mo_errs)
+        exp_all = FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS
+        if got_all != exp_all:
             errors.append(
-                f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 20-symbol ABI: "
-                f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - hdr_v3)}, "
-                f"extra={sorted(hdr_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
+                f"{so_path}: Mach-O export mismatch: missing={sorted(exp_all - got_all)}, "
+                f"extra={sorted(got_all - exp_all)}"
             )
+        return len(FROZEN_WIREHAIR_2_0_EXPORTS), len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
 
     res = subprocess.run(
         ["nm", "-D", "--defined-only", "--extern-only", "--format=posix", str(so_path)],
@@ -985,14 +1317,23 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.selftest_only:
-        print("PASS: audit_isa.py parser, indexed-ZMM, BUG-05 vpclmulqdq, pure-binary GFNI, frozen 53+20 ABI & ARM64 ELF/Mach-O rule self-tests passed.")
+        print(
+            "PASS: audit_isa.py GNU+LLVM x86/ARM64 parser, EVEX/AVX-512VL/opmask, "
+            "ZMM/Q spill (incl. call-loops/stnp/baseline-ARM), BUG-05/C-BUG-04 krylov+outlined vpclmulqdq, "
+            "pure-binary GFNI, @rsp/-march=native & frozen 53+20 ELF/Mach-O ABI self-tests passed."
+        )
         return 0
+
+    if args.max_pencil_vpclmul < 0:
+        print(f"ERROR: refusing negative --max-pencil-vpclmul={args.max_pencil_vpclmul}", file=sys.stderr)
+        return 1
 
     if args.build_dir is None and not args.arm64_obj and not args.arm64_baseline_obj and args.shared_lib is None:
         ap.error("must specify --build-dir, --shared-lib, --arm64-obj, and/or --arm64-baseline-obj")
 
     errs: List[str] = []
     n_objs = 0
+    verified_cc = False
     verified_shared = False
     n_v2 = 0
     n_v3 = 0
@@ -1000,6 +1341,7 @@ def main() -> int:
     if args.build_dir is not None:
         exp_objs, cc_errs = audit_compile_commands(args.build_dir)
         errs.extend(cc_errs)
+        verified_cc = (not cc_errs)
         n_b, obj_errs = audit_objects(args.build_dir, exp_objs, max_pencil_vpclmul=args.max_pencil_vpclmul)
         n_objs += n_b
         errs.extend(obj_errs)
@@ -1013,13 +1355,19 @@ def main() -> int:
                 errs.extend(s_errs)
                 verified_shared = True
         else:
-            cands = [p for p in sorted(args.build_dir.glob("libwirehair.so*")) if p.is_file() or p.is_symlink()]
+            cands = [
+                p for p in (
+                    list(sorted(args.build_dir.glob("libwirehair.so*")))
+                    + list(sorted(args.build_dir.glob("libwirehair*.dylib")))
+                )
+                if p.is_file() or p.is_symlink()
+            ]
             if cands:
                 n_v2, n_v3, s_errs = audit_shared_lib(cands[0], args.expected_v3_exports)
                 errs.extend(s_errs)
                 verified_shared = True
             elif args.require_shared:
-                errs.append(f"--require-shared specified, but no libwirehair.so* found in {args.build_dir}")
+                errs.append(f"--require-shared specified, but no libwirehair.so* / .dylib found in {args.build_dir}")
     elif args.shared_lib is not None:
         if not args.shared_lib.exists():
             errs.append(f"Explicit --shared-lib {args.shared_lib} does not exist")
@@ -1032,9 +1380,10 @@ def main() -> int:
         n_objs += 1
         errs.extend(audit_arm64_neon_obj(arm_obj, check_q_spills=True))
 
+    # P2A-P1-28: baseline ARM64 objects ALSO enforce Q-spill checks (no silent bypass)!
     for arm_base_obj in args.arm64_baseline_obj:
         n_objs += 1
-        errs.extend(audit_arm64_neon_obj(arm_base_obj, check_q_spills=False))
+        errs.extend(audit_arm64_neon_obj(arm_base_obj, check_q_spills=True))
 
     if args.require_shared and not verified_shared:
         errs.append("--require-shared specified, but no shared library was audited")
@@ -1044,18 +1393,17 @@ def main() -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
+    parts: List[str] = []
+    if n_objs > 0:
+        parts.append(f"audited {n_objs} codec/v3 object(s) (0 ISA/EVEX/opmask leaks, 0 ZMM/Q spills, 0 GF8 GFNI, 0 .init_array/COMDAT/weak-FUNC)")
+    if verified_cc:
+        parts.append("compile_commands verified (C++20 -fno-exceptions -fno-rtti -fno-lto, 0 -march=native)")
     if verified_shared:
-        abi_msg = f", {n_v2} WIREHAIR_2.0 + {n_v3} WIREHAIR_3.0 exports verified."
+        parts.append(f"shared-lib ABI verified ({n_v2} WIREHAIR_2.0 + {n_v3} WIREHAIR_3.0 exports)")
     elif args.build_dir is not None:
-        abi_msg = ", shared-lib export check skipped (static-only build)."
-    else:
-        abi_msg = " (ARM64 NEON clean)."
+        parts.append("shared-lib ABI not checked (no shared lib present)")
 
-    print(
-        f"PASS: audited {n_objs} codec/v3 object(s) — 0 baseline SIMD leaks, 0 ZMM/Q spills, "
-        f"0 GF(2^8) GFNI ops, 0 .init_array/__cxa_guard/COMDAT/weak-FUNC, strict C++20 -fno-exceptions -fno-rtti -fno-lto"
-        + abi_msg
-    )
+    print("PASS: " + "; ".join(parts) + ".")
     return 0
 
 

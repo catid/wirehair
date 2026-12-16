@@ -149,7 +149,7 @@ struct Wh3SparseStripPlanT {
     //    support rows have exact degree 6 (no 0xFFFF sentinels; uses same piv_run_lens).
     const ColIdx*   piv5_cols;
     const ColIdx*   res6_cols;
-    // 2. OPT-02 (K <= 64 && q_chk == 0): precomputed composed RHS GFNI panels mapping
+    // 2. OPT-02 (K <= 64 for all S, or K <= 256 for wide S >= 4096, when q_chk == 0): precomputed composed RHS GFNI panels mapping
     //    bit-transposed input packets b[0..pkt_count-1] (k_blk = (pkt_count + 7) / 8):
     //      - composed_W_panels: r_blk x k_blk (nullptr if r_blk == 0), produces transposed w_buf
     //      - composed_Z_panels: h2_blk x k_blk, produces transposed [rhs_A; rhs_B] (transpose out to ab_buf)
@@ -175,6 +175,15 @@ struct Wh3SparseStripPlanT {
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 
+// High-bit flag OR'd into `max_supp_deg` of `emit_sparse_64_u{16,32}` ONLY on cold,
+// write-once final output buffers (`strip_len == 64`, `S >= 32768`, working set >= 16 MiB).
+// Kernels strip `max_supp_deg & 0xFFu` and use aligned 64B streaming stores + sfence
+// ONLY when `(max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0 && strip_len == 64 && ((uintptr_t)(dst + off) & 63u) == 0u`.
+inline constexpr uint32_t WH3_EMIT_FLAG_STREAM_NT = 0x80000000u;
+// Optional companion flag OR'd with WH3_EMIT_FLAG_STREAM_NT on intermediate strips of a multi-strip
+// tiled emission loop to defer the trailing `_mm_sfence()` until the final strip omits this flag.
+inline constexpr uint32_t WH3_EMIT_FLAG_STREAM_NT_NOFENCE = 0x40000000u;
+
 // Production kernel dispatch table: strictly 17 slots, EVERY slot indirectly called
 // via `kt->slot(...)` / `kt.slot(...)` in non-test production `codec/v3/` code.
 struct Wh3KernelTable {
@@ -191,6 +200,11 @@ struct Wh3KernelTable {
     void (*gf64_xt_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
 
     // 3. Batched SipHash-2-4 & Retry-0 Support Samplers (u16 for K<=60000, u32 for K>60000)
+    // Contract for sample_pc_support_retry0_u{16,32} (P2A-P1-03):
+    //   Kernel MUST validate `d_a <= a`, `d_p <= p`, `d_a + d_p <= max_supp_deg <= 6`,
+    //   `0 < draw_w <= 24`, and `5u + max_deg * draw_w <= 128u` once before the batch loop;
+    //   on invalid rule, emit `0..count-1` into `out_reject_indices`, set `*out_reject_count = count`,
+    //   and return without unsigned `m_pop - t_cnt` underflow.
     void (*siphash24_batch)(uint64_t k0,
                             uint64_t k1,
                             const uint64_t* msgs,
@@ -221,11 +235,13 @@ struct Wh3KernelTable {
                                          size_t* out_reject_count) noexcept;
 
     // 4. Slabbed Symbolic F & H, M4RI RREF, and Reverse Tag Propagation
-    // Contract for symbolic_f_and_h_u{16,32} (OPT-03):
+    // Contract for symbolic_f_and_h_u{16,32} (OPT-03, P2A-P1-02, P2A-P2-01):
     //   Caller pre-zeros ONLY the `u` inactive identity rows `F_slab[C[p0..n-1] * sw + 0..sw-1]`
-    //   and seeds their `[w0 .. w0 + sw*64)` identity bits, plus pre-zeros `H_aug`'s `[w0..w0+sw)`
-    //   column slice. The kernel MUST overwrite every active pivot row `F_slab[piv * sw + 0..sw-1]`
-    //   directly with the XOR sum of its non-pivot neighbors (never reading prior `F_slab[piv]`!).
+    //   and seeds their `[64*w0, 64*(w0+sw))` identity bits, plus pre-zeros `H_aug`'s `[w0..w0+sw)`
+    //   word slice. When `w0 == 0`, kernel MUST zero all augmentation words `[u_words .. row_words)`
+    //   of every residual row `m in [0..q)` before setting `H_aug[m * row_words + u_words + (m >> 6)] = 1ULL << (m & 63)`.
+    //   The kernel MUST overwrite every active pivot row `F_slab[piv * sw + 0..sw-1]` directly
+    //   with the XOR sum of its non-pivot neighbors (never reading prior `F_slab[piv]`!).
     void (*symbolic_f_and_h_u16)(const Wh3SparseStripPlanU16* plan,
                                  uint64_t* F_slab,
                                  uint64_t* H_aug,
@@ -241,6 +257,8 @@ struct Wh3KernelTable {
                                  uint32_t u_words,
                                  uint32_t row_words) noexcept;
 
+    // Contract for m4ri_rref (P2A-P2-20):
+    //   Kernel MUST `std::memset(is_piv, 0, u)` at entry (including when `q == 0 || u == 0`).
     uint32_t (*m4ri_rref)(uint64_t* H_aug,
                           uint64_t* m4ri_tbl,
                           uint32_t tbl_max_entries,
@@ -261,6 +279,13 @@ struct Wh3KernelTable {
     // Note (BUG-11): `dst_ptrs` is `void* const*` (each entry points to an output buffer
     // base cast to `uint8_t*` inside the kernel) so callers may pass `void* const*`
     // directly without strict-aliasing-violating pointer-array casts.
+    // Contract for solve_strip_64_u{16,32} (P2A-P1-04, P2-OPT-03):
+    //   - Kernel MUST reject `strip_len > 64u || (strip_len & 7u) != 0u` (`return false`);
+    //     non-multiple-of-8 tail bytes strictly use `S-TAIL`.
+    //   - `w_buf` MAY alias `d_stripe + 64u * plan->p0` when `plan->reindexed_d_stripe != 0u`
+    //     and `d_stripe` is sized for `(n + 8) * 64` bytes; kernels write transposed `W`
+    //     directly into `d_stripe + 64u * plan->p0` whenever
+    //     `plan->reindexed_d_stripe != 0u && (w_buf == d_stripe + 64u * plan->p0 || (plan->rank_r & 7u) == 0u)`.
     bool (*solve_strip_64_u16)(const Wh3SparseStripPlanU16* plan,
                                const uint8_t* const* input_ptrs,
                                size_t off,

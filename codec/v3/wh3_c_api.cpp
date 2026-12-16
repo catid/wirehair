@@ -106,6 +106,10 @@ inline void finalize_post_decode_slots(Wh3DecoderBase* dec) noexcept {
         if (dec->extra_pkt_ids[e] >= dec->K) {
             dec->extra_pkt_ids[e] = UINT32_MAX;
         }
+        // P2A-P2-09: Release occupied non-backup extra slots so post-decode reserve_slot() never hits PoolFull on K=2, E=1!
+        if (dec->extra_pkt_ids[e] == UINT32_MAX && dec->get_slot_state(dec->K + e) == 2u) {
+            release_decoder_slot(dec, dec->K + e);
+        }
     }
     // OPT-13b: Word-at-a-time finalization when no systematic slots are reserved (32x-64x faster at 262K!)
     if (dec->reserved_sys_count == 0u) {
@@ -949,44 +953,63 @@ WirehairV3Result wirehair_v3_encoder_init(
     WirehairV3Encoder** encoder_out)
 {
     if (encoder_out == nullptr) return WirehairV3_InvalidInput;
-    if (arena != nullptr && wh3_ranges_overlap(encoder_out, sizeof(*encoder_out), arena, arena_bytes)) {
+    // P2A-P1-05: Reject handle-output pointer aliasing live arena, descriptor, options, or message BEFORE mutating *encoder_out!
+    if ((arena != nullptr && wh3_ranges_overlap(encoder_out, sizeof(*encoder_out), arena, arena_bytes)) ||
+        (desc != nullptr && wh3_ranges_overlap(encoder_out, sizeof(*encoder_out), desc, sizeof(*desc))) ||
+        (options != nullptr && wh3_ranges_overlap(encoder_out, sizeof(*encoder_out), options, sizeof(*options)))) {
+        return WirehairV3_InvalidInput;
+    }
+    if (desc == nullptr || message == nullptr || arena == nullptr) {
+        *encoder_out = nullptr;
+        return WirehairV3_InvalidInput;
+    }
+    const WirehairV3Descriptor desc_snap = *desc;
+    uint32_t block_count = 0u, final_block_bytes = 0u;
+    const WirehairV3Result dres_pre = validate_descriptor_struct(&desc_snap, block_count, final_block_bytes);
+    if (dres_pre == WirehairV3_Success &&
+        wh3_ranges_overlap(encoder_out, sizeof(*encoder_out), message, static_cast<size_t>(desc_snap.message_bytes))) {
         return WirehairV3_InvalidInput;
     }
     *encoder_out = nullptr;
-    if (desc == nullptr || message == nullptr || arena == nullptr) return WirehairV3_InvalidInput;
     if ((reinterpret_cast<uintptr_t>(arena) & (WIREHAIR_V3_ARENA_ALIGNMENT - 1u)) != 0u) {
         return WirehairV3_UnalignedArena;
     }
 
-    // BUG-13: Snapshot `*desc` and `*options` before initializing arena memory!
-    const WirehairV3Descriptor desc_snap = *desc;
     WirehairV3EncoderOptions norm{};
     WirehairV3Result res = validate_encoder_options(options, norm);
     if (res != WirehairV3_Success) return res;
-
-    uint32_t block_count = 0u, final_block_bytes = 0u;
-    res = validate_descriptor_struct(&desc_snap, block_count, final_block_bytes);
-    if (res != WirehairV3_Success) return res;
+    if (dres_pre != WirehairV3_Success) return dres_pre;
 
     Wh3PcParams pm_init{};
     if (!wh3_get_pc_params(block_count, &pm_init)) return WirehairV3_InvalidSize;
 
-    // Single-pass layout via stack header (0 bytes of caller arena mutated if arena_bytes < layout_bytes!)
-    Wh3EncoderBase stack_enc{};
-    Wh3EncoderBase* dummy_hdr = nullptr;
-    Wh3LayoutPlanner plan(static_cast<uint8_t*>(arena), ~size_t{0u});
+    // P2A-P1-08: Dry-run with nullptr base FIRST so zero out-of-object pointers are ever formed on undersized arenas!
     const uint32_t mw = (norm.exec.parallel_for != nullptr && norm.exec.max_workers > 1u)
         ? norm.exec.max_workers : 1u;
     size_t layout_bytes = 0u;
-    if (!plan.alloc(&dummy_hdr, 1u, WH3_PH_ALL) ||
-        dummy_hdr != reinterpret_cast<Wh3EncoderBase*>(arena) ||
-        !wh3_pc_encoder_layout(pm_init, desc_snap.block_bytes, final_block_bytes, mw, plan, &stack_enc) ||
-        !plan.finalize(layout_bytes)) {
-        return WirehairV3_InvalidSize;
+    {
+        Wh3LayoutPlanner dry_plan(nullptr, ~size_t{0u});
+        Wh3EncoderBase* dry_hdr = nullptr;
+        if (!dry_plan.alloc(&dry_hdr, 1u, WH3_PH_ALL) ||
+            !wh3_pc_encoder_layout(pm_init, desc_snap.block_bytes, final_block_bytes, mw, dry_plan, nullptr) ||
+            !dry_plan.finalize(layout_bytes)) {
+            return WirehairV3_InvalidSize;
+        }
     }
     if (arena_bytes < layout_bytes) return WirehairV3_BufferTooSmall;
     if (wh3_ranges_overlap(arena, arena_bytes, message, static_cast<size_t>(desc_snap.message_bytes))) {
         return WirehairV3_InvalidInput;
+    }
+
+    Wh3EncoderBase stack_enc{};
+    Wh3EncoderBase* dummy_hdr = nullptr;
+    Wh3LayoutPlanner plan(static_cast<uint8_t*>(arena), arena_bytes);
+    size_t bound_bytes = 0u;
+    if (!plan.alloc(&dummy_hdr, 1u, WH3_PH_ALL) ||
+        dummy_hdr != reinterpret_cast<Wh3EncoderBase*>(arena) ||
+        !wh3_pc_encoder_layout(pm_init, desc_snap.block_bytes, final_block_bytes, mw, plan, &stack_enc) ||
+        !plan.finalize(bound_bytes) || bound_bytes != layout_bytes) {
+        return WirehairV3_BufferTooSmall;
     }
     stack_enc.pm = pm_init;
     Wh3EncoderBase* enc = ::new (arena) Wh3EncoderBase(stack_enc);
@@ -1069,12 +1092,13 @@ WirehairV3Result wirehair_v3_encoder_emit_packet(
     if (!enc->encoded_ready) return WirehairV3_NotReady;
 
     const uint32_t req_bytes = (packet_id + 1u == enc->K) ? enc->final_block_bytes : enc->block_bytes;
+    const size_t   chk_bytes = (output_capacity < req_bytes) ? output_capacity : req_bytes;
     if (wh3_ranges_overlap(packet_bytes_out, sizeof(*packet_bytes_out), enc->arena_base, enc->arena_cap)) {
         return WirehairV3_InvalidInput;
     }
-    if (packet_out != nullptr) {
-        if (wh3_ranges_overlap(packet_out, req_bytes, packet_bytes_out, sizeof(*packet_bytes_out)) ||
-            wh3_ranges_overlap(packet_out, req_bytes, enc->arena_base, enc->arena_cap)) {
+    if (packet_out != nullptr && chk_bytes > 0u) {
+        if (wh3_ranges_overlap(packet_out, chk_bytes, packet_bytes_out, sizeof(*packet_bytes_out)) ||
+            wh3_ranges_overlap(packet_out, chk_bytes, enc->arena_base, enc->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
     }
@@ -1083,7 +1107,8 @@ WirehairV3Result wirehair_v3_encoder_emit_packet(
         if (wh3_ranges_overlap(packet_bytes_out, sizeof(*packet_bytes_out), enc->borrowed_msg, msg_len)) {
             return WirehairV3_InvalidInput;
         }
-        if (packet_out != nullptr && wh3_ranges_overlap(packet_out, req_bytes, enc->borrowed_msg, msg_len)) {
+        if (packet_out != nullptr && chk_bytes > 0u &&
+            wh3_ranges_overlap(packet_out, chk_bytes, enc->borrowed_msg, msg_len)) {
             return WirehairV3_InvalidInput;
         }
     }
@@ -1117,13 +1142,14 @@ WirehairV3Result wirehair_v3_encoder_emit_repair(
     if (!enc->encoded_ready) return WirehairV3_NotReady;
     if (repair_id < enc->K) return WirehairV3_InvalidInput;
 
-    const uint32_t S = enc->block_bytes;
+    const uint32_t S         = enc->block_bytes;
+    const size_t   chk_bytes = (output_capacity < S) ? output_capacity : S;
     if (repair_bytes_out != nullptr) {
         if (wh3_ranges_overlap(repair_bytes_out, sizeof(*repair_bytes_out), enc->arena_base, enc->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
-        if (repair_out != nullptr &&
-            wh3_ranges_overlap(repair_out, S, repair_bytes_out, sizeof(*repair_bytes_out))) {
+        if (repair_out != nullptr && chk_bytes > 0u &&
+            wh3_ranges_overlap(repair_out, chk_bytes, repair_bytes_out, sizeof(*repair_bytes_out))) {
             return WirehairV3_InvalidInput;
         }
         if (enc->borrowed_msg != nullptr &&
@@ -1132,12 +1158,12 @@ WirehairV3Result wirehair_v3_encoder_emit_repair(
             return WirehairV3_InvalidInput;
         }
     }
-    if (repair_out != nullptr) {
-        if (wh3_ranges_overlap(repair_out, S, enc->arena_base, enc->arena_cap)) {
+    if (repair_out != nullptr && chk_bytes > 0u) {
+        if (wh3_ranges_overlap(repair_out, chk_bytes, enc->arena_base, enc->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
         if (enc->borrowed_msg != nullptr &&
-            wh3_ranges_overlap(repair_out, S, enc->borrowed_msg, static_cast<size_t>(enc->desc.message_bytes))) {
+            wh3_ranges_overlap(repair_out, chk_bytes, enc->borrowed_msg, static_cast<size_t>(enc->desc.message_bytes))) {
             return WirehairV3_InvalidInput;
         }
     }
@@ -1170,10 +1196,32 @@ WirehairV3Result wirehair_v3_encoder_emit_repair_batch(
         !wh3_checked_mul_sz(count_sz, sizeof(void*), &ptrs_bytes)) {
         return WirehairV3_InvalidSize;
     }
+    bool contiguous_valid = false;
+    size_t slab_bytes = 0u;
+    if (repairs_out[0] != nullptr && S > 0u && wh3_checked_mul_sz(count_sz, S, &slab_bytes)) {
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(repairs_out[0]);
+        if (base_addr <= (~uintptr_t{0u}) - slab_bytes &&
+            !wh3_ranges_overlap(repairs_out[0], slab_bytes, repair_ids, ids_bytes) &&
+            !wh3_ranges_overlap(repairs_out[0], slab_bytes, repairs_out, ptrs_bytes) &&
+            !wh3_ranges_overlap(repairs_out[0], slab_bytes, enc->arena_base, enc->arena_cap) &&
+            (enc->borrowed_msg == nullptr ||
+             !wh3_ranges_overlap(repairs_out[0], slab_bytes, enc->borrowed_msg,
+                                 static_cast<size_t>(enc->desc.message_bytes)))) {
+            contiguous_valid = true;
+            const uint32_t k_min = enc->K;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (repair_ids[i] < k_min ||
+                    reinterpret_cast<uintptr_t>(repairs_out[i]) != base_addr + static_cast<size_t>(i) * S) {
+                    contiguous_valid = false;
+                    break;
+                }
+            }
+        }
+    }
     bool mono_inc = true;
     bool mono_dec = true;
     uintptr_t prev_addr = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
+    for (uint32_t i = 0u; !contiguous_valid && i < count; ++i) {
         if (repair_ids[i] < enc->K || repairs_out[i] == nullptr) return WirehairV3_InvalidInput;
         if (wh3_ranges_overlap(repairs_out[i], S, repair_ids, ids_bytes) ||
             wh3_ranges_overlap(repairs_out[i], S, repairs_out, ptrs_bytes) ||
@@ -1245,7 +1293,18 @@ WirehairV3Result wirehair_v3_decoder_init(
     WirehairV3Decoder** decoder_out)
 {
     if (decoder_out == nullptr) return WirehairV3_InvalidInput;
-    if (arena != nullptr && wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), arena, arena_bytes)) {
+    // P2A-P1-05: Reject handle-output pointer aliasing arena, descriptor, options, or external_output_buf BEFORE mutating *decoder_out!
+    if ((arena != nullptr && wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), arena, arena_bytes)) ||
+        (desc != nullptr && wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), desc, sizeof(*desc))) ||
+        (options != nullptr && wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), options, sizeof(*options)))) {
+        return WirehairV3_InvalidInput;
+    }
+    if (options != nullptr && options->struct_bytes == sizeof(*options) &&
+        options->external_output_buf != nullptr &&
+        options->external_output_bytes <= static_cast<uint64_t>(~size_t{0u}) &&
+        wh3_ranges_overlap(decoder_out, sizeof(*decoder_out),
+                           options->external_output_buf,
+                           static_cast<size_t>(options->external_output_bytes))) {
         return WirehairV3_InvalidInput;
     }
     *decoder_out = nullptr;
@@ -1483,7 +1542,41 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         }
     }
 
-    // Step 3: Now compile (and any overdetermined/reserved prevalidation) succeeded!
+    // Step 3 (P2A-P2-10): Preflight exact extra-slot capacity BEFORE any physical slot relocation
+    // so Step 3 never runs out of extra slots or truncates `p1_log` even at `max_extra_repairs = 1024`!
+    {
+        uint32_t need_p1 = 0u;
+        if (dec->displaced_count > 0u) {
+            for (uint32_t r = 0u; r < dec->committed_count; ++r) {
+                const uint32_t pid   = dec->rx_ids[r];
+                const uint32_t dslot = dec->get_rx_slot(r);
+                if (pid < dec->K && dslot < dec->K && dslot != pid) {
+                    ++need_p1;
+                }
+            }
+        }
+        uint32_t need_p2 = 0u;
+        if (dec->reserved_sys_count > 0u) {
+            for (uint32_t s = 0u; s < dec->K; ++s) {
+                if (dec->get_slot_state(s) == 1u &&
+                    ((dec->sys_received_bits[s >> 6u] >> (s & 63u)) & 1ULL) == 0ULL) {
+                    ++need_p2;
+                }
+            }
+        }
+        if (need_p1 + need_p2 > 0u) {
+            uint32_t avail_e02 = 0u;
+            for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
+                const uint8_t est = dec->get_slot_state(dec->K + e);
+                if (est == 0u || est == 2u) ++avail_e02;
+            }
+            if (need_p1 + need_p2 > avail_e02) {
+                rebuild_fsm_hash_and_slot_pos(dec);
+                return WirehairV3_PoolFull;
+            }
+        }
+    }
+
     // Safely evacuate displaced systematic blocks (< K) and back up reserved missing slots (< K).
     struct Phase1Undo {
         uint32_t r;
@@ -1647,8 +1740,9 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
     const WirehairV3Result eres =
         wh3_pc_decoder_execute(dec, compiled_sys, compiled_arena_used);
     if (eres != WirehairV3_Success) {
-        // Note: any data-dependent failure (`q_chk > 0 || free_f == 0 || reserved_sys_count > 0`)
-        // was already caught in `wh3_pc_decoder_prevalidate` before touching physical slots or rx_ids.
+        // P2A-P1-06: All fallible checks ran prior to slot relocation; if an impossible post-relocation
+        // error ever occurred, poison `dec->magic` so partially relocated state is never exposed.
+        dec->magic = 0u;
         return eres;
     }
 
@@ -1785,12 +1879,15 @@ WirehairV3Result wirehair_v3_decoder_recover(
 
     const uint64_t req = dec->desc.message_bytes;
     const size_t full_storage_bytes = static_cast<size_t>(dec->K) * dec->block_bytes;
+    const size_t chk_len = (output_capacity < req)
+        ? static_cast<size_t>(output_capacity)
+        : static_cast<size_t>(req);
     if (bytes_out != nullptr) {
         if (wh3_ranges_overlap(bytes_out, sizeof(*bytes_out), dec->arena_base, dec->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
-        if (message_out != nullptr &&
-            wh3_ranges_overlap(message_out, static_cast<size_t>(req), bytes_out, sizeof(*bytes_out))) {
+        if (message_out != nullptr && chk_len > 0u &&
+            wh3_ranges_overlap(message_out, chk_len, bytes_out, sizeof(*bytes_out))) {
             return WirehairV3_InvalidInput;
         }
         if (wh3_ranges_overlap(bytes_out, sizeof(*bytes_out), dec->output_blocks, full_storage_bytes)) {
@@ -1798,17 +1895,17 @@ WirehairV3Result wirehair_v3_decoder_recover(
         }
     }
     if (message_out != nullptr) {
-        if (wh3_ranges_overlap(message_out, static_cast<size_t>(req), dec->arena_base, dec->arena_cap)) {
+        if (chk_len > 0u && wh3_ranges_overlap(message_out, chk_len, dec->arena_base, dec->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
-        if (wh3_ranges_overlap(message_out, static_cast<size_t>(req), dec->output_blocks, full_storage_bytes)) {
-            if (message_out != dec->output_blocks) {
-                return WirehairV3_InvalidInput;
-            }
+        if (message_out == dec->output_blocks) {
             // BUG-04: Reject in-place external-output recovery while any systematic slot is reserved!
             if (dec->reserved_sys_count > 0u) {
                 return WirehairV3_NotReady;
             }
+        } else if (chk_len > 0u &&
+                   wh3_ranges_overlap(message_out, chk_len, dec->output_blocks, full_storage_bytes)) {
+            return WirehairV3_InvalidInput;
         }
     }
     if (bytes_out != nullptr) {
@@ -1816,18 +1913,16 @@ WirehairV3Result wirehair_v3_decoder_recover(
     }
     if (message_out == nullptr || output_capacity < req) return WirehairV3_BufferTooSmall;
     if (message_out != dec->output_blocks) {
-        std::memcpy(message_out, dec->output_blocks, static_cast<size_t>(req));
-        // OPT-13b: Only scan extra_pkt_ids when at least one systematic slot is reserved!
-        if (dec->reserved_sys_count > 0u) {
+        if (dec->reserved_sys_count == 0u) {
+            std::memcpy(message_out, dec->output_blocks, static_cast<size_t>(req));
+        } else {
+            // P2A-P1-07 + S3-OPT-08: Single-pass block recovery reading backups directly for reserved slots
+            // (never reading caller-reserved `< K` slots in `output_blocks`!).
             auto* dst_u8 = static_cast<uint8_t*>(message_out);
-            for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                const uint32_t s = dec->extra_pkt_ids[e];
-                if (s < dec->K && dec->get_slot_state(s) == 1u && dec->get_slot_state(dec->K + e) == 2u) {
-                    const uint32_t blk_len = (s + 1u == dec->K) ? dec->final_block_bytes : dec->block_bytes;
-                    std::memcpy(dst_u8 + static_cast<size_t>(s) * dec->block_bytes,
-                                dec->extra_blocks + static_cast<size_t>(e) * dec->block_bytes,
-                                blk_len);
-                }
+            for (uint32_t s = 0u; s < dec->K; ++s) {
+                const uint32_t blk_len = (s + 1u == dec->K) ? dec->final_block_bytes : dec->block_bytes;
+                const uint8_t* auth_src = get_decoded_sys_block_ptr(dec, s);
+                std::memcpy(dst_u8 + static_cast<size_t>(s) * dec->block_bytes, auth_src, blk_len);
             }
         }
     }
@@ -1847,14 +1942,16 @@ WirehairV3Result wirehair_v3_decoder_recover_block(
     if (block_id >= dec->K) return WirehairV3_InvalidInput;
     if (!dec->decoded_ready) return WirehairV3_NotReady;
 
-    const uint32_t req = (block_id + 1u == dec->K) ? dec->final_block_bytes : dec->block_bytes;
+    const uint32_t req     = (block_id + 1u == dec->K) ? dec->final_block_bytes : dec->block_bytes;
+    const size_t   chk_len = (output_capacity < req) ? output_capacity : req;
     const size_t full_storage_bytes = static_cast<size_t>(dec->K) * dec->block_bytes;
     const uint8_t* home_src = dec->output_blocks + static_cast<size_t>(block_id) * dec->block_bytes;
     if (bytes_out != nullptr) {
         if (wh3_ranges_overlap(bytes_out, sizeof(*bytes_out), dec->arena_base, dec->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
-        if (block_out != nullptr && wh3_ranges_overlap(block_out, req, bytes_out, sizeof(*bytes_out))) {
+        if (block_out != nullptr && chk_len > 0u &&
+            wh3_ranges_overlap(block_out, chk_len, bytes_out, sizeof(*bytes_out))) {
             return WirehairV3_InvalidInput;
         }
         if (wh3_ranges_overlap(bytes_out, sizeof(*bytes_out), dec->output_blocks, full_storage_bytes)) {
@@ -1862,17 +1959,17 @@ WirehairV3Result wirehair_v3_decoder_recover_block(
         }
     }
     if (block_out != nullptr) {
-        if (wh3_ranges_overlap(block_out, req, dec->arena_base, dec->arena_cap)) {
+        if (chk_len > 0u && wh3_ranges_overlap(block_out, chk_len, dec->arena_base, dec->arena_cap)) {
             return WirehairV3_InvalidInput;
         }
-        if (wh3_ranges_overlap(block_out, req, dec->output_blocks, full_storage_bytes)) {
-            if (block_out != home_src) {
-                return WirehairV3_InvalidInput;
-            }
+        if (block_out == home_src) {
             // BUG-04: Reject in-place recovery overlapping output_blocks while any systematic slot is reserved!
             if (dec->reserved_sys_count > 0u) {
                 return WirehairV3_NotReady;
             }
+        } else if (chk_len > 0u &&
+                   wh3_ranges_overlap(block_out, chk_len, dec->output_blocks, full_storage_bytes)) {
+            return WirehairV3_InvalidInput;
         }
     }
     if (bytes_out != nullptr) {
