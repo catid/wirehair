@@ -1,6 +1,6 @@
 # Wirehair V3 Mathematical & Wire Reference (`math_details.md`)
 
-This index links the complete mathematical derivations, finite-field identities, degree-distribution proofs, arena-compaction invariants, and wire specifications for **Wirehair V3 (`WIREHAIR_3.0`)**. Each chapter is kept compact ($`< 22\text{ KiB}`$) so browser and GitHub MathJax renderers never time out.
+This index links the complete mathematical derivations, finite-field identities, degree-distribution proofs, arena-compaction invariants, and wire specifications for **Wirehair V3 (`WIREHAIR_3.0`)**. Each chapter is kept compact ($`\lt 22\text{ KiB}`$) so browser and GitHub MathJax renderers never time out.
 
 - **Quick 5-Minute Overview:** [`math.md`](math.md)
 - **Verified Benchmarks & Charts:** [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
@@ -15,7 +15,7 @@ This index links the complete mathematical derivations, finite-field identities,
    - Primitive Reed-Solomon base field $`\mathbb{F}_{2^8} = \mathbb{F}_2[z]/(z^8 + z^4 + z^3 + z^2 + 1)`$ (`0x11D`, generator `0x02`).
    - Quadratic Artin-Schreier / Cantor tower $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ ($`\kappa = \mathtt{0x20}`$, trace proofs, and 3-multiply Karatsuba formulas).
    - Hardware SIMD algebra: `2 KiB` `consteval` `VGF2P8AFFINEQB` matrix table, self-inverse Pascal shift isomorphism $`T = \mathtt{0xFFAACC88F0A0C080}`$ (`0x11D <-> 0x11B`), and baseline `ARMv8.0-A` 2-step `0x1D` `PMULL.P8` reduction.
-   - `R0-Cauchy` ($`2 \le K < 288`$): automatic $`2^{32}`$-horizon field tiering, $`O(e^2)`$ rank-1 diagonal Cauchy inverse factorization, single-pass merged recovery matrix $`M = C_{\mathrm{miss}}^{-1}[I_e \mid C_{\mathrm{surv}}]`$, and $`4`$-byte remainder $`S\text{-TAIL}`$ fields.
+   - `R0-Cauchy` ($`2 \le K \lt 288`$): automatic $`2^{32}`$-horizon field tiering, $`O(e^2)`$ rank-1 diagonal Cauchy inverse factorization, single-pass merged recovery matrix $`M = C_{\mathrm{miss}}^{-1}[I_e \mid C_{\mathrm{surv}}]`$, and $`4`$-byte remainder $`S\text{-TAIL}`$ fields.
 
 2. **[Chapter 2 — `R1-Flat` & `R2-Ring` Sparse-Heavy Precode, Q60 CDF & 8-Phase Arena](docs/math/02-r1-flat-and-r2-ring-precode.md)**
    - Homogeneous sparse-heavy linear system $`D_i = W_i Y`$ ($`n_b = K + s`$, zero-loss `L0` bypass).

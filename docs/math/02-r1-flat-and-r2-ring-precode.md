@@ -6,7 +6,7 @@
 
 ## 2.1 Homogeneous Sparse-Heavy Equation System ($`K \in [288, 4{,}194{,}304]`$)
 
-For $`K \ge 288`$, Wirehair V3 models both systematic packets ($`0 \le i < K`$) and repair packets ($`K \le i < 2^{32}`$) through a single homogeneous linear map over $`n_b + 64`$ intermediate blocks $`Y = (Y_0, \dots, Y_{n_b - 1}, Z_0, \dots, Z_{63})`$:
+For $`K \ge 288`$, Wirehair V3 models both systematic packets ($`0 \le i \lt K`$) and repair packets ($`K \le i \lt 2^{32}`$) through a single homogeneous linear map over $`n_b + 64`$ intermediate blocks $`Y = (Y_0, \dots, Y_{n_b - 1}, Z_0, \dots, Z_{63})`$:
 - **Main sparse columns ($`n_b = K + s`$):** $`s = \max(32, \lceil K / 16 \rceil)`$, incremented until $`\binom{s}{2} \ge 2 K`$ (and rounded up to a multiple of $`L`$ in `R2-Ring`), guaranteeing deduplicated 2-socket check pairs never saturate.
 - **Single-register auxiliary closure columns ($`64 = b_0 + h`$):** $`b_0 = 12`$ binary dense parity columns plus $`h = 52`$ algebraic heavy columns, packed into a single `uint64_t` bitmask per equation.
 
@@ -28,7 +28,7 @@ X_{0..K-1}
 \end{bmatrix}.
 ```
 
-Every emitted packet $`i \in [0, 2^{32})`$ is then evaluated identically as $`P_i = W_i Y_{\mathrm{main}} \oplus A_i Y_{\mathrm{aux}}`$ (with systematic IDs $`i < K`$ served directly from attached source memory in $`O(1)`$, and zero-loss systematic reception at the decoder bypassing matrix solving completely).
+Every emitted packet $`i \in [0, 2^{32})`$ is then evaluated identically as $`P_i = W_i Y_{\mathrm{main}} \oplus A_i Y_{\mathrm{aux}}`$ (with systematic IDs $`i \lt K`$ served directly from attached source memory in $`O(1)`$, and zero-loss systematic reception at the decoder bypassing matrix solving completely).
 
 ---
 
@@ -36,16 +36,16 @@ Every emitted packet $`i \in [0, 2^{32})`$ is then evaluated identically as $`P_
 
 Floating-point degree tables (`double`, `log`, `pow`, FMA) can drift by 1 ULP across compilers, libm implementations, or CPU rounding modes, desynchronizing encoder and decoder graphs. Wirehair V3 computes its entire Matched-Fold degree CDF using **100% pure-integer Q60 unsigned arithmetic** (`WH3_Q60_ONE = 2^{60}`, `codec/v3/wh3_sparse_engine.hpp`):
 
-1. **Exact $`O(1)`$ Base-$`2^{32}`$ 128-by-64 Division (`wh3_u128_div64`):** Normalizes divisor $`D`$ by $`s = 63 - \lfloor \log_2 D \rfloor`$ so $`d = D \cdot 2^s \in [2^{63}, 2^{64})`$, estimates each 32-bit quotient digit from $`d_{\mathrm{hi}} = \lfloor d / 2^{32} \rfloor + 1`$, and applies at most $`2`$ upward correction steps per digit (requiring $`< 20{,}000`$ `consteval` steps for the entire `1,024`-entry `WH3_HCDF` table).
-2. **Exact Q60 Natural Logarithm (`wh3_neg_ln_q60`):** Normalizes $`x \in (0, 2^{60}]`$ via $`m = x \cdot 2^k \in [2^{59}, 2^{60}]`$ and evaluates the 19-term `atanh` series for $`z = \frac{1 - m/2^{60}}{1 + m/2^{60}} \in [0, 1/3]`$:
-   ```math
-   -\ln\!\left(\frac{x}{2^{60}}\right) = k \ln(2) + 2 \sum_{j=0}^{18} \frac{z^{2j + 1}}{2j + 1},
-   \qquad
-   \mathrm{WH3\_LN2\_Q60} = \operatorname{round}\!\bigl(\ln(2)\cdot 2^{60}\bigr) = \mathtt{0x0B17217F7D1CF79B}.
-   ```
+1. **Exact $`O(1)`$ Base-$`2^{32}`$ 128-by-64 Division (`wh3_u128_div64`):** Normalizes divisor $`D`$ by $`s = 63 - \lfloor \log_2 D \rfloor`$ so $`d = D \cdot 2^s \in [2^{63}, 2^{64})`$, estimates each 32-bit quotient digit from $`d_{\mathrm{hi}} = \lfloor d / 2^{32} \rfloor + 1`$, and applies at most $`2`$ upward correction steps per digit (requiring $`\lt 20{,}000`$ `consteval` steps for the entire `1,024`-entry `WH3_HCDF` table).
+2. **Exact Q60 Natural Logarithm (`wh3_neg_ln_q60`):** Normalizes $`x \in (0, 2^{60}]`$ via $`m = x \cdot 2^k \in [2^{59}, 2^{60}]`$ and evaluates the 19-term `atanh` series for $`z = \frac{1 - m/2^{60}}{1 + m/2^{60}} \in [0, 1/3]`$, with $`\mathrm{WH3\_LN2\_Q60} = \operatorname{round}(\ln(2)\cdot 2^{60}) = \mathtt{0x0B17217F7D1CF79B}`$:
+
+```math
+-\ln\!\left(\frac{x}{2^{60}}\right) = k \ln(2) + 2 \sum_{j=0}^{18} \frac{z^{2j + 1}}{2j + 1}.
+```
+
 3. **Compile-Time Base Harmonic-Exponential Table (`WH3_HCDF`) & Matched-Fold Bisection:**
    - With taper base $`b_0 = 1 - 0.007406 = \frac{992594}{1000000}`$, `WH3_HCDF` tabulates normalized 53-bit cumulative weights $`\sum_{d=2}^{D} \frac{b_0^{d-2}}{d}`$ for $`D \le 1024`$.
-   - Given folding cap $`D_0 \in \{64, 256, 512\}`$ and aspect ratio $`\alpha_0 = K / n_b`$, `Wh3DegreeTable::init` bisects the exponential tilt in Q60 over $`[\mathtt{0.002}, \mathtt{0.020}]`$ to match the peeling stability target $`J_{\mathrm{target}} = (1 - \alpha_0)/2`$, folds tail mass above $`D_0`$, and builds a 256-entry `top8_lut` that resolves $`> 96\%`$ of degree draws in $`O(1)`$ without binary search.
+   - Given folding cap $`D_0 \in \{64, 256, 512\}`$ and aspect ratio $`\alpha_0 = K / n_b`$, `Wh3DegreeTable::init` bisects the exponential tilt in Q60 over $`[\mathtt{0.002}, \mathtt{0.020}]`$ to match the peeling stability target $`J_{\mathrm{target}} = (1 - \alpha_0)/2`$, folds tail mass above $`D_0`$, and builds a 256-entry `top8_lut` that resolves $`\gt 96\%`$ of degree draws in $`O(1)`$ without binary search.
 
 ---
 
@@ -76,15 +76,15 @@ In transposed 8-byte bit-plane form (`plane_0transpose_mul_theta`), multiplying 
 (\Theta B)_0 = \operatorname{ROL}_8(B_7),
 ```
 
-where $`H = B_7 \gg 56`$ in each 64-bit lane. Because $`h = 52 < 64`$ (and every unpadded $`S\text{-TAIL}`$ field for $`S \ge 7`$ has degree $`8t \in \{56, 72, 80, 88, 96, 104, 112\} > 52`$), up to $`52`$ sparse rank deficiencies are absorbed into a tiny $`\le 116 \times 116`$ dense Gauss-Jordan closure system (`Stage 1.3`), keeping average packet overhead near $`+0.02`$ packets (`0` extra packets across all `110 / 110` benchmark rows).
+where $`H = B_7 \gg 56`$ in each 64-bit lane. Because $`h = 52 \lt 64`$ (and every unpadded $`S\text{-TAIL}`$ field for $`S \ge 7`$ has degree $`8t \in \{56, 72, 80, 88, 96, 104, 112\} \gt 52`$), up to $`52`$ sparse rank deficiencies are absorbed into a tiny $`\le 116 \times 116`$ dense Gauss-Jordan closure system (`Stage 1.3`), keeping average packet overhead near $`+0.02`$ packets (`0` extra packets across all `110 / 110` benchmark rows).
 
 ---
 
-## 2.4 `R1-Flat` vs. `R2-Ring` Spatial Coupling ($`K > 60{,}000`$)
+## 2.4 `R1-Flat` vs. `R2-Ring` Spatial Coupling ($`K \gt 60{,}000`$)
 
 | Parameter | **`R1-Flat` ($`288 \le K \le 60{,}000`$)** | **`R2-Ring` ($`60{,}001 \le K \le 4{,}194{,}304`$)** |
 | :--- | :--- | :--- |
-| **Column Index Type** | `uint16_t` ($`n_b = K + s < 65{,}535`$) | `uint32_t` ($`n_b \le 4{,}456{,}448`$) |
+| **Column Index Type** | `uint16_t` ($`n_b = K + s \lt 65{,}535`$) | `uint32_t` ($`n_b \le 4{,}456{,}448`$) |
 | **Ring Slots $`L`$ & Window $`w`$** | $`L = 1`$, $`w = 1`$ (global flat graph) | $`L = 2^{\lceil \log_2 \max(8, \lceil K / 8192 \rceil) \rceil}`$, $`w = 4`$ |
 | **Slot Assignment** | Global (`slot 0`) | Keyed Latin Rotor $\sigma_{\mathrm{rnd}}(\mathrm{id} \bmod L)$ (`wh3_keyed_latin_rotor`) |
 | **Unpeeled Core Cap $`u_{\mathrm{cap}}`$** | $`288 .. 544`$ columns | $`44 L + p_{\mathrm{pool}} + 384`$ (seam width $`u_{\mathrm{seam}} \le 400`$) |

@@ -52,10 +52,10 @@ To ensure strict parity between Wirehair V3 and Wirehair V1/V2, `wh3_bench` emit
 | `R1-Flat` | `60,000` | `1T` | **1.08 GB/s** | **1.30 GB/s** | 1.62 GB/s | 3.39 GB/s | 0.57 GB/s | 0.53 GB/s | 0.74 / 0.59 GB/s | 0.61 / 0.42 GB/s | 6.05 MiB (**`1.075x`**) |
 | `R1-Flat` | `60,000` | `8T` | 2.85 GB/s | 3.92 GB/s | 4.87 GB/s | 12.66 GB/s | **0.76 GB/s** | **0.69 GB/s** | — | — | 6.05 MiB (**`1.075x`**) |
 | `R1-Flat` | `60,000` | `63T` | **4.23 GB/s** | **8.40 GB/s** | **10.56 GB/s** | **24.14 GB/s** | 0.67 GB/s | 0.61 GB/s | — | — | 6.05 MiB (**`1.075x`**) |
-| `R2-Ring` | `262,144` | `1T` | 0.37 GB/s | 0.43 GB/s | 0.46 GB/s | 3.09 GB/s | 0.31 GB/s | 0.30 GB/s | Unsupported ($`>64\text{K}`$) | Unsupported ($`>64\text{K}`$) | 32.90 MiB (**`1.094x`**) |
+| `R2-Ring` | `262,144` | `1T` | 0.37 GB/s | 0.43 GB/s | 0.46 GB/s | 3.09 GB/s | 0.31 GB/s | 0.30 GB/s | Unsupported ($`\gt64\text{K}`$) | Unsupported ($`\gt64\text{K}`$) | 32.90 MiB (**`1.094x`**) |
 | `R2-Ring` | `262,144` | `8T` | 0.90 GB/s | 1.11 GB/s | 1.19 GB/s | 8.40 GB/s | **0.54 GB/s** | **0.50 GB/s** | Unsupported | Unsupported | 32.90 MiB (**`1.094x`**) |
 | `R2-Ring` | `262,144` | `63T` | **1.41 GB/s** | **2.05 GB/s** | **2.22 GB/s** | **13.50 GB/s** | 0.42 GB/s | 0.39 GB/s | Unsupported | Unsupported | 32.90 MiB (**`1.094x`**) |
-| `R2-Ring` | `1,048,576` | `1T` | 0.24 GB/s | 0.28 GB/s | 0.30 GB/s | 2.69 GB/s | 0.18 GB/s | 0.18 GB/s | Unsupported ($`>64\text{K}`$) | Unsupported ($`>64\text{K}`$) | 132.18 MiB (**`1.094x`**) |
+| `R2-Ring` | `1,048,576` | `1T` | 0.24 GB/s | 0.28 GB/s | 0.30 GB/s | 2.69 GB/s | 0.18 GB/s | 0.18 GB/s | Unsupported ($`\gt64\text{K}`$) | Unsupported ($`\gt64\text{K}`$) | 132.18 MiB (**`1.094x`**) |
 | `R2-Ring` | `1,048,576` | `63T` | **1.03 GB/s** | **2.29 GB/s** | **2.43 GB/s** | **18.58 GB/s** | **0.24 GB/s** | **0.23 GB/s** | Unsupported | Unsupported | 132.18 MiB (**`1.094x`**) |
 
 *(Note: $`138,600,448\text{ B} = 138.60\text{ MB}`$ decimal / $`132.18\text{ MiB}`$ binary arena on a $`1,476,395,008\text{ B} = 1.48\text{ GB}`$ message at $`K = 1,048,576, S = 1,408\text{ B}`$, giving exact ratio $`1.0939\times`$.)*
@@ -96,7 +96,7 @@ To ensure strict parity between Wirehair V3 and Wirehair V1/V2, `wh3_bench` emit
 | `R1-Flat` | `1,024` | `64 KiB` | 64.0 MiB | **1.61** / **11.96 GB/s** | **1.65** / **13.81 GB/s** | 0.78 / 0.74 GB/s | 1.58 / **1.09 GB/s** | 2.29 MiB (**`1.036x`**) |
 | `R1-Flat` | `4,096` | `64 KiB` | 256 MiB | **2.09** / **15.30 GB/s** | **2.13** / **16.59 GB/s** | 0.63 / **4.03 GB/s** | 1.58 / 1.11 GB/s | 4.25 MiB (**`1.017x`**) |
 | `R1-Flat` | `16,384` | `64 KiB` | 1.00 GiB | **1.63** / **17.53 GB/s** | **1.65** / **18.10 GB/s** | 0.40 / 1.09 GB/s | 1.61 / **1.15 GB/s** | 5.20 MiB (**`1.005x`**) |
-| `R1-Flat` | `60,000` | `64 KiB` | 3.66 GiB | **0.98** / **11.04 GB/s** | **0.99** / **11.31 GB/s** | **0.52** / **0.64 GB/s** | Unsupported ($`>2\text{ GiB}`$) | 9.53 MiB (**`1.0025x`**) |
+| `R1-Flat` | `60,000` | `64 KiB` | 3.66 GiB | **0.98** / **11.04 GB/s** | **0.99** / **11.31 GB/s** | **0.52** / **0.64 GB/s** | Unsupported ($`\gt2\text{ GiB}`$) | 9.53 MiB (**`1.0025x`**) |
 
 *(Note: Legacy Wirehair V1/V2 `wirehair_encoder_create` takes a 32-bit `uint64_t`/`uint32_t`-clamped message size limit and rejects $`K = 60,000, S = 65,536\text{ B}`$ ($`3.93\text{ GB}`$), whereas Wirehair V3 decodes the $`3.93\text{ GB}`$ object using only $`9.99\text{ MB}`$ (`9.53 MiB`) of decoder arena — **`0.25%` memory overhead (`1.0025x`)**.)*
 
@@ -117,7 +117,7 @@ All `6` x86 backends below (plus the `7`-target ARM64 NEON backend validated acr
 | **`SSSE3`** | 0.18 / 0.17 GB/s | 0.37 / 0.18 GB/s | 0.41 / 0.16 GB/s | 0.33 / 0.19 GB/s | 0.20 / 0.16 GB/s |
 | **`Scalar C++20`** | 0.095 / 0.093 GB/s | 0.052 / 0.037 GB/s | 0.29 / 0.13 GB/s | 0.30 / 0.17 GB/s | 0.17 / 0.13 GB/s |
 
-- **In `R0-Cauchy` ($`K < 288`$):** `VGF2P8AFFINEQB` accelerates planar $`\mathbb{F}_{2^8}`$ (`0x11D`) Cauchy matrix-multiply by **`163x`** on `AVX-512+GFNI` and **`82x`** on `AVX2+GFNI` relative to `Scalar` (with zero `.init_array` startup constructors via a `2 KiB` `consteval` `.rodata` matrix table).
+- **In `R0-Cauchy` ($`K \lt 288`$):** `VGF2P8AFFINEQB` accelerates planar $`\mathbb{F}_{2^8}`$ (`0x11D`) Cauchy matrix-multiply by **`163x`** on `AVX-512+GFNI` and **`82x`** on `AVX2+GFNI` relative to `Scalar` (with zero `.init_array` startup constructors via a `2 KiB` `consteval` `.rodata` matrix table).
 - **In `R1-Flat` and `R2-Ring` ($`K \ge 288`$):** Because the outer graph and $`64`$-column heavy closure operate primarily via wide XOR peeling, `16x16` nibble-tag tables, and M4RI row operations, **non-GFNI `AVX-512` retains `95%–99%` of `AVX-512+GFNI` throughput** at $`K \ge 16,384`$ (`1.49` vs `1.56 GB/s` at $`K = 16,384`$; `0.43` vs `0.44 GB/s` at $`K = 262,144`$).
 
 ---
@@ -134,6 +134,6 @@ For architectural context, the table below cross-references verified single-thre
 | **Serval `BLOCK_PC` (`0x11D`)** | `65,535` *(Mode 1: `16.7M`)* | `+0.02` avg *(Mode 1: `0` MDS)* | *(Mode 1 MDS)* | **4.55** / **4.32 GB/s** | **4.19** / **3.98 GB/s** | **2.65** / **2.74 GB/s** | *(Use Serval Mode 1)* |
 
 ### Practical Selection Summary
-1. **Use Wirehair V3 (`<wirehair/wirehair_v3.h>`)** when you want a zero-dependency C99 library with **strict zero-heap caller-owned arenas (`hot_alloc == 0`)**, block counts up to **$`K = 4,194,304`$** with **`1.0025x–1.094x` live decoder RAM**, exact-MDS **`15–62 GB/s` (`1T`) / `135 GB/s` (`63T`)** small-block performance ($`K < 288`$), multi-threaded `R1/R2` encoding and **`18–56 GB/s` batched repair emission**, arbitrary unpadded packet sizes $`S \ge 7\text{ B}`$, and bit-exact cross-architecture determinism (`x86_64`, `ARM64`, `ILP32`).
+1. **Use Wirehair V3 (`<wirehair/wirehair_v3.h>`)** when you want a zero-dependency C99 library with **strict zero-heap caller-owned arenas (`hot_alloc == 0`)**, block counts up to **$`K = 4,194,304`$** with **`1.0025x–1.094x` live decoder RAM**, exact-MDS **`15–62 GB/s` (`1T`) / `135 GB/s` (`63T`)** small-block performance ($`K \lt 288`$), multi-threaded `R1/R2` encoding and **`18–56 GB/s` batched repair emission**, arbitrary unpadded packet sizes $`S \ge 7\text{ B}`$, and bit-exact cross-architecture determinism (`x86_64`, `ARM64`, `ILP32`).
 2. **Use Wirehair V2 (`<wirehair/wirehair.h>`)** (shipped in the same library binary) when interoperating with existing `WIREHAIR_2.0` (`0x14D`) wire streams, using the Python `wirehair-fec` wrapper, or optimizing single-threaded software decode throughput in the mid-range $`K \in [288, 16384]`$.
 3. **Use [Serval (`catid/serval`)](https://github.com/catid/serval)** when you need zero-overhead exact-MDS recovery ($`\varepsilon = 0`$ across all $`K \le 16,777,215`$) or maximum single-core and multi-core decode throughput across $`K = 288 .. 16.7\text{M}`$.

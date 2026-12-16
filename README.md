@@ -37,7 +37,7 @@ Wirehair ships **two side-by-side versioned C ABIs** in a single zero-dependency
    - **x86 `AVX-512+GFNI` & `AVX2+GFNI`:** Planar constant multipliers dispatch directly through a `2 KiB` `consteval` `.rodata` `VGF2P8AFFINEQB` matrix table (zero `.init_array` constructors); general lane-by-lane products and hardware inversions conjugate `VGF2P8MULB` / `VGF2P8AFFINEINVQB` via the self-inverse Pascal shift isomorphism $`T = T^{-1} = \mathtt{0xFFAACC88F0A0C080}`$ ($`z \mapsto z + 1`$).
    - **ARM64 `NEON`:** Degree-4 reduction polynomial $`z^4 + z^3 + z^2 + 1`$ (`0x1D`) enables spill-free 2-step `vmull_p8` + `vmulq_p8(0x1D)` AdvSIMD multiplication using strictly baseline `ARMv8.0-A` instructions (validated across `ARMv8.0-A`, AWS Graviton3 `neoverse-v1`, NVIDIA GB300 `neoverse-v2`, and Apple Silicon `apple-m3` with `0` SVE, `0` `eor3`, `0` Crypto `PMULL`, and `0` Q-register stack spills), plus true 32-bit `ILP32` portability.
 2. **Three Seamless Regimes ($`K = 2 .. 4,194,304`$):**
-   - **`R0-Cauchy` ($`2 \le K < 288`$):** Exact-MDS systematic Cauchy code over $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ with $`O(e^2)`$ rank-1 diagonal inverse factors and zero-copy systematic source access (`WarmPrep` is `0-copy`).
+   - **`R0-Cauchy` ($`2 \le K \lt 288`$):** Exact-MDS systematic Cauchy code over $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ with $`O(e^2)`$ rank-1 diagonal inverse factors and zero-copy systematic source access (`WarmPrep` is `0-copy`).
    - **`R1-Flat` ($`288 \le K \le 60,000`$):** Homogeneous equation system $`D_i = W_i Y`$ over $`n_b = K + s`$ intermediate blocks using `uint16_t` column indices, a deterministic Q60 Matched-Fold sparse graph, an $`8 \times 64 = 512`$-bucket $`\mathbb{F}_{2^{24}}^\times`$ cube check matrix ($`d_{\min} \ge 6`$), and a single-register `uint64_t` ($`52 + 12 = 64`$-column) heavy closure driven by the $`\mathbb{F}_{2^{64}}`$ (`0x1B`) companion shift $`\Theta`$.
    - **`R2-Ring` ($`60,001 \le K \le 4,194,304`$):** Tail-biting circular spatially coupled ring ($`L = 2^{\lceil \log_2 \max(8, \lceil K/8192 \rceil) \rceil}`$ slots, coupling window $`w = 4`$, keyed Latin rotor) solved in $`O(K)`$ linear time via zero-DSU reverse-CSR peeling and bordered-band seam LU + M4RI closure.
 3. **8-Phase Lifetime-Union Arena & Pigeonhole Zero-Copy Receive FSM:**
@@ -67,9 +67,9 @@ Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512 + GFNI`, GCC 13.3
 | **`R1-Flat`** | `4,096` | `1,408 B` | **2.47** / 11.11 GB/s *(12.57 8T)* | **55.77** / 34.30 GB/s | 0.54 / 0.87 GB/s *(8T)* | 1.62 / **1.66 GB/s** | 791.3 KiB (`1.141x`) |
 | **`R1-Flat`** | `16,384` | `64 KiB` | **1.65** / **18.10 GB/s** | — / 17.62 GB/s | 0.40 / 1.09 GB/s *(63T)* | 1.61 / **1.15 GB/s** | 5.20 MiB (**`1.005x`**) |
 | **`R1-Flat`** | `60,000` | `1,408 B` | **1.30** / **8.40 GB/s** | 12.66 / **24.14 GB/s** | 0.57 / **0.76 GB/s** *(8T)* | 0.74 / 0.59 GB/s | 6.05 MiB (**`1.075x`**) |
-| **`R1-Flat`** | `60,000` | `64 KiB` | **0.99** / **11.31 GB/s** | — / **17.67 GB/s** | **0.52** / **0.64 GB/s** *(63T)* | Unsupported ($`>2\text{ GiB}`$) | 9.53 MiB (**`1.0025x`**) |
-| **`R2-Ring`** | `262,144` | `1,408 B` | 0.43 / **2.05 GB/s** | 8.40 / **13.50 GB/s** | 0.31 / **0.54 GB/s** *(8T)* | Unsupported ($`>64\text{K}`$) | 32.90 MiB (**`1.094x`**) |
-| **`R2-Ring`** | `1,048,576` | `1,408 B` | 0.28 / **2.29 GB/s** | 7.47 / **18.58 GB/s** | 0.18 / **0.24 GB/s** *(8T/63T)* | Unsupported ($`>64\text{K}`$) | 132.18 MiB (**`1.094x`**) |
+| **`R1-Flat`** | `60,000` | `64 KiB` | **0.99** / **11.31 GB/s** | — / **17.67 GB/s** | **0.52** / **0.64 GB/s** *(63T)* | Unsupported ($`\gt2\text{ GiB}`$) | 9.53 MiB (**`1.0025x`**) |
+| **`R2-Ring`** | `262,144` | `1,408 B` | 0.43 / **2.05 GB/s** | 8.40 / **13.50 GB/s** | 0.31 / **0.54 GB/s** *(8T)* | Unsupported ($`\gt64\text{K}`$) | 32.90 MiB (**`1.094x`**) |
+| **`R2-Ring`** | `1,048,576` | `1,408 B` | 0.28 / **2.29 GB/s** | 7.47 / **18.58 GB/s** | 0.18 / **0.24 GB/s** *(8T/63T)* | Unsupported ($`\gt64\text{K}`$) | 132.18 MiB (**`1.094x`**) |
 
 ---
 

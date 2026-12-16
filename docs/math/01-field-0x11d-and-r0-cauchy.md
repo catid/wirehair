@@ -90,7 +90,7 @@ The static ISA auditor (`scripts/audit_isa.py`) verifies every compiled object f
 On AArch64, baseline `ARMv8.0-A` AdvSIMD provides 8-bit polynomial carryless widening `vmull_p8` / `vmull_high_p8` and 8-bit truncation `vmulq_p8` (without requiring optional `FEAT_PMULL` 64-bit Crypto or `FEAT_SHA3` `eor3`). For any $`a, b \in \mathbb{F}_{2^8}`$:
 1. $`P = a \otimes_{\mathbb{F}_2[z]} b = L_1 \oplus z^8 H_1`$, where $`\deg(L_1) \le 7`$ and $`\deg(H_1) \le 6`$.
 2. Since $`z^8 \equiv q(z) = z^4 + z^3 + z^2 + 1`$ (`0x1D`) has **degree $`4`$**, the product $`R_1 = H_1 \otimes_{\mathbb{F}_2[z]} q = L_2 \oplus z^8 H_2`$ satisfies $`\deg(R_1) \le 6 + 4 = 10`$, so **$`\deg(H_2) \le 2`$**.
-3. Because $`\deg(H_2 \otimes_{\mathbb{F}_2[z]} q) \le 2 + 4 = 6 < 8`$, the final reduction $`R_2 = H_2 \otimes_{\mathbb{F}_2[z]} q`$ fits inside a single 8-bit `vmulq_p8` with **zero high-byte overflow**:
+3. Because $`\deg(H_2 \otimes_{\mathbb{F}_2[z]} q) \le 2 + 4 = 6 \lt 8`$, the final reduction $`R_2 = H_2 \otimes_{\mathbb{F}_2[z]} q`$ fits inside a single 8-bit `vmulq_p8` with **zero high-byte overflow**:
 
 ```math
 a \otimes_{\mathtt{11D}} b = L_1 \oplus L_2 \oplus \bigl(H_2 \otimes_{\mathbb{F}_2[z]} \mathtt{0x1D}\bigr).
@@ -98,16 +98,16 @@ a \otimes_{\mathtt{11D}} b = L_1 \oplus L_2 \oplus \bigl(H_2 \otimes_{\mathbb{F}
 
 ---
 
-## 1.4 Regime `R0-Cauchy` ($`2 \le K < 288`$): Systematic Exact-MDS Code
+## 1.4 Regime `R0-Cauchy` ($`2 \le K \lt 288`$): Systematic Exact-MDS Code
 
 ### 1.4.1 Horizon-Adaptive Field Selection
-For $`2 \le K < 288`$, systematic packets $`0 \le s < K`$ emit source block $`X_s`$ directly (`WarmPrep` is `0-copy`). For repair packet IDs $`r \ge K`$, Wirehair V3 selects the narrowest tower tier covering all active packet IDs $`\mathrm{max\_lbl}`$:
+For $`2 \le K \lt 288`$, systematic packets $`0 \le s \lt K`$ emit source block $`X_s`$ directly (`WarmPrep` is `0-copy`). For repair packet IDs $`r \ge K`$, Wirehair V3 selects the narrowest tower tier covering all active packet IDs $`\mathrm{max\_lbl}`$:
 
-| Tier | Active ID Range | Node Assignment ($`y_s`$ for $`0 \le s < K`$, $`x_r`$ for $`r \ge K`$) | Field |
+| Tier | Active ID Range | Node Assignment ($`y_s`$ for $`0 \le s \lt K`$, $`x_r`$ for $`r \ge K`$) | Field |
 | :--- | :--- | :--- | :--- |
-| **Tier 1** | $`\max(\mathrm{id}) < 256`$ | $`y_s = s`$, $`x_r = r`$ ($`0 \le s < K \le r \le 255 \implies x_r \neq y_s`$) | $`\mathbb{F}_{2^8}`$ (`1 B` / lane) |
-| **Tier 2** | $`256 \le \max(\mathrm{id}) < 65{,}536`$ | $`y_s = s`$, $`x_r = r`$ ($`x_r \neq y_s`$ in $`[0, 65535]`$) | $`\mathbb{F}_{2^{16}}`$ (`2 B` / lane) |
-| **Tier 3** | $`65{,}536 \le \max(\mathrm{id}) < 2^{32}`$ | $`y_s = s \in [0, 287]`$, $`x_r = (r + 288) \bmod 2^{32}`$ (or disjoint mapped label $`\ge 288`$) | $`\mathbb{F}_{2^{32}}`$ (`4 B` / lane) |
+| **Tier 1** | $`\max(\mathrm{id}) \lt 256`$ | $`y_s = s`$, $`x_r = r`$ ($`0 \le s \lt K \le r \le 255 \implies x_r \neq y_s`$) | $`\mathbb{F}_{2^8}`$ (`1 B` / lane) |
+| **Tier 2** | $`256 \le \max(\mathrm{id}) \lt 65{,}536`$ | $`y_s = s`$, $`x_r = r`$ ($`x_r \neq y_s`$ in $`[0, 65535]`$) | $`\mathbb{F}_{2^{16}}`$ (`2 B` / lane) |
+| **Tier 3** | $`65{,}536 \le \max(\mathrm{id}) \lt 2^{32}`$ | $`y_s = s \in [0, 287]`$, $`x_r = (r + 288) \bmod 2^{32}`$ (or disjoint mapped label $`\ge 288`$) | $`\mathbb{F}_{2^{32}}`$ (`4 B` / lane) |
 
 *(Note: When $`r \ge 2^{32} - 288`$, wrapping is prevented by Wirehair V3's bijective disjoint label mapping in `wh3_r0_cauchy.cpp`, guaranteeing $`\{x_r\} \cap \{y_s\} = \emptyset`$ and pairwise distinctness across all $`r \in [K, 2^{32})`$. For $`S \bmod 4 \neq 0`$, `r0_split_bytes` splits $`S = S_{\mathrm{tower}} + t`$ with $`4 \mid S_{\mathrm{tower}}`$ and $`t \in \{5, 6, 7\}`$ evaluated over exact $`\mathbb{F}_{2^{40}}`$, $`\mathbb{F}_{2^{48}}`$, or $`\mathbb{F}_{2^{56}}`$ so all field widths exceed $`32`$ bits.)*
 
@@ -120,7 +120,7 @@ R_i = \bigoplus_{j=0}^{e-1} (x_{\mathrm{rep}}[i] \oplus y_{\mathrm{miss}}[j])^{-
 \bigoplus_{s=0}^{n_{\mathrm{surv}}-1} (x_{\mathrm{rep}}[i] \oplus y_{\mathrm{surv}}[s])^{-1} X_{y_{\mathrm{surv}}[s]}.
 ```
 
-By Cauchy's determinant theorem, $`\det(C_{\mathrm{miss}}) = \frac{\prod_{i < k}(x_{\mathrm{rep}}[i] \oplus x_{\mathrm{rep}}[k])(y_{\mathrm{miss}}[i] \oplus y_{\mathrm{miss}}[k])}{\prod_{i, k}(x_{\mathrm{rep}}[i] \oplus y_{\mathrm{miss}}[k])} \neq 0`$ for every choice of $`e`$ distinct repairs (**exact MDS, $`\varepsilon = 0`$**), and $`C_{\mathrm{miss}}^{-1}`$ factors in $`O(e^2)`$ scalar operations:
+By Cauchy's determinant theorem, $`\det(C_{\mathrm{miss}}) = \frac{\prod_{i \lt k}(x_{\mathrm{rep}}[i] \oplus x_{\mathrm{rep}}[k])(y_{\mathrm{miss}}[i] \oplus y_{\mathrm{miss}}[k])}{\prod_{i, k}(x_{\mathrm{rep}}[i] \oplus y_{\mathrm{miss}}[k])} \neq 0`$ for every choice of $`e`$ distinct repairs (**exact MDS, $`\varepsilon = 0`$**), and $`C_{\mathrm{miss}}^{-1}`$ factors in $`O(e^2)`$ scalar operations:
 
 ```math
 (C_{\mathrm{miss}}^{-1})_{j, i} = y_f[j]\, x_f[i]\, (x_{\mathrm{rep}}[i] \oplus y_{\mathrm{miss}}[j])^{-1}.
