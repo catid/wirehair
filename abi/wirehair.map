@@ -56,3 +56,27 @@ WIREHAIR_2.0 {
     local:
         *;
 };
+
+WIREHAIR_3.0 {
+    global:
+        wirehair_v3_active_isa_name;
+        wirehair_v3_decoder_commit_slot;
+        wirehair_v3_decoder_init;
+        wirehair_v3_decoder_push_packet;
+        wirehair_v3_decoder_recover;
+        wirehair_v3_decoder_recover_block;
+        wirehair_v3_decoder_requirements;
+        wirehair_v3_decoder_reserve_slot;
+        wirehair_v3_decoder_try_decode;
+        wirehair_v3_descriptor_init;
+        wirehair_v3_descriptor_serialize;
+        wirehair_v3_descriptor_validate;
+        wirehair_v3_encoder_detach_input;
+        wirehair_v3_encoder_emit_packet;
+        wirehair_v3_encoder_emit_repair;
+        wirehair_v3_encoder_emit_repair_batch;
+        wirehair_v3_encoder_encode_block;
+        wirehair_v3_encoder_init;
+        wirehair_v3_encoder_requirements;
+        wirehair_v3_result_string;
+} WIREHAIR_2.0;

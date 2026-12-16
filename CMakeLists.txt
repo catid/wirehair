@@ -131,6 +131,7 @@ set(LIB_SOURCE_FILES
         include/wirehair/wirehair.hpp
         include/wirehair/wirehair_k6.h
         include/wirehair/wirehair_small.h
+        include/wirehair/wirehair_v3.h
         codec/WirehairSmall.cpp
         codec/WirehairSmallCore.h
         codec/WirehairSmallFacade.h
@@ -351,6 +352,8 @@ else()
     set(WIREHAIR_PRIMARY_VARIANT STATIC)
 endif()
 
+add_subdirectory(codec/v3)
+
 set(WIREHAIR_INSTALL_TARGETS wirehair)
 if(WIREHAIR_BUILD_BOTH AND NOT WIN32)
     # ELF/Mach-O static and shared variants have identical core compile state.
@@ -365,32 +368,43 @@ if(WIREHAIR_BUILD_BOTH AND NOT WIN32)
     wirehair_apply_project_options(wirehair_objects)
 
     add_library(wirehair ${WIREHAIR_PRIMARY_VARIANT}
-        $<TARGET_OBJECTS:wirehair_objects>)
+        $<TARGET_OBJECTS:wirehair_objects>
+        ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
     wirehair_configure_library(wirehair ${WIREHAIR_PRIMARY_VARIANT})
     if(BUILD_SHARED_LIBS)
-        add_library(wirehair_static STATIC $<TARGET_OBJECTS:wirehair_objects>)
+        add_library(wirehair_static STATIC
+            $<TARGET_OBJECTS:wirehair_objects>
+            ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
         set_target_properties(wirehair_static PROPERTIES OUTPUT_NAME wirehair)
         wirehair_configure_library(wirehair_static STATIC)
         list(APPEND WIREHAIR_INSTALL_TARGETS wirehair_static)
     else()
-        add_library(wirehair_shared SHARED $<TARGET_OBJECTS:wirehair_objects>)
+        add_library(wirehair_shared SHARED
+            $<TARGET_OBJECTS:wirehair_objects>
+            ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
         set_target_properties(wirehair_shared PROPERTIES OUTPUT_NAME wirehair)
         wirehair_configure_library(wirehair_shared SHARED)
         list(APPEND WIREHAIR_INSTALL_TARGETS wirehair_shared)
     endif()
 else()
-    add_library(wirehair ${WIREHAIR_PRIMARY_VARIANT} ${LIB_SOURCE_FILES})
+    add_library(wirehair ${WIREHAIR_PRIMARY_VARIANT}
+        ${LIB_SOURCE_FILES}
+        ${WIREHAIR_V3_OBJECT_EXPRESSIONS})
     wirehair_configure_library(wirehair ${WIREHAIR_PRIMARY_VARIANT})
     if(WIREHAIR_BUILD_BOTH)
         # Windows static and DLL objects require different export definitions.
         if(BUILD_SHARED_LIBS)
-            add_library(wirehair_static STATIC ${LIB_SOURCE_FILES})
+            add_library(wirehair_static STATIC
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
             set_target_properties(wirehair_static PROPERTIES
                 OUTPUT_NAME wirehair_static)
             wirehair_configure_library(wirehair_static STATIC)
             list(APPEND WIREHAIR_INSTALL_TARGETS wirehair_static)
         else()
-            add_library(wirehair_shared SHARED ${LIB_SOURCE_FILES})
+            add_library(wirehair_shared SHARED
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_SHARED_OBJECT_EXPRESSIONS})
             set_target_properties(wirehair_shared PROPERTIES
                 OUTPUT_NAME wirehair_shared
                 # Keep the import library distinct from the primary static
@@ -471,6 +485,22 @@ if (BUILD_TESTS)
     enable_testing()
     find_package(OpenMP QUIET)
 
+    set(WIREHAIR_INTERNAL_LIBRARY wirehair)
+    if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+        if(TARGET wirehair_static)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
+        else()
+            # Shared libraries expose only the 73 versioned C ABI symbols.
+            # White-box unit tests and offline seed generators use internal C++
+            # codec helpers, so link them against a non-installed static archive.
+            add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
+            wirehair_configure_library(wirehair_internal_support STATIC)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+        endif()
+    endif()
+
     add_executable(unit_test ${UNIT_TEST_SOURCE_FILES})
     wirehair_apply_project_options(unit_test)
     target_link_libraries(unit_test wirehair)
@@ -492,7 +522,9 @@ if (BUILD_TESTS)
         TIMEOUT 15)
 
     # Fault injection is confined to this non-installed test library.
-    add_library(wirehair_test_support STATIC ${LIB_SOURCE_FILES})
+    add_library(wirehair_test_support STATIC
+        ${LIB_SOURCE_FILES}
+        ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
     target_include_directories(wirehair_test_support PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_compile_definitions(wirehair_test_support
         PRIVATE WIREHAIR_TESTING=1 WIREHAIR_BUILDING=1
@@ -744,6 +776,42 @@ if (BUILD_TESTS)
         add_test(NAME legacy_c_consumer_shared_test COMMAND legacy_c_consumer_shared)
     endif()
 
+    add_executable(wh3_c_consumer test/Wh3CConsumer.c)
+    set_target_properties(wh3_c_consumer PROPERTIES
+        LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    wirehair_apply_project_options(wh3_c_consumer)
+    if(NOT MSVC)
+        target_compile_options(wh3_c_consumer PRIVATE
+            -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
+    endif()
+    target_link_libraries(wh3_c_consumer PRIVATE wirehair)
+    add_test(NAME wh3_c_consumer COMMAND wh3_c_consumer)
+    set_tests_properties(wh3_c_consumer PROPERTIES LABELS "v3;c99;abi" TIMEOUT 60)
+    if(TARGET wirehair_shared)
+        add_executable(wh3_c_consumer_shared test/Wh3CConsumer.c)
+        set_target_properties(wh3_c_consumer_shared PROPERTIES
+            LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+        wirehair_apply_project_options(wh3_c_consumer_shared)
+        if(NOT MSVC)
+            target_compile_options(wh3_c_consumer_shared PRIVATE
+                -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
+        endif()
+        target_link_libraries(wh3_c_consumer_shared PRIVATE wirehair_shared)
+        add_test(NAME wh3_c_consumer_shared COMMAND wh3_c_consumer_shared)
+        set_tests_properties(wh3_c_consumer_shared PROPERTIES LABELS "v3;c99;abi;shared" TIMEOUT 60)
+    endif()
+
+    add_executable(test_wh3 test/Wh3Test.cpp)
+    set_target_properties(test_wh3 PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    wirehair_apply_project_options(test_wh3)
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
+    endif()
+    target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
+    add_test(NAME test_wh3 COMMAND test_wh3)
+    set_tests_properties(test_wh3 PROPERTIES LABELS "v3;e2e;isa;megascale" TIMEOUT 180)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(WIREHAIR_ELF_SHARED_TARGET "")
         if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
@@ -872,20 +940,18 @@ endif()
 
 # These targets remain directly buildable even when excluded from `all`.
 find_package(OpenMP QUIET)
-set(WIREHAIR_INTERNAL_LIBRARY wirehair)
-if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
-    if(TARGET wirehair_static)
-        set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
-    else()
-        # Shared libraries expose the public C ABI only.  V2 and offline
-        # generators use internal C++ codec types, so give those targets an
-        # explicit static implementation rather than relying on leaked DSO
-        # symbols.  It stays out of routine builds unless an internal target
-        # needs it.
-        add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
-            ${LIB_SOURCE_FILES})
-        wirehair_configure_library(wirehair_internal_support STATIC)
-        set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+if(NOT DEFINED WIREHAIR_INTERNAL_LIBRARY)
+    set(WIREHAIR_INTERNAL_LIBRARY wirehair)
+    if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+        if(TARGET wirehair_static)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
+        else()
+            add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
+                ${LIB_SOURCE_FILES}
+                ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
+            wirehair_configure_library(wirehair_internal_support STATIC)
+            set(WIREHAIR_INTERNAL_LIBRARY wirehair_internal_support)
+        endif()
     endif()
 endif()
 
@@ -896,7 +962,8 @@ endif()
 set(WIREHAIR_PUBLIC_FUZZ_LIBRARY wirehair)
 if(BUILD_TESTS AND BUILD_CODEC_V2 AND WIREHAIR_ENABLE_LIBFUZZER)
     add_library(wirehair_public_fuzz_support STATIC EXCLUDE_FROM_ALL
-        ${LIB_SOURCE_FILES})
+        ${LIB_SOURCE_FILES}
+        ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
     wirehair_configure_library(wirehair_public_fuzz_support STATIC)
     target_compile_options(wirehair_public_fuzz_support PRIVATE
         -fsanitize=fuzzer-no-link)
@@ -918,6 +985,17 @@ endforeach()
 add_executable(gen_tables ${WIREHAIR_TOOL_EXCLUDE} ${GEN_TABLES})
 target_link_libraries(gen_tables PRIVATE Threads::Threads)
 wirehair_apply_project_options(gen_tables)
+
+if(WIREHAIR_BUILD_BENCHMARKS)
+    set(WIREHAIR_V3_BENCH_EXCLUDE "")
+else()
+    set(WIREHAIR_V3_BENCH_EXCLUDE EXCLUDE_FROM_ALL)
+endif()
+add_executable(wh3_bench ${WIREHAIR_V3_BENCH_EXCLUDE} bench/Wh3Bench.cpp)
+set_target_properties(wh3_bench PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+wirehair_apply_project_options(wh3_bench)
+target_link_libraries(wh3_bench PRIVATE wirehair Threads::Threads)
 
 if (BUILD_CODEC_V2)
     add_subdirectory(codec)
