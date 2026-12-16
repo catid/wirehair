@@ -27,11 +27,13 @@ int main(void)
 {
     WirehairV3Descriptor desc;
     WirehairV3Descriptor desc_chk;
+    WirehairV3Descriptor desc_pc32;
     uint8_t wire_desc[WIREHAIR_V3_DESCRIPTOR_BYTES];
     WirehairV3EncoderOptions enc_opts;
     WirehairV3DecoderOptions dec_opts;
     WirehairV3Requirements enc_req;
     WirehairV3Requirements dec_req;
+    WirehairV3Requirements pc32_req;
     WirehairV3Encoder* enc = NULL;
     WirehairV3Decoder* dec = NULL;
     void* enc_raw = NULL;
@@ -39,6 +41,7 @@ int main(void)
     void* enc_arena = NULL;
     void* dec_arena = NULL;
     uint8_t msg[300u * 13u];
+    uint8_t msg_copy[300u * 13u];
     uint8_t out[300u * 13u];
     uint8_t blk_out[13u];
     uint8_t pkt[13u];
@@ -53,12 +56,23 @@ int main(void)
     uint32_t id = 0u;
     int rc = 1;
 
-    /* Coexistence check: WIREHAIR_VERSION must remain 2 */
-    if (WIREHAIR_VERSION != 2) {
-        fprintf(stderr, "Unexpected WIREHAIR_VERSION=%d\n", WIREHAIR_VERSION);
+    /* Coexistence check: WIREHAIR_VERSION must remain 2 and legacy init must succeed */
+    if (WIREHAIR_VERSION != 2 ||
+        wirehair_init() != Wirehair_Success ||
+        wirehair_result_string(Wirehair_Success) == NULL) {
+        fprintf(stderr, "WIREHAIR_2.0 coexistence check failed (WIREHAIR_VERSION=%d)\n", WIREHAIR_VERSION);
         return 1;
     }
-    if (sizeof(WirehairV3Result) != 4u || sizeof(WirehairV3Regime) != 4u) {
+    if (WIREHAIR_V3_MIN_BLOCKS != 2u ||
+        WIREHAIR_V3_MAX_BLOCKS != 262144u ||
+        WIREHAIR_V3_MIN_BLOCK_BYTES != 7u) {
+        fprintf(stderr, "Unexpected V3 public constants\n");
+        return 1;
+    }
+    if (sizeof(WirehairV3Result) != 4u ||
+        sizeof(WirehairV3Regime) != 4u ||
+        sizeof(WirehairV3SourcePolicy) != 4u ||
+        sizeof(WirehairV3IsaOverride) != 4u) {
         fprintf(stderr, "Enum width regression under -fshort-enums\n");
         return 1;
     }
@@ -66,13 +80,35 @@ int main(void)
     for (i = 0u; i < sizeof(msg); ++i) {
         msg[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
     }
+    memcpy(msg_copy, msg, sizeof(msg));
 
     /* 1-5: result_string, active_isa_name, descriptor_init, serialize, validate */
     if (strcmp(wirehair_v3_result_string(WirehairV3_Success), "WirehairV3_Success") != 0 ||
-        wirehair_v3_active_isa_name(WirehairV3Isa_Auto) == NULL) {
+        wirehair_v3_active_isa_name(WirehairV3Isa_Auto) == NULL ||
+        wirehair_v3_active_isa_name(WirehairV3Isa_Scalar) == NULL) {
         fprintf(stderr, "diagnostic API check failed\n");
         return 1;
     }
+    /* Bounds check: K = 262,145 must fail, K = 60,001 & K = 262,144 must report Pc32 */
+    if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)262145u * 64u, 64u, 1u) != WirehairV3_InvalidSize) {
+        fprintf(stderr, "K=262145 should return WirehairV3_InvalidSize\n");
+        return 1;
+    }
+    if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)60001u * 64u, 64u, 7u) != WirehairV3_Success ||
+        wirehair_v3_decoder_requirements(&desc_pc32, NULL, &pc32_req) != WirehairV3_Success ||
+        pc32_req.regime != WirehairV3Regime_Pc32 ||
+        pc32_req.block_count != 60001u) {
+        fprintf(stderr, "Pc32 K=60001 requirements check failed\n");
+        return 1;
+    }
+    if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)262144u * 64u, 64u, 9u) != WirehairV3_Success ||
+        wirehair_v3_decoder_requirements(&desc_pc32, NULL, &pc32_req) != WirehairV3_Success ||
+        pc32_req.regime != WirehairV3Regime_Pc32 ||
+        pc32_req.block_count != 262144u) {
+        fprintf(stderr, "Pc32 K=262144 requirements check failed\n");
+        return 1;
+    }
+
     if (wirehair_v3_descriptor_init(&desc, 0ULL, sizeof(msg) - 5u, 13u, 0x12345678u) != WirehairV3_Success) {
         fprintf(stderr, "descriptor_init failed\n");
         return 1;
@@ -104,7 +140,9 @@ int main(void)
 
     /* 6, 13: encoder_requirements, decoder_requirements */
     if (wirehair_v3_encoder_requirements(&desc_chk, &enc_opts, &enc_req) != WirehairV3_Success ||
-        wirehair_v3_decoder_requirements(&desc_chk, &dec_opts, &dec_req) != WirehairV3_Success) {
+        wirehair_v3_decoder_requirements(&desc_chk, &dec_opts, &dec_req) != WirehairV3_Success ||
+        enc_req.regime != WirehairV3Regime_Pc16 ||
+        dec_req.regime != WirehairV3Regime_Pc16) {
         fprintf(stderr, "requirements failed\n");
         return 1;
     }
@@ -123,6 +161,8 @@ int main(void)
         fprintf(stderr, "encoder/decoder init/encode/detach failed\n");
         goto cleanup;
     }
+    /* Poison caller message after detach_input() to prove zero dangling dependency */
+    memset(msg, 0xFF, sizeof(msg));
 
     /* 11, 12: emit_repair + emit_repair_batch consistency */
     for (i = 0u; i < 4u; ++i) {
@@ -184,20 +224,20 @@ int main(void)
 
     /* 19, 20: recover + recover_block (including final partial block K-1!) */
     if (wirehair_v3_decoder_recover(dec, out, sizeof(out), &rec_len) != WirehairV3_Success ||
-        rec_len != sizeof(msg) - 5u ||
-        memcmp(msg, out, (size_t)rec_len) != 0) {
+        rec_len != sizeof(msg_copy) - 5u ||
+        memcmp(msg_copy, out, (size_t)rec_len) != 0) {
         fprintf(stderr, "C99 roundtrip memcmp mismatch\n");
         goto cleanup;
     }
     if (wirehair_v3_decoder_recover_block(dec, 0u, blk_out, sizeof(blk_out), &blk_len) != WirehairV3_Success ||
         blk_len != 13u ||
-        memcmp(blk_out, msg, 13u) != 0) {
+        memcmp(blk_out, msg_copy, 13u) != 0) {
         fprintf(stderr, "recover_block(0) mismatch\n");
         goto cleanup;
     }
     if (wirehair_v3_decoder_recover_block(dec, enc_req.block_count - 1u, blk_out, sizeof(blk_out), &blk_len) != WirehairV3_Success ||
         blk_len != 8u ||
-        memcmp(blk_out, msg + (size_t)(enc_req.block_count - 1u) * 13u, 8u) != 0) {
+        memcmp(blk_out, msg_copy + (size_t)(enc_req.block_count - 1u) * 13u, 8u) != 0) {
         fprintf(stderr, "recover_block(K-1) mismatch\n");
         goto cleanup;
     }

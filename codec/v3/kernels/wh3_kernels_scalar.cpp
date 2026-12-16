@@ -1002,11 +1002,16 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
         }
         if (plan->q_chk > 0u) {
-            scalar_panel_matvec_64(ab_buf, shared_stage, plan->Q_bot_panels, plan->chk_blk, plan->q_blk);
-            const size_t chk_rows = static_cast<size_t>(plan->chk_blk) * 8u;
-            for (size_t i = 0u; i < chk_rows; ++i) {
-                if (scalar_or_reduce_64(ab_buf + i * 64u) != 0u) {
-                    return false;
+            alignas(64) uint8_t chk_blk_buf[512];
+            for (uint32_t bi = 0u; bi < plan->chk_blk; ++bi) {
+                scalar_panel_matvec_64(
+                    chk_blk_buf, shared_stage,
+                    plan->Q_bot_panels + static_cast<size_t>(bi) * plan->q_blk,
+                    1u, plan->q_blk);
+                for (size_t r = 0u; r < 8u; ++r) {
+                    if (scalar_or_reduce_64(chk_blk_buf + r * 64u) != 0u) {
+                        return false;
+                    }
                 }
             }
         }
@@ -1310,6 +1315,12 @@ const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept {
     constexpr uint32_t kNeedAvx2Gfni   = kCapAvx2 | kCapGfni | kCapPclmul;
     constexpr uint32_t kNeedAvx512     = kCapAvx512Core | kCapAvx2 | kCapPopcnt | kCapPclmul;
     constexpr uint32_t kNeedAvx512Gfni = kCapAvx512Core | kCapAvx2 | kCapPopcnt | kCapGfni | kCapPclmul | kCapVpclmul;
+    (void)caps;
+    (void)kNeedSsse3;
+    (void)kNeedAvx2;
+    (void)kNeedAvx2Gfni;
+    (void)kNeedAvx512;
+    (void)kNeedAvx512Gfni;
 
     if (isa_override == static_cast<uint32_t>(WirehairV3Isa_Auto)) {
 #if defined(WH3_COMPILED_AVX512_GFNI)
