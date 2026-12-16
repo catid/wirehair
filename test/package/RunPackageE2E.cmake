@@ -83,9 +83,6 @@ function(assert_install_manifest prefix label)
     if(NOT EXISTS "${prefix}/include/wirehair/wirehair_small.h")
         message(FATAL_ERROR "${label}: public small-block header was not installed")
     endif()
-    if(NOT EXISTS "${prefix}/include/wirehair/wirehair_v3.h")
-        message(FATAL_ERROR "${label}: public V3 header was not installed")
-    endif()
     set(pc_file "${prefix}/${custom_libdir}/pkgconfig/wirehair.pc")
     if(NOT EXISTS "${pc_file}")
         message(FATAL_ERROR "${label}: relocatable wirehair.pc was not installed")
@@ -195,7 +192,6 @@ function(assert_metadata_in_install_manifest prefix label)
         "${prefix}/share/doc/wirehair/V2_WIRE_PROFILE.md"
         "${prefix}/include/wirehair/wirehair.h"
         "${prefix}/include/wirehair/wirehair_small.h"
-        "${prefix}/include/wirehair/wirehair_v3.h"
         "${prefix}/share/doc/wirehair/SMALL_WIRE_PROFILES.md"
         "${prefix}/include/wirehair/wirehair.hpp")
     if(expect_shared)

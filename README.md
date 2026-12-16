@@ -1,258 +1,553 @@
+> [!NOTE]
+> **Related project: [Serval (`catid/serval`)](https://github.com/catid/serval)** — a newer C++20 exact-MDS rateless erasure code (Mode 1: `FountainEncoder` / `FountainDecoder`). Serval is competitive with Wirehair and faster in many workloads, though **not a blanket replacement in every case**:
+> - **Consider Serval** for zero-overhead exact-MDS recovery (no `+1` packet tail), faster decode across typical loss rates (`1%–50%`, bursts, and high-ID optical data-diode streams up to `2^32` packet IDs), blocks up to `K = 16,777,215` source packets, or built-in multi-core scaling.
+> - **Stick with Wirehair** if you generate isolated random repair IDs one at a time (`O(1)` vs. Serval's sequential/batched sweet spot), operate under extreme `~99%` single-core random loss, want lower default RAM (`~1.1x` vs. `1x–3x` block size), or need exact unpadded repair sizes for packet lengths not divisible by 4.
+>
+> See Serval's [README](https://github.com/catid/serval#readme) and [benchmarks](https://github.com/catid/serval/blob/main/BENCHMARKS.md) for side-by-side numbers.
+
 # Wirehair
-## Fast, Zero-Allocation & Portable Fountain Codes in C
+## Fast and Portable Fountain Codes in C
 
-Wirehair transforms an arbitrary byte buffer into a rateless stream of fixed-size packets ($`K`$ systematic source blocks followed by up to $`2^{32} - K`$ repair blocks) in $`O(K)`$ linear time. Once a receiver collects $`K`$ packets (`0` extra packets in `R0-Cauchy`, and `0` extra packets observed across all `110` verified `R1`/`R2` benchmark configurations; $`\approx +0.02`$ packets average precode tail), it reconstructs the exact original message.
+Wirehair produces a stream of error correction blocks from a data source
+using an erasure code.  When enough of these blocks are received,
+the original data can be recovered.
 
-Wirehair ships **two side-by-side versioned C ABIs** in a single zero-dependency library (`73` versioned exports in [`abi/wirehair.map`](abi/wirehair.map)):
+Packet equations are versioned separately from the C ABI.  Applications that
+persist or exchange legacy packets across builds should use the explicit wire
+profile APIs and follow [LEGACY_WIRE_PROFILES.md](LEGACY_WIRE_PROFILES.md).
+The public V2 API instead emits a canonical endian-stable descriptor documented
+in [V2_WIRE_PROFILE.md](V2_WIRE_PROFILE.md); a decoder is created from that
+descriptor alone. Raw packets and profile IDs do not authenticate either their
+contract or recovered payload.
 
-| Feature | **Wirehair V3 (`WIREHAIR_3.0`)** | **Wirehair V2 & V1 (`WIREHAIR_2.0`)** |
-| :--- | :--- | :--- |
-| **Public Headers** | [`<wirehair/wirehair_v3.h>`](include/wirehair/wirehair_v3.h) (strict C99) | [`<wirehair/wirehair.h>`](include/wirehair/wirehair.h), [`<wirehair/wirehair.hpp>`](include/wirehair/wirehair.hpp), Python `wirehair-fec` |
-| **Block Count $`K`$** | **`2 .. 4,194,304`** (`R0`: `2..287`, `R1`: `288..60,000`, `R2`: `60,001..4,194,304`) | `2 .. 64,000` |
-| **Block Size $`S`$** | **`7 B .. 64 MiB`** (exact unpadded $`S\text{-TAIL}`$ fields, no 4-byte rounding) | `1 B ..` (`uint32_t` packet sizing) |
-| **Base Finite Field** | Standard primitive RS **$`\mathbb{F}_{2^8}`$ `0x11D`** ($`z^8 + z^4 + z^3 + z^2 + 1`$, generator `0x02`) | Legacy `GF(256)` polynomial `0x14D` (`WIREHAIR_2.0` wire frozen) |
-| **Memory Model** | **Caller-owned 64 B arena (`0` heap allocations)** + zero-copy `external_output_buf` | Internal `new`/`malloc` heap allocation (`wirehair_free`) |
-| **Live Decoder RAM** | **`1.0025x – 1.094x`** at $`K \ge 16,384`$ ($`S \ge 1,408\text{ B}`$) via 8-phase interval compaction | $`\approx 1.1\times - 2.0\times`$ internal tables |
-| **Multi-Core Support** | Optional strip-parallel `WirehairV3Exec` callback ($`\le 12\text{ KiB}`$ `63T` worker stacks) | Single-threaded per codec instance |
-| **Wire Determinism** | Pure-integer **Q60** degree CDF (`0` float/libm/FMA drift) + 32-byte `"WHV3"` LE descriptor | Canonical V2 descriptor ([`V2_WIRE_PROFILE.md`](V2_WIRE_PROFILE.md)) / V1 profiles ([`LEGACY_WIRE_PROFILES.md`](LEGACY_WIRE_PROFILES.md)) |
-| **Exported Symbols** | `20` `WIREHAIR_3.0` C99 functions (`-fno-exceptions -fno-rtti -fno-lto`) | `53` `WIREHAIR_2.0` C functions |
+As compared to other similar libraries, an unlimited number of error
+correction blocks can be produced, and much larger block counts are supported.
+Furthermore, it gets slower as O(N) in the amount of input data rather
+than O(N Log N) like the Leopard block code or O(N^2) like the Fecal fountain code,
+so it is well-suited for large data.
 
-> [!IMPORTANT]
-> **FEC is not cryptographic authentication.** Successful equation solving proves only linear algebraic consistency. Applications exchanging packets over untrusted networks must verify a trusted digest or AEAD/MAC over recovered data before use.
+This is not an ideal MDS code, so sometimes it will fail to recover N
+original data packets from N symbol packets.  It may take N + 1 or N + 2 or more.
+On average it takes about N + 0.02 packets to recover.  Overall the overhead
+from the code inefficiency is low, compared to LDPC and many other fountain codes.
 
----
+Legacy decoders are safe to use with datagram retransmission: the first
+accepted payload for a packet ID wins, identical duplicates are idempotent,
+and conflicting duplicates are rejected.  Identity tracking is bounded to
+`N + 1024` accepted IDs with no silent eviction; a novel ID beyond that limit
+returns `Wirehair_ExtraInsufficient`.  Equality uses a fixed-key 128-bit
+fingerprint (and only meaningful bytes of a partial final block), so it is a
+duplicate detector rather than authentication.  Applications must still
+verify their own trusted digest or MAC before accepting recovered data.
 
-## 1. Wirehair V3 Architecture & Documentation
+A simple C API is provided to make it easy to incorporate into existing
+projects.  No external dependencies are required.
 
-- **Mathematical Overview (~5-minute read):** [`math.md`](math.md)
-- **Complete Split Mathematical & Wire Reference:** [`math_details.md`](math_details.md)
-  1. [Chapter 1 — Standard `0x11D` Field Tower, Hardware SIMD & `R0-Cauchy` MDS](docs/math/01-field-0x11d-and-r0-cauchy.md)
-  2. [Chapter 2 — `R1-Flat` & `R2-Ring` Sparse-Heavy Precode, Q60 CDF & 8-Phase Arena](docs/math/02-r1-flat-and-r2-ring-precode.md)
-  3. [Chapter 3 — `WIREHAIR_3.0` Descriptor, $`S\text{-TAIL}`$ Unpadded Framing & Zero-Copy Receive FSM](docs/math/03-wire-format-and-zero-copy-fsm.md)
-- **Full Verified Benchmark Tables & Methodology:** [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+## Wirehair 1 vs Wirehair 2 at different sizes
 
-### Key Architectural Highlights (`WIREHAIR_3.0`)
-1. **Standard Primitive RS Base Field (`0x11D`) & Multi-ISA Hardware Kernels:**
-   - Adopts the industry-standard primitive Reed-Solomon polynomial $`p_8(z) = z^8 + z^4 + z^3 + z^2 + 1`$ (`0x11D`, primitive generator $`g = \mathtt{0x02}`$) with nested quadratic Cantor extensions $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$ and $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \mathtt{0x20}u)`$.
-   - **x86 `AVX-512+GFNI` & `AVX2+GFNI`:** Planar constant multipliers dispatch directly through a `2 KiB` `consteval` `.rodata` `VGF2P8AFFINEQB` matrix table (zero `.init_array` constructors); general lane-by-lane products and hardware inversions conjugate `VGF2P8MULB` / `VGF2P8AFFINEINVQB` via the self-inverse Pascal shift isomorphism $`T = T^{-1} = \mathtt{0xFFAACC88F0A0C080}`$ ($`z \mapsto z + 1`$).
-   - **ARM64 `NEON`:** Degree-4 reduction polynomial $`z^4 + z^3 + z^2 + 1`$ (`0x1D`) enables spill-free 2-step `vmull_p8` + `vmulq_p8(0x1D)` AdvSIMD multiplication using strictly baseline `ARMv8.0-A` instructions (validated across `ARMv8.0-A`, AWS Graviton3 `neoverse-v1`, NVIDIA GB300 `neoverse-v2`, and Apple Silicon `apple-m3` with `0` SVE, `0` `eor3`, `0` Crypto `PMULL`, and `0` Q-register stack spills), plus true 32-bit `ILP32` portability.
-2. **Three Seamless Regimes ($`K = 2 .. 4,194,304`$):**
-   - **`R0-Cauchy` ($`2 \le K \lt 288`$):** Exact-MDS systematic Cauchy code over $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ with $`O(e^2)`$ rank-1 diagonal inverse factors and zero-copy systematic source access (`WarmPrep` is `0-copy`).
-   - **`R1-Flat` ($`288 \le K \le 60,000`$):** Homogeneous equation system $`D_i = W_i Y`$ over $`n_b = K + s`$ intermediate blocks using `uint16_t` column indices, a deterministic Q60 Matched-Fold sparse graph, an $`8 \times 64 = 512`$-bucket $`\mathbb{F}_{2^{24}}^\times`$ cube check matrix ($`d_{\min} \ge 6`$), and a single-register `uint64_t` ($`52 + 12 = 64`$-column) heavy closure driven by the $`\mathbb{F}_{2^{64}}`$ (`0x1B`) companion shift $`\Theta`$.
-   - **`R2-Ring` ($`60,001 \le K \le 4,194,304`$):** Tail-biting circular spatially coupled ring ($`L = 2^{\lceil \log_2 \max(8, \lceil K/8192 \rceil) \rceil}`$ slots, coupling window $`w = 4`$, keyed Latin rotor) solved in $`O(K)`$ linear time via zero-DSU reverse-CSR peeling and bordered-band seam LU + M4RI closure.
-3. **8-Phase Lifetime-Union Arena & Pigeonhole Zero-Copy Receive FSM:**
-   - `Wh3LayoutPlanner` packs non-overlapping lifecycle intervals across `8` execution phases with a pairwise $`O(N^2)`$ disjointness check (`requirements == init` byte-exact, `hot_alloc == 0`).
-   - Callers can pass a mutable `K * block_bytes` `external_output_buf` and receive network DMA directly into `wirehair_v3_decoder_reserve_slot()` buffers. Displaced systematic packets and uncommitted pre-reserved slots are preserved across `try_decode()` and in-place `recover()` with **+0 bytes** of extra arena or stack overhead.
+This size sweep compares the legacy Wirehair 1 public C API with the default,
+pure-GF(256) Wirehair 2 public C API. It measures an all-systematic, no-loss
+lifecycle (encoder creation, encoding, decoder creation, decode, and recovery)
+at four block counts (K) and two block sizes (B). Lower time is better.
 
----
+![Wirehair 1 vs default Wirehair 2 lifecycle time at K=8, 128, 512, and 1024, for 64-byte and 1280-byte blocks.](docs/benchmarks/wh1-vs-wh2.svg)
 
-## 2. Wirehair V3 Benchmarks (AMD Ryzen Threadripper 9980X)
+If your Markdown viewer does not render SVG images, [open the plot directly](docs/benchmarks/wh1-vs-wh2.svg)
+or use the values below:
 
-Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512 + GFNI`, GCC 13.3 `-O3`, PGO OFF; full 110-row CSVs and methodology in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)). Every `Enc+Emit` column emits the exact same repair count $`n_{\mathrm{rep}}`$ across V3, V2, and V1, and `0` extra packets beyond $`K`$ were required across all `110 / 110` verified configurations.
+| K blocks | B bytes | Message bytes | WH1 (ms) | WH2 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 64 | 512 | 0.003 | 0.007 |
+| 128 | 64 | 8,192 | 0.029 | 0.038 |
+| 512 | 64 | 32,768 | 0.132 | 0.170 |
+| 1024 | 64 | 65,536 | 0.334 | 0.395 |
+| 8 | 1,280 | 10,240 | 0.012 | 0.013 |
+| 128 | 1,280 | 163,840 | 0.163 | 0.112 |
+| 512 | 1,280 | 655,360 | 0.639 | 0.595 |
+| 1024 | 1,280 | 1,310,720 | 1.288 | 1.182 |
 
-![Wirehair V3 vs Wirehair V2 and V1 scaling to K = 1,048,576](docs/charts/wh3_scaling_vs_wh2_wh1.png)
+WH2 is faster at B=1,280 for K=128, 512, and 1,024, but slower at all four
+B=64 points and at K=8/B=1,280. These are rounded, one-host diagnostic
+timings—not proof that WH2 is always faster, nor a recovery-rate result. See
+the [data, generator, and measurement limitations](docs/benchmarks/README.md).
 
-![Wirehair V3 8-Phase Arena Footprint and Payload-Size Scaling](docs/charts/wh3_ram_and_payload_sweep.png)
+### Large-K speed and recovery sweep
 
-![Wirehair V3 Cross-ISA Single-Thread Portability](docs/charts/wh3_isa_portability.png)
+The extended graph covers K=8, 128, 512, 1,024 and every 1,000-block point
+from K=1,000 through the supported maximum K=64,000, at B=64 and B=1,280.
+The upper panels show no-loss lifecycle time; the lower panels show paired
+10%-IID-loss recovery. Exact-K means recovery with zero repair packets;
+eventual means recovery within the bounded K+4 delivered-packet horizon.
 
-### Verified Highlights (`S = 1,408 B` and `S = 64 KiB`, `50%` Packet Loss)
+![Wirehair 1 vs Wirehair 2 large-K lifecycle and recovery plot through K=64,000.](docs/benchmarks/wh1-vs-wh2-large-k.svg)
 
-| Regime | $`K`$ | $`S`$ | WH3 `Warm+Emit` (`1T` / `63T`) | WH3 `EmitBatch` (`8T` / `63T`) | WH3 `TryDecode` (`1T` / `8T`–`63T`) | WH2 `Enc+Emit` / `Dec` (`1T`) | WH3 Dec Arena (Live RAM Ratio) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`R0-Cauchy`** *(10% loss)* | `64` | `1,408 B` | **61.64** / 31.03 GB/s | — / 15.28 GB/s | **42.23** / 13.12 GB/s | 1.67 / 1.25 GB/s | 53.5 KiB (`1.608x`) |
-| **`R0-Cauchy`** | `64` | `1,408 B` | **15.28** / 15.59 GB/s | **19.39** / 13.21 GB/s | **14.97** / **21.22 GB/s** *(8T)* | 1.61 / 1.23 GB/s | 53.5 KiB (`1.608x`) |
-| **`R0-Cauchy`** | `64` | `64 KiB` | 12.41 / **134.88 GB/s** | — / **81.13 GB/s** | 13.91 / **19.65 GB/s** *(63T)* | 1.51 / 1.28 GB/s | 2.01 MiB (`1.502x`) |
-| **`R1-Flat`** | `1,024` | `1,408 B` | **1.88** / 8.70 GB/s *(9.06 8T)* | **46.14** / 29.07 GB/s | 0.55 / 0.61 GB/s *(8T)* | 1.53 / **1.49 GB/s** | 339.3 KiB (`1.241x`) |
-| **`R1-Flat`** | `4,096` | `1,408 B` | **2.47** / 11.11 GB/s *(12.57 8T)* | **55.77** / 34.30 GB/s | 0.54 / 0.87 GB/s *(8T)* | 1.62 / **1.66 GB/s** | 791.3 KiB (`1.141x`) |
-| **`R1-Flat`** | `16,384` | `64 KiB` | **1.65** / **18.10 GB/s** | — / 17.62 GB/s | 0.40 / 1.09 GB/s *(63T)* | 1.61 / **1.15 GB/s** | 5.20 MiB (**`1.005x`**) |
-| **`R1-Flat`** | `60,000` | `1,408 B` | **1.30** / **8.40 GB/s** | 12.66 / **24.14 GB/s** | 0.57 / **0.76 GB/s** *(8T)* | 0.74 / 0.59 GB/s | 6.05 MiB (**`1.075x`**) |
-| **`R1-Flat`** | `60,000` | `64 KiB` | **0.99** / **11.31 GB/s** | — / **17.67 GB/s** | **0.52** / **0.64 GB/s** *(63T)* | Unsupported ($`\gt2\text{ GiB}`$) | 9.53 MiB (**`1.0025x`**) |
-| **`R2-Ring`** | `262,144` | `1,408 B` | 0.43 / **2.05 GB/s** | 8.40 / **13.50 GB/s** | 0.31 / **0.54 GB/s** *(8T)* | Unsupported ($`\gt64\text{K}`$) | 32.90 MiB (**`1.094x`**) |
-| **`R2-Ring`** | `1,048,576` | `1,408 B` | 0.28 / **2.29 GB/s** | 7.47 / **18.58 GB/s** | 0.18 / **0.24 GB/s** *(8T/63T)* | Unsupported ($`\gt64\text{K}`$) | 132.18 MiB (**`1.094x`**) |
+Across the 1,088 trials at each block size, WH2 had more exact-K successes:
 
----
+| Block bytes | WH1 exact-K | WH2 exact-K | WH1 eventual | WH2 eventual |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 1,069 / 1,088 (98.25%) | 1,080 / 1,088 (99.26%) | 1,087 / 1,088 (99.91%) | 1,088 / 1,088 (100%) |
+| 1,280 | 1,071 / 1,088 (98.44%) | 1,084 / 1,088 (99.63%) | 1,088 / 1,088 (100%) | 1,088 / 1,088 (100%) |
 
-## 3. Wirehair V3 Quick-Start Example (Zero-Allocation C99)
+These are aggregate one-host diagnostic results from 16 paired trials per
+K/B cell, not a universal reliability qualification. Eventual recovery was
+nearly tied at this horizon, with one WH1 miss at B=64; individual cells can
+favor WH1. Full methodology, CSV snapshots, and the reproducible generator
+are in the [benchmark notes](docs/benchmarks/README.md).
 
-```c
-#include <wirehair/wirehair_v3.h>
-#include <stdlib.h>
-#include <string.h>
 
-int wh3_demo(const uint8_t* message, uint64_t message_bytes, uint32_t block_bytes)
-{
-    /* 1. Build and serialize the endian-stable 32-byte "WHV3" descriptor */
-    WirehairV3Descriptor desc;
-    if (wirehair_v3_descriptor_init(&desc, 0, message_bytes, block_bytes, 0x12345678u) != WirehairV3_Success)
-        return -1;
+##### Building: Quick Setup
 
-    uint8_t wire_desc[WIREHAIR_V3_DESCRIPTOR_BYTES];
-    if (wirehair_v3_descriptor_serialize(&desc, wire_desc, sizeof(wire_desc)) != WirehairV3_Success)
-        return -1;
+The source code in this folder (gf256 and wirehair code) can be incorporated
+into your project without any other external dependencies.
 
-    /* 2. Query exact 64-byte-aligned encoder & decoder arena sizes (0 hot-path heap!) */
-    WirehairV3Requirements enc_req, dec_req;
-    if (wirehair_v3_encoder_requirements(&desc, NULL, &enc_req) != WirehairV3_Success)
-        return -1;
+To build the software in this repo:
 
-    /* Optional: stage received packets directly inside a caller-owned K * block_bytes buffer */
-    const size_t full_out_bytes = (size_t)enc_req.block_count * (size_t)block_bytes;
-    void* out_buf   = aligned_alloc(WIREHAIR_V3_ARENA_ALIGNMENT, full_out_bytes);
-    WirehairV3DecoderOptions dopts;
-    memset(&dopts, 0, sizeof(dopts));
-    dopts.struct_bytes          = sizeof(dopts);
-    dopts.options_version       = WIREHAIR_V3_API_VERSION;
-    dopts.max_extra_repairs     = 16u;
-    dopts.external_output_buf   = out_buf;
-    dopts.external_output_bytes = full_out_bytes;
+On Windows, make sure CMake and Git Bash are installed.  Open up git bash and then:
 
-    if (wirehair_v3_decoder_requirements(&desc, &dopts, &dec_req) != WirehairV3_Success)
-        return -1;
+~~~
+git clone git@github.com:catid/wirehair.git
+cd wirehair
+mkdir build
+cd build
+cmake .. -G "Visual Studio 16 2019"
+ls
+explorer .
+~~~
 
-    void* enc_arena = aligned_alloc(WIREHAIR_V3_ARENA_ALIGNMENT, (size_t)enc_req.arena_bytes);
-    void* dec_arena = aligned_alloc(WIREHAIR_V3_ARENA_ALIGNMENT, (size_t)dec_req.arena_bytes);
-    uint8_t* pkt    = (uint8_t*)malloc(block_bytes);
+Then you can use Visual Studio Community Edition to open up the `wirehair.sln` file and build the software.
 
-    WirehairV3Encoder* enc = NULL;
-    WirehairV3Decoder* dec = NULL;
-    if (wirehair_v3_encoder_init(&desc, message, NULL, enc_arena, (size_t)enc_req.arena_bytes, &enc) != WirehairV3_Success ||
-        wirehair_v3_decoder_init(&desc, &dopts, dec_arena, (size_t)dec_req.arena_bytes, &dec) != WirehairV3_Success)
-        return -1;
+The default CMake build is portable and produces one static library.  Standard
+CMake configuration and compiler variables are left under caller/toolchain
+control.  Wirehair adds only target-scoped `/W4` on MSVC or `-Wall -Wextra` on
+other compilers; Release optimization remains CMake's standard policy.
 
-    /* 3. Stream packets across a 50%-loss channel until WirehairV3_Success */
-    for (uint32_t pkt_id = 0; ; ++pkt_id) {
-        if ((pkt_id & 1u) == 0u) continue; /* drop 50% */
-        uint32_t pkt_len = 0;
-        if (wirehair_v3_encoder_emit_packet(enc, pkt_id, pkt, block_bytes, &pkt_len) != WirehairV3_Success)
-            return -1;
+Useful build options are:
 
-        WirehairV3Result r = wirehair_v3_decoder_push_packet(dec, pkt_id, pkt, pkt_len);
-        if (r == WirehairV3_Success) break;
-        if (r != WirehairV3_NeedMore) return -1;
-    }
+* `BUILD_SHARED_LIBS=ON` selects the shared library instead.
+* `WIREHAIR_BUILD_BOTH=ON` explicitly produces static and shared variants.  On
+  Unix-like platforms they share one PIC object compilation.
+* The canonical `wirehair` Python package and compatible `whirehair` module are
+  installed only by shared or dual builds, because they require a loadable
+  Wirehair dynamic library. Static-only installs deliberately omit them.
+* `WIREHAIR_STATIC_PIC=OFF` disables PIC for a static-only build.  It defaults
+  to `ON`, so the installed archive can be embedded in plugins/shared objects.
+* `MARCH_NATIVE=ON` opts into `-march=native` after a compiler capability
+  check.  Such a build is host-specific and must not be deployed to older or
+  otherwise different CPUs; the default is `OFF`.
+* `BUILD_TESTS`, `BUILD_CODEC_V2`, `WIREHAIR_BUILD_TOOLS`, and
+  `WIREHAIR_BUILD_BENCHMARKS` control their named developer/test groups. The
+  public V2 C/C++ API remains part of the library when `BUILD_CODEC_V2=OFF`;
+  that option controls internal V2 tests, fuzz targets, and benchmarks.
+  Offline generators and the V2 benchmark remain available as explicit
+  targets when their options are `OFF`, but are excluded from the default
+  build.
+* `WIREHAIR_ENABLE_SCHEDULED_TESTS=ON` registers resource-bounded high-N,
+  packet-size, and large-block E2E profiles in addition to the fast tests.
+* `WH_LTO` and `WH_PGO_MODE` add target-scoped optimization flags without
+  rewriting caller compiler or linker cache variables.
 
-    /* 4. Finalize in-place recovery into out_buf (verify trusted digest/MAC before use!) */
-    uint64_t recovered_bytes = 0;
-    if (wirehair_v3_decoder_recover(dec, out_buf, message_bytes, &recovered_bytes) != WirehairV3_Success)
-        return -1;
+For example, build a generator or benchmark explicitly without adding all
+offline tools to routine builds:
 
-    const int ok = (recovered_bytes == message_bytes && memcmp(out_buf, message, (size_t)message_bytes) == 0) ? 0 : -1;
-    free(pkt);
-    free(dec_arena);
-    free(enc_arena);
-    free(out_buf);
-    return ok;
-}
-```
+~~~
+cmake -S . -B build
+cmake --build build --target gen_tables wirehair_v2_bench
+./build/gen_tables --no-benchmarks --heavy-trials 0
+./build/codec/wirehair_v2_bench compare --nlo 2 --nhi 2 --trials 1 --bb-list 8 --max-message-mib 1 --loss 0
+~~~
 
----
+An installed tree exports a relocatable CMake package.  Downstream C and C++
+projects use the same target for static or shared installs:
 
-## 4. Building, Packaging & ABI Compatibility
-
-Wirehair has zero external runtime dependencies. Standard CMake builds compile both `WIREHAIR_2.0` and `WIREHAIR_3.0` into a single library target (`wirehair::wirehair`):
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure -LE "ci-once"
-```
-
-Useful CMake build options:
-- `BUILD_SHARED_LIBS=ON` builds the shared library (`libwirehair.so` / `libwirehair.dylib` / `wirehair.dll`).
-- `WIREHAIR_BUILD_BOTH=ON` builds both static and shared libraries (sharing PIC object compilations on Unix and distinct `WIREHAIR_STATIC` / `WIREHAIR_DLL` object compilations on Windows).
-- `WIREHAIR_STATIC_PIC=OFF` disables PIC on static-only builds (`ON` by default for plugin embedding).
-- `MARCH_NATIVE=ON` opts into host-specific `-march=native` (`OFF` by default; portable builds dispatch x86 `SSSE3` / `AVX2` / `AVX2+GFNI` / `AVX-512` / `AVX-512+GFNI` via runtime `CPUID + XGETBV` and emit strictly baseline `ARMv8.0-A` instructions on ARM64).
-- `BUILD_TESTS`, `BUILD_CODEC_V2`, `WIREHAIR_BUILD_TOOLS`, and `WIREHAIR_BUILD_BENCHMARKS` enable developer test, tool, and benchmark targets (`wh3_bench`, `wirehair_v2_bench`, `gen_tables`).
-- `WH_LTO` and `WH_PGO_MODE` control optional target-scoped optimization on legacy V1/V2 TUs while keeping `codec/v3/` strictly `-fno-exceptions -fno-rtti -fno-lto` with PGO `OFF` by default.
-
-Downstream CMake and `pkg-config` usage:
-
-```cmake
+~~~cmake
 find_package(wirehair CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE wirehair::wirehair)
-```
+~~~
 
-```sh
+C consumers include `<wirehair/wirehair.h>`. C++ consumers may use the same C
+API or include `<wirehair/wirehair.hpp>` for move-only RAII V2 encoder/decoder
+wrappers and the fixed-size serialized profile owner.
+
+`CMAKE_INSTALL_PREFIX` and `CMAKE_INSTALL_LIBDIR` may both be customized.  The
+imported target supplies include paths, thread linkage, and the Windows
+DLL/static API definitions; consumers should not define Wirehair export macros
+manually.
+
+Non-CMake Unix consumers can use the relocatable pkg-config metadata installed
+beside the library:
+
+~~~sh
 cc app.c $(pkg-config --cflags --libs wirehair)
 cc app.c $(pkg-config --static --cflags --libs wirehair)
-```
+~~~
 
-The public shared-library ABI is enforced against [`abi/wirehair.map`](abi/wirehair.map) (`53` `WIREHAIR_2.0` symbols + `20` `WIREHAIR_3.0` symbols = `73` total versioned exports; all internal implementation symbols hidden) and audited per translation unit by [`scripts/audit_isa.py`](scripts/audit_isa.py).
+The static query adds Wirehair's private C++ runtime and threading
+dependencies.  Static-only packages include those unavoidable flags in the
+normal query as well.  Binary installs also carry the exact project license at
+`share/licenses/wirehair/LICENSE` and both normative wire-profile documents at
+`share/doc/wirehair`; the CMake and pkg-config metadata report the project
+version.
 
----
+The public shared-library ABI is recorded in the versioned
+[`abi/wirehair.map`](abi/wirehair.map) allowlist.  Linux shared builds assign
+those C entry points to the `WIREHAIR_2.0` symbol version and hide every
+unlisted implementation symbol.  An intentional public API addition must
+update that manifest; CI compares it with both the public header and the
+complete dynamic export table.  The same manifest drives the exact Windows
+DLL and MinGW import-library checks.
 
-## 5. Wirehair V2 & Legacy V1 API (`WIREHAIR_2.0`) and Python Bindings
+#### Standard Python distribution
 
-All `WIREHAIR_2.0` C/C++ entry points (`<wirehair/wirehair.h>`, `<wirehair/wirehair.hpp>`) and wire formats remain 100% intact alongside `WIREHAIR_3.0`:
-- Legacy V1 wire profiles: [`LEGACY_WIRE_PROFILES.md`](LEGACY_WIRE_PROFILES.md)
-- Canonical V2 wire descriptor (`0x14D`, $`K \le 64,000`$): [`V2_WIRE_PROFILE.md`](V2_WIRE_PROFILE.md)
-- Diagnostic V1 vs. V2 lifecycle notes and SVG sweeps: [`docs/benchmarks/README.md`](docs/benchmarks/README.md) ([`wh1-vs-wh2.svg`](docs/benchmarks/wh1-vs-wh2.svg), [`wh1-vs-wh2-large-k.svg`](docs/benchmarks/wh1-vs-wh2-large-k.svg))
+The `wirehair-fec` PEP 517 distribution provides the canonical
+`import wirehair` name while preserving `import whirehair` compatibility:
 
-Legacy/V2 decoders handle datagram retransmission safely (`N + 1024` bounded identity table, idempotent identical duplicates, `128`-bit fixed-key fingerprint conflict detection, and `wirehair_encoder_detach_input()` borrowed-source release).
-
-### Python Distribution (`wirehair-fec`)
-
-Shared or dual builds support the portable `wirehair-fec` PEP 517 Python package (`import wirehair`, preserving `import whirehair` compatibility; full details in [`python/README.md`](python/README.md)):
-
-```sh
+~~~sh
 python -m pip install .
-```
+python -m pip install -e .
+~~~
 
-```python
+Its portable `py3-none-any` wheel contains no native binary. Deploy the
+Wirehair shared library from the same release separately; major API version 2
+alone does not guarantee that an older library exports every required symbol.
+`WIREHAIR_LIBRARY` selects an exact file and `WIREHAIR_PREFIX` selects an exact
+installation prefix. Both are authoritative and never silently fall back to
+another copy. Normal CMake-
+prefix and operating-system loader discovery remain available when neither is
+set. The complete installation and platform-name contract is in the
+[Python distribution README](python/README.md).
+
+#### Python reusable output buffers
+
+The Python binding provides `Encoder.encode_into`,
+`Decoder.recover_into`, and `Decoder.recover_block_into` for packet loops that
+reuse application storage.  Each method accepts a `bytearray` or writable,
+C-contiguous `memoryview` and returns the exact number of bytes written.  For
+example:
+
+~~~python
 packet = bytearray(1200)
 written = encoder.encode_into(packet_id, packet)
 send(packet_id, memoryview(packet)[:written])
 
 message = bytearray(decoder.message_bytes)
 assert decoder.recover_into(message) == len(message)
-```
+~~~
 
-### Legacy / V2 C++ Example (`<wirehair/wirehair.h>`)
+Repair packets require `block_bytes` capacity.  Systematic packets and
+`recover_block_into` require only the original block's exact length, so the
+final partial block can use a smaller buffer.  `recover_into` requires at least
+`message_bytes`, writes exactly that prefix, and preserves any larger-buffer
+tail.  Read-only, released, noncontiguous, undersized, or native-size-
+overflowing buffers are rejected before the C function is called.  The older
+`encode`, `recover`, and `recover_block` methods remain convenient
+bytes-returning wrappers over the same checks.
 
-```cpp
+The binding pins the output buffer only for the duration of each call; it can
+be resized again when the method returns.  A `ctypes.CDLL` foreign call
+releases the Python GIL, while validation before it and result handling after
+it hold the GIL.  Use independent codec objects for parallel work, or provide
+your own lock around a shared codec and its output buffer: neither a codec nor
+a buffer may be mutated concurrently by another thread during a native call.
+
+Legacy encoders materialize their recovery columns during creation. After
+that succeeds, `wirehair_encoder_detach_input()` (or Python
+`Encoder.detach_input()`) can release an owned message copy or end the lifetime
+requirement for a borrowed message. The call is idempotent and all later
+packets remain byte-identical. It trades memory for CPU: systematic packets
+must then be regenerated from recovery columns instead of copied from the
+source. Do not race detach with encoding, reuse, conversion, or destruction.
+
+To compare steady-state Python allocation peaks and throughput on a particular
+interpreter and Wirehair build, run:
+
+~~~sh
+python3 python/benchmark_buffers.py --library build/libwirehair.so
+~~~
+
+The report excludes reusable buffers allocated before tracing and includes
+the small `memoryview`/`ctypes` call scaffolding.  The `into` methods avoid the
+packet- or message-sized output allocation and copy; exact throughput varies
+with interpreter, block size, and CPU.
+
+
+#### Example Usage
+
+Here's an example program using Wirehair.  It's included in the UnitTest project and demonstrates both the sender and receiver, which are normally separate programs.  For example the data sender might be a file server and the data receiver might be downloading a file from the sender.  `ApplicationSha256` and `ApplicationDigestMatches` below stand for the application's cryptographic implementation; a real receiver obtains the expected digest through authenticated or otherwise trusted metadata, not from the unauthenticated FEC packet stream.
+
+~~~
 #include <wirehair/wirehair.h>
-#include <cstring>
-#include <iostream>
-#include <vector>
 
-static bool ReadmeV2Example()
+static bool ReadmeExample()
 {
-    static const int kPacketSize   = 1400;
+    // Size of packets to produce
+    static const int kPacketSize = 1400;
+
+    // Note: Does not need to be an even multiple of packet size or 16 etc
     static const int kMessageBytes = 1000 * 1000 + 333;
 
-    std::vector<uint8_t> message(kMessageBytes, 1);
-    WirehairCodec encoder = wirehair_encoder_create(nullptr, message.data(), kMessageBytes, kPacketSize);
-    WirehairCodec decoder = wirehair_decoder_create(nullptr, kMessageBytes, kPacketSize);
-    if (!encoder || !decoder) {
-        wirehair_free(encoder);
-        wirehair_free(decoder);
+    vector<uint8_t> message(kMessageBytes);
+
+    // Fill message contents
+    memset(&message[0], 1, message.size());
+
+    // Sender metadata.  A real receiver gets this value through a trusted or
+    // authenticated channel, independently of the Wirehair packet equations.
+    const auto trustedDigest = ApplicationSha256(message);
+
+    // Create encoder
+    WirehairCodec encoder = wirehair_encoder_create(nullptr, &message[0], kMessageBytes, kPacketSize);
+    if (!encoder)
+    {
+        cout << "!!! Failed to create encoder" << endl;
         return false;
     }
 
-    std::vector<uint8_t> block(kPacketSize);
-    for (unsigned blockId = 1; ; ++blockId) {
-        if (blockId % 10 == 0) continue; // Simulate 10% packet loss
-        uint32_t writeLen = 0;
-        if (wirehair_encode(encoder, blockId, block.data(), kPacketSize, &writeLen) != Wirehair_Success)
-            return false;
+    // Create decoder
+    WirehairCodec decoder = wirehair_decoder_create(nullptr, kMessageBytes, kPacketSize);
+    if (!decoder)
+    {
+        // Free memory for encoder
+        wirehair_free(encoder);
 
-        WirehairResult r = wirehair_decode(decoder, blockId, block.data(), writeLen);
-        if (r == Wirehair_Success) break;
-        if (r != Wirehair_NeedMore) return false;
+        cout << "!!! Failed to create decoder" << endl;
+        return false;
     }
 
-    std::vector<uint8_t> decoded(kMessageBytes);
-    const bool ok = (wirehair_recover(decoder, decoded.data(), kMessageBytes) == Wirehair_Success) &&
-                    (std::memcmp(decoded.data(), message.data(), kMessageBytes) == 0);
+    unsigned blockId = 0, needed = 0;
+
+    for (;;)
+    {
+        // Select which block to encode.
+        // Note: First N blocks are the original data, so it's possible to start
+        // sending data while wirehair_encoder_create() is getting started.
+        blockId++;
+
+        // Simulate 10% packetloss
+        if (blockId % 10 == 0) {
+            continue;
+        }
+
+        // Keep track of how many pieces were needed
+        ++needed;
+
+        vector<uint8_t> block(kPacketSize);
+
+        // Encode a packet
+        uint32_t writeLen = 0;
+        WirehairResult encodeResult = wirehair_encode(
+            encoder, // Encoder object
+            blockId, // ID of block to generate
+            &block[0], // Output buffer
+            kPacketSize, // Output buffer size
+            &writeLen); // Returned block length
+
+        if (encodeResult != Wirehair_Success)
+        {
+            cout << "wirehair_encode failed: " << encodeResult << endl;
+            return false;
+        }
+
+        // Attempt decode
+        WirehairResult decodeResult = wirehair_decode(
+            decoder, // Decoder object
+            blockId, // ID of block that was encoded
+            &block[0], // Input block
+            writeLen); // Block length
+
+        // If decoder returns success:
+        if (decodeResult == Wirehair_Success) {
+            // Decoder has enough data to recover now
+            break;
+        }
+
+        if (decodeResult != Wirehair_NeedMore)
+        {
+            cout << "wirehair_decode failed: " << decodeResult << endl;
+            return false;
+        }
+    }
+
+    vector<uint8_t> decoded(kMessageBytes);
+
+    // Recover original data on decoder side
+    WirehairResult decodeResult = wirehair_recover(
+        decoder,
+        &decoded[0],
+        kMessageBytes);
+
+    if (decodeResult != Wirehair_Success)
+    {
+        cout << "wirehair_recover failed: " << decodeResult << endl;
+        return false;
+    }
+
+    // FEC success proves only that the equations were solvable.  A corrupt,
+    // mismatched-profile, or adversarially self-consistent stream can recover
+    // the wrong bytes successfully, so authenticate the result before using
+    // it.
+    if (!ApplicationDigestMatches(decoded, trustedDigest))
+    {
+        cout << "recovered message failed application digest" << endl;
+        return false;
+    }
+
+    // Free memory for encoder and decoder
     wirehair_free(encoder);
     wirehair_free(decoder);
-    return ok;
+
+    return true;
 }
-```
 
----
+int main()
+{
+    const WirehairResult initResult = wirehair_init();
 
-## Credits
+    if (initResult != Wirehair_Success)
+    {
+        SIAMESE_DEBUG_BREAK();
+        cout << "!!! Wirehair initialization failed: " << initResult << endl;
+        return -1;
+    }
 
-Software by Christopher A. Taylor (<mrcatid@gmail.com>). Please reach out if you need support or would like to collaborate on a project.
+    if (!ReadmeExample())
+    {
+        SIAMESE_DEBUG_BREAK();
+        cout << "!!! Example usage failed" << endl;
+        return -2;
+    }
+...
+~~~
+
+
+#### Benchmarks
+
+##### Wirehair 1 vs Wirehair 2
+
+The comparison and table are at the top of this README. The [reproducible
+plot generator](docs/benchmarks/plot_wh1_vs_wh2.py) can regenerate the SVG.
+
+##### Historical Wirehair 1 measurements
+
+The older WH1-only measurements below are a separate workload and should
+not be compared directly with the lifecycle plots above.
+
+Some quick comments:
+
+Benchmarks on my PC do not mean a whole lot.  Right now it's clocked at 3 GHz and has Turbo Boost on, etc.
+To run the test yourself just build and run the UnitTest project in Release mode.
+
+For small values of N < 128 or so this is a pretty inefficient codec compared to the Fecal codec.  Fecal is also a fountain code but is limited to repairing a small number of failures or small input block count.
+
+~~~
+For N = 2 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 11 usec (236.364 MBPS)
++ Average wirehair_encode() time: 0 usec (7435.7 MBPS)
++ Average wirehair_decode() time: 2 usec (476.205 MBPS)
++ Average overhead piece count beyond N = 0.0105
++ Average wirehair_recover() time: 0 usec (9319 MBPS)
+
+For N = 4 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 8 usec (650 MBPS)
++ Average wirehair_encode() time: 0 usec (8353.43 MBPS)
++ Average wirehair_decode() time: 1 usec (695.102 MBPS)
++ Average overhead piece count beyond N = 0.0225
++ Average wirehair_recover() time: 0 usec (11219 MBPS)
+
+For N = 8 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 13 usec (800 MBPS)
++ Average wirehair_encode() time: 0 usec (7916.2 MBPS)
++ Average wirehair_decode() time: 1 usec (704.359 MBPS)
++ Average overhead piece count beyond N = 0.0045
++ Average wirehair_recover() time: 1 usec (8973.25 MBPS)
+
+For N = 16 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 27 usec (770.37 MBPS)
++ Average wirehair_encode() time: 0 usec (7993.4 MBPS)
++ Average wirehair_decode() time: 1 usec (707.211 MBPS)
++ Average overhead piece count beyond N = 0.036
++ Average wirehair_recover() time: 2 usec (9116.81 MBPS)
+
+For N = 32 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 41 usec (1014.63 MBPS)
++ Average wirehair_encode() time: 0 usec (7062.93 MBPS)
++ Average wirehair_decode() time: 1 usec (908.097 MBPS)
++ Average overhead piece count beyond N = 0.0195
++ Average wirehair_recover() time: 5 usec (8057.33 MBPS)
+
+For N = 64 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 81 usec (1027.16 MBPS)
++ Average wirehair_encode() time: 0 usec (7159.51 MBPS)
++ Average wirehair_decode() time: 1 usec (1033.95 MBPS)
++ Average overhead piece count beyond N = 0.017
++ Average wirehair_recover() time: 10 usec (7640.74 MBPS)
+
+For N = 128 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 192 usec (866.667 MBPS)
++ Average wirehair_encode() time: 0 usec (5662.07 MBPS)
++ Average wirehair_decode() time: 1 usec (870.14 MBPS)
++ Average overhead piece count beyond N = 0.015
++ Average wirehair_recover() time: 25 usec (6419.38 MBPS)
+
+For N = 256 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 319 usec (1043.26 MBPS)
++ Average wirehair_encode() time: 0 usec (6333.2 MBPS)
++ Average wirehair_decode() time: 1 usec (1018.77 MBPS)
++ Average overhead piece count beyond N = 0.022
++ Average wirehair_recover() time: 50 usec (6602.26 MBPS)
+
+For N = 512 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 670 usec (993.433 MBPS)
++ Average wirehair_encode() time: 0 usec (6483.91 MBPS)
++ Average wirehair_decode() time: 1 usec (1028.85 MBPS)
++ Average overhead piece count beyond N = 0.022
++ Average wirehair_recover() time: 100 usec (6600.1 MBPS)
+
+For N = 1024 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 1697 usec (784.443 MBPS)
++ Average wirehair_encode() time: 0 usec (5309.05 MBPS)
++ Average wirehair_decode() time: 1 usec (671.005 MBPS)
++ Average overhead piece count beyond N = 0.022
++ Average wirehair_recover() time: 207 usec (6404.05 MBPS)
+
+For N = 2048 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 3227 usec (825.039 MBPS)
++ Average wirehair_encode() time: 0 usec (5202.3 MBPS)
++ Average wirehair_decode() time: 1 usec (683.141 MBPS)
++ Average overhead piece count beyond N = 0.021
++ Average wirehair_recover() time: 441 usec (6026.08 MBPS)
+
+For N = 4096 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 7614 usec (699.343 MBPS)
++ Average wirehair_encode() time: 0 usec (4334.08 MBPS)
++ Average wirehair_decode() time: 2 usec (577.674 MBPS)
++ Average overhead piece count beyond N = 0.0215
++ Average wirehair_recover() time: 1208 usec (4405.65 MBPS)
+
+For N = 8192 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 17208 usec (618.875 MBPS)
++ Average wirehair_encode() time: 0 usec (3277.17 MBPS)
++ Average wirehair_decode() time: 2 usec (521.665 MBPS)
++ Average overhead piece count beyond N = 0.075
++ Average wirehair_recover() time: 2916 usec (3651.35 MBPS)
+
+For N = 16384 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 42512 usec (501.016 MBPS)
++ Average wirehair_encode() time: 0 usec (2646.89 MBPS)
++ Average wirehair_decode() time: 2 usec (435.173 MBPS)
++ Average overhead piece count beyond N = 0.015
++ Average wirehair_recover() time: 7282 usec (2924.63 MBPS)
+
+For N = 32768 packets of 1300 bytes:
++ Average wirehair_encoder_create() time: 111287 usec (382.78 MBPS)
++ Average wirehair_encode() time: 0 usec (2378.29 MBPS)
++ Average wirehair_decode() time: 3 usec (342.556 MBPS)
++ Average overhead piece count beyond N = 0.0195
++ Average wirehair_recover() time: 16326 usec (2609.23 MBPS)
+~~~
+
+
+#### Credits
+
+Software by Christopher A. Taylor <mrcatid@gmail.com>
+
+Please reach out if you need support or would like to collaborate on a project.
