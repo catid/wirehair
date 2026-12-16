@@ -365,44 +365,39 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
     std::vector<void*>    batch_ptrs(batch_cap);
 
     const int reps = (K >= 262144u) ? 5 : ((K >= 16384u) ? 9 : 25);
-    std::vector<double> v3_cold_enc_gbs, v3_warm_enc_gbs, v3_emit_gbs, v3_try_dec_gbs, v3_full_dec_gbs;
+    std::vector<double> v3_cold_enc_gbs, v3_warm_enc_gbs, v3_warm_prep_gbs, v3_emit_gbs, v3_try_dec_gbs, v3_full_dec_gbs;
 
     for (int it = 0; it < reps; ++it) {
-        // (a) Cold `encoder_init` (+ `emit_repair_batch(n_rep_emit)` on R0 where encode_block is O(1) zero-copy)
+        // (a) Apples-to-apples Cold `encoder_init + emit_repair_batch(n_rep_emit)` across ALL regimes (matches WH2 Enc+Emit! D-P1-6)
         auto tc0 = std::chrono::steady_clock::now();
         WirehairV3Encoder* c_enc = nullptr;
         require_v3(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &c_enc),
                    "encoder_init(cold)", K);
-        if (is_r0) {
-            emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
-        }
+        emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         auto tc1 = std::chrono::steady_clock::now();
         v3_cold_enc_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tc1 - tc0).count());
         enc = c_enc;
 
-        // (b) Warm reusable-plan `encode_block` (+ `emit_repair_batch(n_rep_emit)` on R0)
+        // (b) Warm reusable-plan `encode_block` (prepare-only split) + `emit_repair_batch(n_rep_emit)` across ALL regimes:
         auto tw0 = std::chrono::steady_clock::now();
         require_v3(wirehair_v3_encoder_encode_block(enc), "encoder_encode_block", K);
-        if (is_r0) {
-            emit_batch_chunked(enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
-        }
+        auto tw_prep = std::chrono::steady_clock::now();
+        emit_batch_chunked(enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         auto tw1 = std::chrono::steady_clock::now();
+        if (!is_r0) {
+            const double sec_prep = std::chrono::duration<double>(tw_prep - tw0).count();
+            v3_warm_prep_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / (sec_prep > 1e-9 ? sec_prep : 1e-9));
+        }
         v3_warm_enc_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(tw1 - tw0).count());
 
-        // (c) `PrepEmit` (`emit_repair_batch` across `min(K, 4096)` repairs)
+        // (c) `EmitBatch` (`emit_repair_batch` across `min(K, 4096)` repairs)
         auto te0 = std::chrono::steady_clock::now();
         emit_batch_chunked(enc, K, K, emit_cnt, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
         auto te1 = std::chrono::steady_clock::now();
         v3_emit_gbs.push_back((static_cast<double>(emit_cnt) * S / 1e9) / std::chrono::duration<double>(te1 - te0).count());
 
-        // Poison output outside the timed decode window so every iteration proves real recovery:
-        if (it == 0) {
-            std::memset(out.ptr, 0xA5, out.len);
-        } else {
-            out.ptr[0]              ^= 0xFFu;
-            out.ptr[out.len / 2u]   ^= 0xFFu;
-            out.ptr[out.len - 1u]   ^= 0xFFu;
-        }
+        // Poison full output outside the timed decode window so every single iteration verifies 100% of payload bytes (D-P2-15):
+        std::memset(out.ptr, static_cast<int>(0xA5u ^ static_cast<uint32_t>(it)), out.len);
 
         // (d) Isolated `try_decode` + Full `init + zero-copy ingest + try_decode`
         auto td0 = std::chrono::steady_clock::now();
@@ -444,15 +439,8 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
         v3_try_dec_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / (sec_try > 1e-9 ? sec_try : 1e-9));
         v3_full_dec_gbs.push_back((static_cast<double>(msg_bytes) / 1e9) / sec_full);
 
-        if (it == 0) {
-            if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
-                std::fprintf(stderr, "FATAL: V3 decode payload mismatch at K=%u!\n", K);
-                std::abort();
-            }
-        } else if (out.ptr[0] != msg.ptr[0] ||
-                   out.ptr[out.len / 2u] != msg.ptr[out.len / 2u] ||
-                   out.ptr[out.len - 1u] != msg.ptr[out.len - 1u]) {
-            std::fprintf(stderr, "FATAL: V3 decode sentinel mismatch at K=%u it=%d!\n", K, it);
+        if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
+            std::fprintf(stderr, "FATAL: V3 decode payload mismatch at K=%u it=%d!\n", K, it);
             std::abort();
         }
     }
@@ -504,14 +492,8 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
             auto t1 = std::chrono::steady_clock::now();
             v2_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(t1 - t0).count());
 
-            // Independently poison `out.ptr` before V2 decode so V3's earlier plaintext cannot mask a V2 failure!
-            if (it == 0) {
-                std::memset(out.ptr, 0x5A, out.len);
-            } else {
-                out.ptr[0]            ^= 0xFFu;
-                out.ptr[out.len / 2u] ^= 0xFFu;
-                out.ptr[out.len - 1u] ^= 0xFFu;
-            }
+            // Independently poison full `out.ptr` before every V2 decode so earlier plaintext cannot mask a V2 failure (D-P2-15)!
+            std::memset(out.ptr, static_cast<int>(0x5Au ^ static_cast<uint32_t>(it)), out.len);
 
             auto td0 = std::chrono::steady_clock::now();
             WirehairV2Codec v2d = nullptr;
@@ -537,15 +519,8 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
             auto td1 = std::chrono::steady_clock::now();
             v2_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(td1 - td0).count());
 
-            if (it == 0) {
-                if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
-                    std::fprintf(stderr, "FATAL: V2 decode payload mismatch at K=%u!\n", K);
-                    std::abort();
-                }
-            } else if (out.ptr[0] != msg.ptr[0] ||
-                       out.ptr[out.len / 2u] != msg.ptr[out.len / 2u] ||
-                       out.ptr[out.len - 1u] != msg.ptr[out.len - 1u]) {
-                std::fprintf(stderr, "FATAL: V2 decode sentinel mismatch at K=%u it=%d!\n", K, it);
+            if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
+                std::fprintf(stderr, "FATAL: V2 decode payload mismatch at K=%u it=%d!\n", K, it);
                 std::abort();
             }
         }
@@ -561,17 +536,23 @@ void bench_cell(PersistentPool& pool, uint32_t K, uint32_t S, uint32_t loss_pct,
     const char* reg_str = (ereq.regime == WirehairV3Regime_R0_Cauchy) ? "R0-Cauchy"
                         : (ereq.regime == WirehairV3Regime_R1_Flat)   ? "R1-Flat"
                                                                       : "R2-Ring";
+    char prep_col[24];
+    if (is_r0) {
+        std::snprintf(prep_col, sizeof(prep_col), "%11s", "0-copy");
+    } else {
+        std::snprintf(prep_col, sizeof(prep_col), "%6.2f GB/s", median_of(v3_warm_prep_gbs));
+    }
     if (v2_enc_med > 0.0) {
-        std::printf("%-9s | %7u | %2uT | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %5.2f / %5.2f GB/s | %6.3fx / %6.3fx\n",
+        std::printf("%-9s | %7u | %2uT | %6.2f GB/s | %6.2f GB/s | %11s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %5.2f / %5.2f GB/s | %6.3fx / %6.3fx\n",
                     reg_str, K, n_threads,
-                    median_of(v3_cold_enc_gbs), median_of(v3_warm_enc_gbs), median_of(v3_emit_gbs),
+                    median_of(v3_cold_enc_gbs), median_of(v3_warm_enc_gbs), prep_col, median_of(v3_emit_gbs),
                     median_of(v3_try_dec_gbs), median_of(v3_full_dec_gbs),
                     v2_enc_med, v2_dec_med,
                     enc_live_ram_ratio, dec_live_ram_ratio);
     } else {
-        std::printf("%-9s | %7u | %2uT | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %18s | %6.3fx / %6.3fx\n",
+        std::printf("%-9s | %7u | %2uT | %6.2f GB/s | %6.2f GB/s | %11s | %6.2f GB/s | %6.2f GB/s | %6.2f GB/s | %18s | %6.3fx / %6.3fx\n",
                     reg_str, K, n_threads,
-                    median_of(v3_cold_enc_gbs), median_of(v3_warm_enc_gbs), median_of(v3_emit_gbs),
+                    median_of(v3_cold_enc_gbs), median_of(v3_warm_enc_gbs), prep_col, median_of(v3_emit_gbs),
                     median_of(v3_try_dec_gbs), median_of(v3_full_dec_gbs),
                     (K > 64000u ? "N/A (WH2 <= 64K)" : "---"),
                     enc_live_ram_ratio, dec_live_ram_ratio);
@@ -630,10 +611,10 @@ int main(int argc, char** argv) {
     if (loss_pct == 0u) {
         std::printf("Note: Loss=0%% exercises the L0 0-loss systematic fast path during commit_slot (Full Dec = full zero-copy ingest; TryDecode = O(1) already-solved check).\n");
     }
-    std::printf("%-9s | %7s | %3s | %11s | %11s | %11s | %11s | %11s | %18s | %15s\n",
-                "Regime", "K", "Thr", "Cold Enc", "Warm Enc", "PrepEmit", "TryDecode", "Full Dec",
-                "WH2 Enc / Dec", "RAM Enc / Dec");
-    std::printf("----------+---------+-----+-------------+-------------+-------------+-------------+-------------+--------------------+----------------\n");
+    std::printf("%-9s | %7s | %3s | %11s | %11s | %11s | %11s | %11s | %11s | %18s | %15s\n",
+                "Regime", "K", "Thr", "Cold+Emit", "Warm+Emit", "WarmPrep", "EmitBatch", "TryDecode", "Full Dec",
+                "WH2 Enc+Emit/Dec", "RAM Enc / Dec");
+    std::printf("----------+---------+-----+-------------+-------------+-------------+-------------+-------------+-------------+--------------------+----------------\n");
 
     const uint32_t ks[] = {64u, 288u, 1024u, 4096u, 16384u, 60000u, 262144u, 1048576u};
     for (uint32_t K : ks) {
