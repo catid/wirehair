@@ -1,6 +1,4 @@
-<img src="docs/logo.svg" alt="Wirehair logo" width="96" height="96" align="right">
-
-# Wirehair V3 — Fast, Rateless Erasure Coding in C/C++
+# <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle">&nbsp; Wirehair V3 — Fast, Rateless Erasure Coding in C/C++
 
 **Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`> 99.9999%` exact-$`K`$ recovery; any rare rank deficit $`\Delta`$ resolves cleanly with $`\Delta`$ extra repairs).
 
