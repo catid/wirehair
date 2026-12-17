@@ -2,7 +2,7 @@
 
 **Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`> 99.9999%` exact-$`K`$ recovery; any rare rank deficit $`\Delta`$ resolves cleanly with $`\Delta`$ extra repairs).
 
-- **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`):** **`3.31×–4.42×`** faster cold encode and **`3.54×–4.44×`** faster full decode than `cberner/raptorq` (**`1.77×–2.41×`** / **`1.92×–2.51×`** vs. `nanorq`) across `K = 1,024–56,403`, using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
+- **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`, `PGO=OFF`):** **`3.26×–4.41×`** faster cold encode and **`3.53×–4.62×`** faster full decode than `cberner/raptorq` (**`1.80×–2.41×`** / **`2.02×–2.59×`** vs. `nanorq`) across `K = 1,024–56,403` (winning every `K >= 64` encode & decode cell), using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
 - **2×–3× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.35×` faster cold encode and `1.92×–2.88×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
 - **Multi-core & zero hot-path allocations:** Caller-owned 64-byte arenas (`hot_alloc = 0`) hit **`26.75 GB/s`** cold encode / **`21.52 GB/s`** full decode (`8T`, `65,536 B`) and **`13.62`** / **`10.35 GB/s`** (`8T`, `1,408 B`).
 - **Portable SIMD & 100% `WIREHAIR_2.0` ABI:** 6 SIMD backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.0-A NEON`) + `Scalar` (`-fno-exceptions -fno-rtti`), preserving all `53` `WIREHAIR_2.0` exports alongside `20` `WIREHAIR_3.0` exports.
@@ -15,15 +15,15 @@ Pinned `1T` shootout on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`
 
 | $`K`$ | Wirehair V3 (Enc / Dec) | `nanorq` (Enc / Dec) | `cberner/raptorq` (Enc / Dec) | RAM (V3 / nrq / rq) |
 | :---: | :---: | :---: | :---: | :---: |
-| `64` | **3.47** / 3.01 GB/s | 3.27 / **3.13** GB/s | 1.58 / 1.65 GB/s | **1.87×** / 3.34× / 5.08× |
-| `256` | **4.39 / 3.52 GB/s** | 3.35 / 3.21 GB/s | 1.45 / 1.40 GB/s | **1.28×** / 2.89× / 4.42× |
-| `1,024` | **4.67 / 4.42 GB/s** | 2.37 / 2.13 GB/s | 1.20 / 1.22 GB/s | **1.13×** / 2.77× / 4.28× |
-| `4,096` | **3.84 / 3.83 GB/s** | 1.94 / 1.99 GB/s | 1.11 / 1.08 GB/s | **1.09×** / 2.73× / 4.15× |
-| `16,384` | **2.40 / 2.49 GB/s** | 1.35 / 1.19 GB/s | 0.72 / 0.66 GB/s | **1.08×** / 2.73× / 4.13× |
-| `56,403` | **1.66 / 1.64 GB/s** | 0.69 / 0.65 GB/s | 0.38 / 0.37 GB/s | **1.08×** / 2.74× / 4.19× |
-| `262,144` | **1.03 / 1.05 GB/s** | — | — | **1.09×** / — / — |
+| `64` | **4.14 / 3.44 GB/s** | 3.46 / 3.37 GB/s | 1.68 / 1.71 GB/s | **1.89×** / 3.34× / 5.08× |
+| `256` | **5.12 / 4.83 GB/s** | 3.61 / 3.41 GB/s | 1.55 / 1.52 GB/s | **1.32×** / 2.89× / 4.42× |
+| `1,024` | **5.47 / 5.34 GB/s** | 2.51 / 2.26 GB/s | 1.29 / 1.24 GB/s | **1.13×** / 2.77× / 4.28× |
+| `4,096` | **4.39 / 4.39 GB/s** | 2.11 / 2.17 GB/s | 1.21 / 1.24 GB/s | **1.09×** / 2.73× / 4.15× |
+| `16,384` | **2.50 / 2.77 GB/s** | 1.39 / 1.27 GB/s | 0.77 / 0.69 GB/s | **1.08×** / 2.73× / 4.13× |
+| `56,403` | **1.70 / 1.73 GB/s** | 0.71 / 0.67 GB/s | 0.39 / 0.37 GB/s | **1.08×** / 2.74× / 4.19× |
+| `262,144` | **1.07 / 1.08 GB/s** | — | — | **1.09×** / — / — |
 
-*`S = 1,408 B` (`—` exceeds RFC 6330 `K_max = 56,403`). At bulk `S = 65,472 B` (max 64B-aligned `u16` size for `cberner/raptorq`, `K = 64–56,403`, `50%` loss), Wirehair V3 runs **`2.15–4.95 GB/s`** enc / **`2.46–6.49 GB/s`** dec (`1.66×–3.50×` / `2.03×–4.02×` vs. `cberner/raptorq`, `1.15×–2.29×` / `1.65×–2.61×` vs. `nanorq`) at **`1.00×–1.52×`** RAM (`1.00×–1.04×` at `K >= 1,024`) vs. `3.02×–3.45×` / `2.03×–2.46×`, with `100.00%` `K+0` recovery across all `60` V3 cells (`0` hot allocs).*
+*`S = 1,408 B`, `PGO=OFF` (`—` exceeds RFC 6330 `K_max = 56,403`). At bulk `S = 65,472 B` (max 64B-aligned `u16` size for `cberner/raptorq`, `K = 64–56,403`, `50%` loss), Wirehair V3 runs **`2.12–5.13 GB/s`** enc / **`2.55–6.71 GB/s`** dec (`1.63×–3.51×` / `1.99×–4.05×` vs. `cberner/raptorq`, `1.04×–2.31×` / `1.54×–2.66×` vs. `nanorq`) at **`1.00×–1.52×`** RAM (`1.00×–1.04×` at `K >= 1,024`) vs. `3.02×–3.45×` / `2.03×–2.46×`, with `100.00%` `K+0` recovery across all `60` V3 cells (`0` hot allocs).*
 
 ![Wirehair V3 vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
@@ -99,6 +99,8 @@ Requires CMake 3.15+ and C++20 (`-DBUILD_SHARED_LIBS=ON` for shared libs). Link 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
 ```
+
+**Opt-in PGO (`WH_PGO_MODE=OFF` by default):** Configure `-DWH_PGO_MODE=GENERATE`, train across balanced `K` values including `Pc32` (`K >= 65,536`), then rebuild in the same build directory (required for GCC `.gcda` matching) with `-DWH_PGO_MODE=USE`. On `Clang 20` (`results/wh3_vs_raptorq_pgo_9980x.csv`, `1,408 B`, `50%` loss), balanced PGO reaches **`4.57 / 3.72 GB/s`** at `K = 64`, **`5.59 / 5.32 GB/s`** at `K = 256`, and **`5.63 / 5.58 GB/s`** at `K = 1,024`.
 
 ### Minimal C99 / C++20 Example (`<wirehair/wirehair_v3.h>`)
 
