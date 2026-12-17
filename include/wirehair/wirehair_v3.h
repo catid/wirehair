@@ -87,7 +87,7 @@ extern "C" {
 #define WIREHAIR_V3_MAX_WORKERS        63u
 
 /* Standard certified V3.0 wire profile ("WHV32026" LE/BE tag) */
-#define WIREHAIR_V3_PROFILE_STANDARD_2026_12 ((uint64_t)0x5748563332303236ULL)
+#define WIREHAIR_V3_PROFILE_STANDARD_2026_12 ((uint64_t)0x574856334B303031ULL) /* "WHV3K001": K-only PRF (m1=0) */
 #define WIREHAIR_V3_PROFILE_DEFAULT          WIREHAIR_V3_PROFILE_STANDARD_2026_12
 
 /*----------------------------------------------------------------------------*/
