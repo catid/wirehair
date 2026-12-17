@@ -4670,7 +4670,7 @@ WH3_NOINLINE void emit_batch_range(const Wh3EncoderBase* enc,
     const uint32_t deg       = pm.rule.max_supp_deg;
     const size_t d_stride    = static_cast<size_t>(pm.n) * 64u;
     const uint32_t u64_bytes = enc->num_u64_lanes * 8u;
-    const bool page_aliased  = ((enc->block_bytes & 4095u) == 0u) && (enc->num_strips_64 >= 16u);
+    const bool page_aliased  = ((enc->block_bytes & 4095u) == 0u) && (enc->block_bytes < 32768u) && (enc->num_strips_64 >= 16u);
     const uint32_t sub_step  = page_aliased ? 8u : ((pm.n <= 4608u) ? kMaxSub : 36u);
     bool rev_strips          = (enc->num_strips_64 > 1u); // start at s = num_strips_64-1 (MRU-hot from encode_block!)
 
@@ -7233,10 +7233,16 @@ WirehairV3Result pc_decoder_compile_impl(Wh3DecoderBase* dec,
     uint32_t dec_u64_lanes = 0u, dec_tail = 0u;
     wh3_split_sparse_lanes(dec->block_bytes, dec_u64_lanes, dec_tail);
     const uint32_t dec_strips_64 = (dec_u64_lanes + 7u) / 8u;
+    const uint32_t isa_id = dec->kernels->isa_id;
+    const bool fast_composed_isa =
+        (isa_id == WirehairV3Isa_AVX2_GFNI) ||
+        (isa_id == WirehairV3Isa_AVX512) ||
+        (isa_id == WirehairV3Isa_AVX512_GFNI);
+    const uint32_t min_wide_strips = fast_composed_isa ? 6u : 64u;
     const WirehairV3Result crc = compile_pc_system<ColIdx>(
         dec->pm, dec->keys, *dec->kernels, &dec->exec,
         dec->pm.default_ucap, dec->rx_ids, dec->committed_count, false,
-        ((dec_strips_64 >= 6u) ? 256u : 64u), &arena, &sys);
+        ((dec_strips_64 >= min_wide_strips) ? 256u : 64u), &arena, &sys);
     if (crc != WirehairV3_Success) {
         return crc;
     }
