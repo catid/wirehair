@@ -456,6 +456,22 @@ fn main() {
             file: "kernels/wh3_kernels_neon.cpp",
             flags: &[],
         });
+        let pmull_flag_sets: &[&[&str]] = &[
+            &["-march=armv8-a+simd+aes+nosve+nosha3+nolse"],
+            &["-march=armv8-a+simd+aes+nosve+nosha3"],
+            &["-march=armv8-a+simd+crypto"],
+        ];
+        for &pf in pmull_flag_sets {
+            if all_flags_supported(&root, is_msvc, pf) {
+                active_leaves.push(SimdLeaf {
+                    lib_name: "wirehair_v3_isa_neon_pmull",
+                    macro_name: "WH3_COMPILED_NEON_PMULL",
+                    file: "kernels/wh3_kernels_neon_pmull.cpp",
+                    flags: pf,
+                });
+                break;
+            }
+        }
     }
 
     // 1. Compile baseline core archive FIRST so GNU ld resolves its references to leaf archives.
@@ -484,8 +500,12 @@ fn main() {
         for f in &x86_baseline_flags {
             lb.flag(f);
         }
-        for f in &arm64_baseline_flags {
-            lb.flag(f);
+        if leaf.lib_name != "wirehair_v3_isa_neon_pmull" {
+            for f in &arm64_baseline_flags {
+                lb.flag(f);
+            }
+        } else if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
+            lb.flag("-mcpu=generic");
         }
         for &f in leaf.flags {
             lb.flag(f);

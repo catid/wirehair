@@ -524,3 +524,56 @@ func TestLifecycleCloseAndConcurrentSafety(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput after Decoder.Close, got %v", err)
 	}
 }
+
+
+func TestEncoderPlanDirectWAndEarlyPlanCloseSafety(t *testing.T) {
+	for _, k := range []uint32{2, 16, 32, 64} {
+		seed := uint32(0x55AA) ^ k
+		plan, err := NewPlan(k, seed, PlanOptions{})
+		if err != nil {
+			t.Fatalf("NewPlan(K=%d): %v", k, err)
+		}
+		if plan.Requirements().ProfileID != ProfileDefault || plan.Requirements().BlockCount != k {
+			t.Fatalf("unexpected plan requirements: %+v", plan.Requirements())
+		}
+		for _, s := range []uint32{31, 1216} {
+			msgLen := int(k)*int(s) - 3
+			msg := makePayload(msgLen, uint64(k)*100+uint64(s))
+			desc, err := NewDescriptor(uint64(msgLen), s, seed)
+			if err != nil {
+				t.Fatalf("NewDescriptor: %v", err)
+			}
+			refEnc, err := NewEncoder(desc, msg, EncoderOptions{})
+			if err != nil {
+				t.Fatalf("NewEncoder: %v", err)
+			}
+			planEnc, err := plan.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourceOwnedCopy})
+			if err != nil {
+				t.Fatalf("plan.NewEncoder: %v", err)
+			}
+			for _, pid := range []uint32{0, k - 1, k, k + 1, k + 70} {
+				pRef, err := refEnc.EmitPacket(pid)
+				if err != nil {
+					t.Fatalf("ref EmitPacket(%d): %v", pid, err)
+				}
+				pGot, err := planEnc.EmitPacket(pid)
+				if err != nil {
+					t.Fatalf("plan EmitPacket(%d): %v", pid, err)
+				}
+				if !bytes.Equal(pRef, pGot) {
+					t.Fatalf("K=%d S=%d pid=%d mismatch between plan Direct-W and uncached", k, s, pid)
+				}
+			}
+			_ = refEnc.Close()
+			if s == 1216 {
+				// Close plan BEFORE planEnc to verify refcounted C arena lifetime safety!
+				_ = plan.Close()
+				if _, err := planEnc.EmitRepair(k + 5); err != nil {
+					t.Fatalf("EmitRepair after early plan.Close(): %v", err)
+				}
+			}
+			_ = planEnc.Close()
+		}
+		_ = plan.Close()
+	}
+}

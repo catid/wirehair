@@ -149,7 +149,7 @@ struct Wh3SparseStripPlanT {
     //    support rows have exact degree 6 (no 0xFFFF sentinels; uses same piv_run_lens).
     const ColIdx*   piv5_cols;
     const ColIdx*   res6_cols;
-    // 2. OPT-02 (K <= 64 for all S, or K <= 256 for wide S >= 4096, when q_chk == 0): precomputed composed RHS GFNI panels mapping
+    // 2. OPT-02 (K <= comp_k_lim when q_chk == 0): precomputed composed RHS GFNI panels mapping
     //    bit-transposed input packets b[0..pkt_count-1] (k_blk = (pkt_count + 7) / 8):
     //      - composed_W_panels: r_blk x k_blk (nullptr if r_blk == 0), produces transposed w_buf
     //      - composed_Z_panels: h2_blk x k_blk, produces transposed [rhs_A; rhs_B] (transpose out to ab_buf)
@@ -160,9 +160,10 @@ struct Wh3SparseStripPlanT {
     //      bytes [0..15]  = lo16 LUT for (byte & 0x0F),
     //      bytes [16..31] = hi16 LUT for ((byte >> 4) & 0x0F)
     //    (identical to lo128/hi128 in avx2_affine_luts(gfni_mat)).
-    //      - R_lut32      : (h2_blk * m3_blk) * 32 B
+    //      - R_lut32      : (h2_blk + r_blk) * k_blk * 32 B composed_{Z,W} LUTs when composed_Z_panels != nullptr,
+    //                       else (h2_blk * m3_blk) * 32 B R_panels LUT
     //      - Y_lut32      : (r_blk * f_blk) * 32 B
-    //      - pencil_lut32 : 4 * 36 * 32 B = 4,608 B at fixed 1,152 B (36-cell) sub-panel offsets:
+    //      - pencil_lut32 : 2 * 36 * 32 B (when m + num_rec == h && f == h) or 4 * 36 * 32 B at 1,152 B sub-panel offsets:
     //                         +0    : L_core (m_blk x h_blk, row stride h_blk)
     //                         +1152 : W_core (f_blk x m_blk, row stride m_blk)
     //                         +2304 : orig_A (h_blk x f_blk, row stride f_blk)
@@ -176,7 +177,7 @@ using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 
 // High-bit flag OR'd into `max_supp_deg` of `emit_sparse_64_u{16,32}` ONLY on cold,
-// write-once final output buffers (`strip_len == 64`, `S >= 32768`, working set >= 16 MiB).
+// write-once aligned batch output buffers (`strip_len == 64`, `block_bytes <= 4096`, batch >= 4 MiB).
 // Kernels strip `max_supp_deg & 0xFFu` and use aligned 64B streaming stores + sfence
 // ONLY when `(max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0 && strip_len == 64 && ((uintptr_t)(dst + off) & 63u) == 0u`.
 inline constexpr uint32_t WH3_EMIT_FLAG_STREAM_NT = 0x80000000u;
@@ -368,10 +369,10 @@ struct Wh3IsaTestHooks {
 
 // Runtime ISA selector:
 //   - `isa_override == 0` -> Auto best compiled & host-supported ISA.
-//   - `isa_override in 1..7` -> Explicit `WirehairV3IsaOverride`; falls back gracefully
+//   - `isa_override in 1..8` -> Explicit `WirehairV3IsaOverride`; falls back gracefully
 //     to `&kScalarTable` / `&kScalarTestHooks` when the requested ISA is not compiled in
 //     or not supported on the current CPU (`selected->isa_id` reflects the actual table).
-//   - `isa_override > 7` -> Invalid enum value; returns `nullptr`.
+//   - `isa_override > 8` -> Invalid enum value; returns `nullptr`.
 const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept;
 const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept;
 
@@ -382,6 +383,7 @@ const Wh3KernelTable* get_wh3_kernels_avx2_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_avx512() noexcept;
 const Wh3KernelTable* get_wh3_kernels_avx512_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept;
+const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept;
 
 const Wh3IsaTestHooks* get_wh3_test_hooks_scalar() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept;
@@ -390,6 +392,27 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx2_gfni() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept;
+
+// Per-ISA Direct-Form GF(2^64) (0x1B) lazy-reduction emitter for tiny-K reusable plans (P-02):
+// Computes `dst[8*l .. 8*l+7] = sum_{j=0}^{k-1} (w_coeffs[j] * src_ptrs[j][8*l .. 8*l+7])`
+// across `0 <= l < num_u64_lanes` in GF(2^64) = GF(2)[x]/(x^64 + x^4 + x^3 + x + 1).
+using Wh3EmitDirectWFn = void (*)(const uint64_t* w_coeffs,
+                                  const uint8_t* const* src_ptrs,
+                                  uint32_t k,
+                                  size_t num_u64_lanes,
+                                  uint8_t* dst) noexcept;
+
+Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept;
+
+void wh3_emit_direct_w_scalar(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_ssse3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_avx2(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_avx2_gfni(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_avx512_gfni(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_neon(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 
 }  // namespace v3
 }  // namespace wirehair

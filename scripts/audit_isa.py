@@ -93,11 +93,15 @@ FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_encoder_emit_repair_batch",
     "wirehair_v3_encoder_encode_block",
     "wirehair_v3_encoder_init",
+    "wirehair_v3_encoder_init_with_plan",
     "wirehair_v3_encoder_requirements",
+    "wirehair_v3_encoder_requirements_with_plan",
+    "wirehair_v3_plan_init",
+    "wirehair_v3_plan_requirements",
     "wirehair_v3_result_string",
 })
 
-if len(FROZEN_WIREHAIR_2_0_EXPORTS) != 53 or len(FROZEN_WIREHAIR_3_0_EXPORTS) != 20:
+if len(FROZEN_WIREHAIR_2_0_EXPORTS) != 53 or len(FROZEN_WIREHAIR_3_0_EXPORTS) != 24:
     raise RuntimeError("Corrupted frozen ABI manifest constants")
 
 # Standalone AVX-512 opmask instructions (forbidden in AVX2_GFNI, AVX2, SSSE3, and baseline x86 — P2A-P1-27):
@@ -200,6 +204,7 @@ HOT_AVX512_ZMM_FUNC_TAGS = (
     "execute_pencil_64_panels",
     "solve_krylov_chains",
     "emit_sparse_64",
+    "emit_direct_w",
     "panel_matvec",
     "m4ri_rref",
     "symbolic_f_and_h",
@@ -495,6 +500,7 @@ def check_arm64_disassembly_rules(
     asm: str,
     *,
     check_q_spills: bool = True,
+    allow_pmull64: bool = False,
 ) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
@@ -518,7 +524,7 @@ def check_arm64_disassembly_rules(
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
 
-        if base_m in ("pmull", "pmull2"):
+        if (not allow_pmull64) and base_m in ("pmull", "pmull2"):
             if "." in raw_m:
                 if not raw_m.endswith(".8h"):
                     errors.append(f"{label}: forbidden 64-bit Crypto PMULL (Mach-O): '{raw_line}'")
@@ -549,7 +555,9 @@ def check_arm64_disassembly_rules(
     return errors
 
 
-def audit_arm64_neon_obj(obj_path: Path, *, check_q_spills: bool = True) -> List[str]:
+def audit_arm64_neon_obj(
+    obj_path: Path, *, check_q_spills: bool = True, allow_pmull64: bool = False
+) -> List[str]:
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
@@ -561,7 +569,11 @@ def audit_arm64_neon_obj(obj_path: Path, *, check_q_spills: bool = True) -> List
         return [f"{obj_path}: expected AArch64/arm64 object format for --arm64-obj, got '{fmt_str or '?'}'"]
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     mnemonics, asm, _ = disassemble_obj(obj_path, use_llvm=True)
-    errors.extend(check_arm64_disassembly_rules(str(obj_path), mnemonics, asm, check_q_spills=check_q_spills))
+    errors.extend(
+        check_arm64_disassembly_rules(
+            str(obj_path), mnemonics, asm, check_q_spills=check_q_spills, allow_pmull64=allow_pmull64
+        )
+    )
     return errors
 
 
@@ -835,6 +847,12 @@ def run_parser_selftest() -> None:
         mn, asmt, _ = parse_disassembly_text(txt)
         errs = check_arm64_disassembly_rules(name, mn, asmt, check_q_spills=True)
         expect(bool(errs), f"selftest failed to catch forbidden ARM64 fixture '{name}' (parsed: {asmt!r})")
+    pm_m, pm_a, _ = parse_disassembly_text("0000000000000000 <f>:\n   0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n")
+    expect(not check_arm64_disassembly_rules("neon_pmull_ok", pm_m, pm_a, allow_pmull64=True),
+           "neon_pmull rejected valid 64-bit pmull")
+    pm_eor3_m, pm_eor3_a, _ = parse_disassembly_text("_f:\n   0:\tce020820\teor3.16b\tv0, v1, v2, v3\n")
+    expect(bool(check_arm64_disassembly_rules("neon_pmull_eor3", pm_eor3_m, pm_eor3_a, allow_pmull64=True)),
+           "neon_pmull failed to reject SHA3 eor3")
 
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (
@@ -1143,8 +1161,11 @@ def audit_objects(
     objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
     for obj in v3_objs:
         name = obj.name
+        if "neon_pmull" in name:
+            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True, allow_pmull64=True))
+            continue
         if "neon" in name:
-            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True))
+            errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True, allow_pmull64=False))
             continue
 
         obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
@@ -1226,7 +1247,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
         )
     if exp_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
-            f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 20-symbol ABI! "
+            f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 24-symbol ABI! "
             f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - exp_v3)}, "
             f"extra={sorted(exp_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
@@ -1236,7 +1257,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
     hdr_v3 = parse_header_v3_exports(hdr_path)
     if hdr_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
-            f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 20-symbol ABI: "
+            f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 24-symbol ABI: "
             f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - hdr_v3)}, "
             f"extra={sorted(hdr_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
@@ -1309,9 +1330,10 @@ def main() -> int:
     ap.add_argument("--build-dir", default=None, type=Path)
     ap.add_argument("--shared-lib", default=None, type=Path)
     ap.add_argument("--require-shared", action="store_true")
-    ap.add_argument("--expected-v3-exports", default=20, type=int)
+    ap.add_argument("--expected-v3-exports", default=24, type=int)
     ap.add_argument("--max-pencil-vpclmul", default=2, type=int)
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path)
+    ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path)
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path)
     ap.add_argument("--selftest-only", action="store_true")
     args = ap.parse_args()
@@ -1320,7 +1342,7 @@ def main() -> int:
         print(
             "PASS: audit_isa.py GNU+LLVM x86/ARM64 parser, EVEX/AVX-512VL/opmask, "
             "ZMM/Q spill (incl. call-loops/stnp/baseline-ARM), BUG-05/C-BUG-04 krylov+outlined vpclmulqdq, "
-            "pure-binary GFNI, @rsp/-march=native & frozen 53+20 ELF/Mach-O ABI self-tests passed."
+            "pure-binary GFNI, @rsp/-march=native & frozen 53+24 ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -1328,8 +1350,8 @@ def main() -> int:
         print(f"ERROR: refusing negative --max-pencil-vpclmul={args.max_pencil_vpclmul}", file=sys.stderr)
         return 1
 
-    if args.build_dir is None and not args.arm64_obj and not args.arm64_baseline_obj and args.shared_lib is None:
-        ap.error("must specify --build-dir, --shared-lib, --arm64-obj, and/or --arm64-baseline-obj")
+    if args.build_dir is None and not args.arm64_obj and not args.arm64_pmull_obj and not args.arm64_baseline_obj and args.shared_lib is None:
+        ap.error("must specify --build-dir, --shared-lib, --arm64-obj, --arm64-pmull-obj, and/or --arm64-baseline-obj")
 
     errs: List[str] = []
     n_objs = 0
@@ -1378,7 +1400,11 @@ def main() -> int:
 
     for arm_obj in args.arm64_obj:
         n_objs += 1
-        errs.extend(audit_arm64_neon_obj(arm_obj, check_q_spills=True))
+        errs.extend(audit_arm64_neon_obj(arm_obj, check_q_spills=True, allow_pmull64=False))
+
+    for arm_pmull_obj in args.arm64_pmull_obj:
+        n_objs += 1
+        errs.extend(audit_arm64_neon_obj(arm_pmull_obj, check_q_spills=True, allow_pmull64=True))
 
     # P2A-P1-28: baseline ARM64 objects ALSO enforce Q-spill checks (no silent bypass)!
     for arm_base_obj in args.arm64_baseline_obj:

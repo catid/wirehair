@@ -36,15 +36,22 @@
     WIREHAIR_2.0 ABI).  Every hot path executes strictly inside a caller-owned
     64-byte-aligned arena with zero dynamic heap allocations (hot_alloc == 0).
 
-    Unified Pure-Binary + 24/32/48-Row GF(2^64) Matrix-Pencil Architecture (K = 2 .. 262,144):
+    Unified Pure-Binary + 32/48-Row GF(2^64) Matrix-Pencil Architecture (K = 2 .. 262,144):
       - Zero GF(2^8) / GF(2^16) / GF(2^32) tables or Cauchy matrices anywhere.
-      - <= 6-XOR (K <= 1,024) / 5-XOR (K > 1,024) packet supports + sparse binary LDPC
+      - Exact 6-symbol (K <= 1,024) / 5-symbol (K > 1,024) binary XOR packet supports + sparse binary LDPC
         precode + 3-bucket tag scatter.
-      - Flat-CSR + DSU inactivation peeling + SWAR/M4RI 8x8 bit-panels + 24/32/48-row
+      - Flat-CSR + DSU inactivation peeling + SWAR/M4RI 8x8 bit-panels + 32/48-row
         GF(2^64) (0x1B) Krylov companion-chain pencil (plus pure-binary S-TAIL Krylov
         for unpadded odd packet sizes >= 7 bytes).
-      - Pc16 (2 <= K <= 60,000)      : 16-bit uint16_t indices when K + max_extra_repairs + S_ldpc <= 65,533
-      - Pc32 (60,001 <= K <= 262,144): 32-bit uint32_t indices + slabbed symbolic F
+      - Pc16 (2 <= K <= 58,368)      : 16-bit uint16_t indices for all max_extra_repairs <= 1,024
+      - Pc32 (58,369 <= K <= 262,144): 32-bit uint32_t indices + slabbed symbolic F
+
+    Transport Framing & Integrity Contract:
+      - Wirehair V3 is a pure erasure codec and does NOT embed a cryptographic MAC
+        or CRC checksum inside descriptors or packet payloads.  Callers MUST carry
+        `(profile_id, message_bytes, block_bytes, seed)` and packet payloads inside
+        an authenticated or integrity-checked transport frame (e.g., AEAD / QUIC /
+        DTLS / link-layer CRC).
 */
 
 #include <stddef.h>
@@ -86,9 +93,12 @@ extern "C" {
 #define WIREHAIR_V3_MAX_BLOCKS         262144u
 #define WIREHAIR_V3_MAX_WORKERS        63u
 
-/* Standard certified V3.0 wire profile ("WHV32026" LE/BE tag) */
-#define WIREHAIR_V3_PROFILE_STANDARD_2026_12 ((uint64_t)0x574856334B303031ULL) /* "WHV3K001": K-only PRF (m1=0) */
-#define WIREHAIR_V3_PROFILE_DEFAULT          WIREHAIR_V3_PROFILE_STANDARD_2026_12
+/* Standard certified V3.0 wire profile ("WHV3K001": injective K-only PRF keys
+   m0 = profile_id, m1 = seed | ((uint64_t)K << 32), enabling reusable per-K
+   WirehairV3EncoderPlan across arbitrary message_bytes & block_bytes). */
+#define WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2 ((uint64_t)0x574856334B303031ULL)
+#define WIREHAIR_V3_PROFILE_STANDARD_2026_12    WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
+#define WIREHAIR_V3_PROFILE_DEFAULT             WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
 
 /*----------------------------------------------------------------------------*/
 /* Result, Regime & Policy Enumerations (32-bit fixed width)                  */
@@ -123,15 +133,19 @@ typedef enum WirehairV3SourcePolicy_t
 {
     /* Retains read-only pointer to caller's message for systematic IDs < K
        and supports repeated wirehair_v3_encoder_encode_block() refreshes
-       until wirehair_v3_encoder_detach_input() is called. */
+       until wirehair_v3_encoder_detach_input() is called.  With a reusable
+       WirehairV3EncoderPlan at tiny K <= 32, BorrowedImmutable emits repairs
+       directly via the plan's GF(2^64) Direct-Form W matrix (0 B D-table!). */
     WirehairV3Source_BorrowedImmutable = 0,
 
-    /* Immediately detaches from caller's input buffer after solving D in init;
-       caller may immediately free or mutate its input buffer upon return. */
+    /* Copies K * block_bytes into the encoder arena (or solves D for K > 32 /
+       uncached encoders) and immediately detaches from caller's input buffer
+       on init; caller may immediately free or mutate its input buffer. */
     WirehairV3Source_OwnedCopy         = 1,
 
     /* Eagerly prepares strip-major intermediate blocks D in the arena and
-       detaches on init so every repair emission is a pure 5/6-span SIMD XOR. */
+       detaches on init so every repair emission is a pure 5/6-span SIMD XOR
+       (optimal when emitting large R >> K repair floods). */
     WirehairV3Source_PreparedFast      = 2,
 
     WirehairV3Source_Padding           = 0x7fffffff
@@ -151,6 +165,7 @@ typedef enum WirehairV3IsaOverride_t
     WirehairV3Isa_AVX512      = 5,
     WirehairV3Isa_AVX512_GFNI = 6,
     WirehairV3Isa_NEON        = 7,
+    WirehairV3Isa_NEON_PMULL  = 8,
     WirehairV3Isa_Padding     = 0x7fffffff
 } WirehairV3IsaOverride;
 
@@ -158,8 +173,9 @@ typedef enum WirehairV3IsaOverride_t
 /* Opaque Handles & Optional Strip-Parallel Executor                          */
 /*----------------------------------------------------------------------------*/
 
-typedef struct WirehairV3Encoder_t WirehairV3Encoder;
-typedef struct WirehairV3Decoder_t WirehairV3Decoder;
+typedef struct WirehairV3EncoderPlan_t WirehairV3EncoderPlan;
+typedef struct WirehairV3Encoder_t     WirehairV3Encoder;
+typedef struct WirehairV3Decoder_t     WirehairV3Decoder;
 
 typedef void (*WirehairV3TaskFn)(void* task_ctx, uint32_t task_index);
 
@@ -172,9 +188,13 @@ typedef void (*WirehairV3ParallelForFn)(
 /* Synchronous task-parallel executor contract:
    - Either `parallel_for == NULL` with `max_workers <= 1` (serial 1T mode), or
      `parallel_for != NULL` with `1 <= max_workers <= WIREHAIR_V3_MAX_WORKERS (63)`.
-   - `parallel_for` MUST invoke `task_fn(task_ctx, i)` for every `0 <= i < task_count`
-     and wait for all tasks to complete before returning (`exec_ctx` must remain
-     valid for the lifetime of the encoder/decoder handle).
+   - `parallel_for` MUST invoke `task_fn(task_ctx, i)` exactly once for every
+     `0 <= i < task_count` and join/wait for all tasks to complete synchronously
+     before returning (`exec_ctx` must remain valid for the handle lifetime).
+   - Concurrency & non-reentrancy: `parallel_for` MUST be safe to invoke concurrently
+     from multiple caller threads when sharing a `const WirehairV3Encoder*` or
+     `const WirehairV3EncoderPlan*`, and `task_fn` callbacks MUST NOT re-enter any
+     Wirehair V3 API on the active encoder/decoder handle.
    - Multi-CCD guidance: for `K >= 16,384`, striding workers across distinct CCD/L3
      slices avoids single-CCD L3 thrash on strip-local working sets. */
 typedef struct WirehairV3Exec_t
@@ -229,7 +249,7 @@ typedef struct WirehairV3DecoderOptions_t
        When non-null, received systematic and repair blocks stage directly in
        its K slots (plus max_extra_repairs slots in the arena), eliminating an
        extra K * block_bytes copy and holding 1T live RAM <= 1.090x (Pc16,
-       4,096 <= K <= 60,000) and <= 1.098x (Pc32, K <= 262,144) for standard
+       4,096 <= K <= 58,368) and <= 1.098x (Pc32, K <= 262,144) for standard
        extra-repair pools (max_extra_repairs <= 32) and realistic packet
        payloads (block_bytes >= 1,408). */
     void*                 external_output_buf;
@@ -242,6 +262,28 @@ typedef struct WirehairV3DecoderOptions_t
     WirehairV3Exec        exec;
     uint64_t              reserved;
 } WirehairV3DecoderOptions;
+
+typedef struct WirehairV3PlanOptions_t
+{
+    uint32_t              struct_bytes;
+    uint32_t              options_version;
+    WirehairV3IsaOverride isa_override;
+    /* Pre-cached sequential repair supports [K .. K + count):
+       0 = default max(64, min(K, 4096)); UINT32_MAX = disable prefix cache. */
+    uint32_t              prefix_repair_cache;
+    WirehairV3Exec        exec;
+    uint64_t              reserved;
+} WirehairV3PlanOptions;
+
+typedef struct WirehairV3PlanRequirements_t
+{
+    uint64_t         arena_bytes;
+    uint64_t         profile_id;
+    uint32_t         block_count;
+    uint32_t         seed;
+    uint32_t         arena_alignment;
+    WirehairV3Regime regime;
+} WirehairV3PlanRequirements;
 
 typedef struct WirehairV3Requirements_t
 {
@@ -268,6 +310,8 @@ typedef char wirehair_v3_assert_desc_blk_off_[(offsetof(WirehairV3Descriptor, bl
 typedef char wirehair_v3_assert_desc_seed_off_[(offsetof(WirehairV3Descriptor, seed) == 28u) ? 1 : -1];
 typedef char wirehair_v3_assert_req_sz_[(sizeof(WirehairV3Requirements) == 40u) ? 1 : -1];
 typedef char wirehair_v3_assert_exec_sz_[(sizeof(WirehairV3Exec) == (2u * sizeof(void*) + 8u)) ? 1 : -1];
+typedef char wirehair_v3_assert_popt_sz_[(sizeof(WirehairV3PlanOptions) == (24u + sizeof(WirehairV3Exec))) ? 1 : -1];
+typedef char wirehair_v3_assert_preq_sz_[(sizeof(WirehairV3PlanRequirements) == 32u) ? 1 : -1];
 typedef char wirehair_v3_assert_eopt_sz_[(sizeof(WirehairV3EncoderOptions) == (24u + sizeof(WirehairV3Exec))) ? 1 : -1];
 typedef char wirehair_v3_assert_dopt_sz_[(sizeof(WirehairV3DecoderOptions) == (40u + sizeof(WirehairV3Exec))) ? 1 : -1];
 typedef char wirehair_v3_assert_dopt_ext_off_[(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 24u) ? 1 : -1];
@@ -300,6 +344,32 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_descriptor_validate(
     WirehairV3Descriptor* desc_out);
 
 /*----------------------------------------------------------------------------*/
+/* Reusable Per-K Encoder Plan API (100% Immutable After Init, hot_alloc == 0)*/
+/*----------------------------------------------------------------------------*/
+
+/* Compute caller-owned 64B-aligned arena size required to compile an immutable
+   per-(profile_id, block_count, seed) encoder plan (`profile_id == 0` selects
+   WIREHAIR_V3_PROFILE_DEFAULT).  Once initialized via wirehair_v3_plan_init(),
+   the plan memory is 100% bitwise read-only (safe in PROT_READ shared memory)
+   and may be shared concurrently across threads and across arbitrary packet
+   sizes `7 <= block_bytes <= 64 MiB` whose `ceil(message_bytes / block_bytes) == block_count`. */
+WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_plan_requirements(
+    uint64_t profile_id,
+    uint32_t block_count,
+    uint32_t seed,
+    const WirehairV3PlanOptions* options,
+    WirehairV3PlanRequirements* req_out);
+
+WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_plan_init(
+    uint64_t profile_id,
+    uint32_t block_count,
+    uint32_t seed,
+    const WirehairV3PlanOptions* options,
+    void* plan_arena,
+    size_t plan_arena_bytes,
+    WirehairV3EncoderPlan** plan_out);
+
+/*----------------------------------------------------------------------------*/
 /* Encoder API (Caller-Owned 64B Arena, hot_alloc == 0)                       */
 /*----------------------------------------------------------------------------*/
 
@@ -309,6 +379,24 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_requirements(
     WirehairV3Requirements* req_out);
 
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_init(
+    const WirehairV3Descriptor* desc,
+    const void* message,
+    const WirehairV3EncoderOptions* options,
+    void* arena,
+    size_t arena_bytes,
+    WirehairV3Encoder** encoder_out);
+
+/* Fast zero-compile encoder requirements & initialization backed by a pre-built
+   immutable `const WirehairV3EncoderPlan*` (`plan` must outlive `encoder_out`
+   and match `(desc->profile_id, ceil(desc->message_bytes / desc->block_bytes), desc->seed)`). */
+WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_requirements_with_plan(
+    const WirehairV3EncoderPlan* plan,
+    const WirehairV3Descriptor* desc,
+    const WirehairV3EncoderOptions* options,
+    WirehairV3Requirements* req_out);
+
+WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_init_with_plan(
+    const WirehairV3EncoderPlan* plan,
     const WirehairV3Descriptor* desc,
     const void* message,
     const WirehairV3EncoderOptions* options,
@@ -328,7 +416,8 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_encode_block(
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_detach_input(
     WirehairV3Encoder* encoder);
 
-/* Emit any systematic (packet_id < K) or repair (packet_id >= K) packet. */
+/* Emit any systematic (packet_id < K) or repair (packet_id >= K) packet.
+   `packet_bytes_out` is optional (may be NULL). */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_emit_packet(
     const WirehairV3Encoder* encoder,
     uint32_t packet_id,
@@ -381,6 +470,9 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_reserve_slot(
 /* Commit a reserved slot once packet_id and data_bytes have been written.
    Returns WirehairV3_NeedMore until try_decode() succeeds, or returns
    WirehairV3_Success immediately when all K systematic packets have arrived.
+   Note: if `data_bytes` does not match the expected length for `packet_id`,
+   `commit_slot` releases/settles `slot` and returns `WirehairV3_InvalidSize`
+   (callers must invoke `reserve_slot` again before staging another packet).
    Before decode completes, duplicate packet_ids (< K or >= K) are byte-checked
    against the previously staged copy (returning WirehairV3_DuplicateConflict
    on mismatch).  After decode completes, systematic packets (< K) continue to

@@ -202,6 +202,15 @@ class WirehairV3BuildExt(build_ext):
                     break
             core_defs.append("-DWH3_COMPILED_NEON=1")
             leaf_specs.append(("neon", v3_dir / "kernels/wh3_kernels_neon.cpp", []))
+            for pmull_march in (
+                "-march=armv8-a+simd+aes+nosve+nosha3+nolse",
+                "-march=armv8-a+simd+aes+nosve+nosha3",
+                "-march=armv8-a+simd+crypto",
+            ):
+                if supports_flags(cxx, [pmull_march]):
+                    core_defs.append("-DWH3_COMPILED_NEON_PMULL=1")
+                    leaf_specs.append(("neon_pmull", v3_dir / "kernels/wh3_kernels_neon_pmull.cpp", [pmull_march]))
+                    break
 
         compile_jobs: list[tuple[list[str], Path]] = []
         core_sources = [
@@ -218,7 +227,9 @@ class WirehairV3BuildExt(build_ext):
 
         for name, src, leaf_flags in leaf_specs:
             obj = obj_dir / f"wh3_isa_{name}.o"
-            cmd = [cxx, *common_flags, *baseline_flags, *leaf_flags, "-c", str(src), "-o", str(obj)]
+            bflags = (["-mcpu=generic"] if (name == "neon_pmull" and "-mcpu=generic" in baseline_flags) else
+                      ([] if name == "neon_pmull" else baseline_flags))
+            cmd = [cxx, *common_flags, *bflags, *leaf_flags, "-c", str(src), "-o", str(obj)]
             compile_jobs.append((cmd, obj))
 
         def run_compile(job: tuple[list[str], Path]) -> Path:

@@ -101,6 +101,16 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     fi
     CORE_DEFS+=(-DWH3_COMPILED_NEON=1)
     LEAF_JOBS+=("neon|kernels/wh3_kernels_neon.cpp|")
+    if supports_flags -march=armv8-a+simd+aes+nosve+nosha3+nolse; then
+        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
+        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+aes+nosve+nosha3+nolse")
+    elif supports_flags -march=armv8-a+simd+aes+nosve+nosha3; then
+        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
+        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+aes+nosve+nosha3")
+    elif supports_flags -march=armv8-a+simd+crypto; then
+        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
+        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+crypto")
+    fi
 fi
 
 PIDS=()
@@ -124,7 +134,13 @@ compile_bg "$OBJ_DIR/wh3_go_bridge.o" "${BASELINE_FLAGS[@]}" "$SCRIPT_DIR/native
 for entry in "${LEAF_JOBS[@]}"; do
     IFS='|' read -r name rel flags <<< "$entry"
     read -r -a leaf_arr <<< "$flags"
-    compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${BASELINE_FLAGS[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
+    if [[ "$name" == "neon_pmull" ]]; then
+        PMULL_BASE=()
+        if supports_flags -mcpu=generic; then PMULL_BASE+=(-mcpu=generic); fi
+        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${PMULL_BASE[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
+    else
+        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${BASELINE_FLAGS[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
+    fi
 done
 
 for pid in "${PIDS[@]}"; do
