@@ -1,0 +1,164 @@
+{
+  "format": "wirehair_v3_interop_vectors_v1",
+  "encoding_version": 1,
+  "profile_id_hex": "0x574856334b303031",
+  "profile_ascii": "WHV3K001",
+  "golden_boundaries_s64": [
+    {"K": 2, "seed_hex": "0x20261214", "repair_ids": [2, 3, 19, 4294967295], "wire_digest64_hex": "0xef0c904df61eb60b"},
+    {"K": 16, "seed_hex": "0x20261206", "repair_ids": [16, 17, 33, 4294967295], "wire_digest64_hex": "0x1793c8e47f48b224"},
+    {"K": 48, "seed_hex": "0x20261226", "repair_ids": [48, 49, 65, 4294967295], "wire_digest64_hex": "0xaea3af7768c0bd07"},
+    {"K": 49, "seed_hex": "0x20261227", "repair_ids": [49, 50, 66, 4294967295], "wire_digest64_hex": "0xec488ba365ac2170"},
+    {"K": 63, "seed_hex": "0x20261229", "repair_ids": [63, 64, 80, 4294967295], "wire_digest64_hex": "0xc488855e5ce98fe1"},
+    {"K": 64, "seed_hex": "0x20261256", "repair_ids": [64, 65, 81, 4294967295], "wire_digest64_hex": "0xf1a3933dd69c62b7"},
+    {"K": 128, "seed_hex": "0x20261296", "repair_ids": [128, 129, 145, 4294967295], "wire_digest64_hex": "0x7c7affec9ceabee7"},
+    {"K": 129, "seed_hex": "0x20261297", "repair_ids": [129, 130, 146, 4294967295], "wire_digest64_hex": "0x1ff18b36589de2ee"},
+    {"K": 256, "seed_hex": "0x20261316", "repair_ids": [256, 257, 273, 4294967295], "wire_digest64_hex": "0x8641366496b2d007"},
+    {"K": 512, "seed_hex": "0x20261016", "repair_ids": [512, 513, 529, 4294967295], "wire_digest64_hex": "0x0bffd354a4a6d79f"},
+    {"K": 513, "seed_hex": "0x20261017", "repair_ids": [513, 514, 530, 4294967295], "wire_digest64_hex": "0x9e34af3d40b58fce"},
+    {"K": 1024, "seed_hex": "0x20261616", "repair_ids": [1024, 1025, 1041, 4294967295], "wire_digest64_hex": "0x8f325eadf7124536"},
+    {"K": 1025, "seed_hex": "0x20261617", "repair_ids": [1025, 1026, 1042, 4294967295], "wire_digest64_hex": "0xdc10678288561f40"},
+    {"K": 2048, "seed_hex": "0x20261a16", "repair_ids": [2048, 2049, 2065, 4294967295], "wire_digest64_hex": "0x5483125f4c705477"},
+    {"K": 4096, "seed_hex": "0x20260216", "repair_ids": [4096, 4097, 4113, 4294967295], "wire_digest64_hex": "0x7a9c3796791298c2"},
+    {"K": 4097, "seed_hex": "0x20260217", "repair_ids": [4097, 4098, 4114, 4294967295], "wire_digest64_hex": "0xf232470651d981ab"},
+    {"K": 16384, "seed_hex": "0x20265216", "repair_ids": [16384, 16385, 16401, 4294967295], "wire_digest64_hex": "0x9eb753bafb7e0967"},
+    {"K": 16385, "seed_hex": "0x20265217", "repair_ids": [16385, 16386, 16402, 4294967295], "wire_digest64_hex": "0x77a1b9238cb9e36a"},
+    {"K": 58368, "seed_hex": "0x2026f616", "repair_ids": [58368, 58369, 58385, 4294967295], "wire_digest64_hex": "0x852715defbfbcb14"},
+    {"K": 58369, "seed_hex": "0x2026f617", "repair_ids": [58369, 58370, 58386, 4294967295], "wire_digest64_hex": "0x14b845f7c1839200"},
+    {"K": 60000, "seed_hex": "0x2026f876", "repair_ids": [60000, 60001, 60017, 4294967295], "wire_digest64_hex": "0x8ad75523c508c00e"},
+    {"K": 60001, "seed_hex": "0x2026f877", "repair_ids": [60001, 60002, 60018, 4294967295], "wire_digest64_hex": "0x20380621e41149e6"},
+    {"K": 65536, "seed_hex": "0x20271216", "repair_ids": [65536, 65537, 65553, 4294967295], "wire_digest64_hex": "0xa5f16883a1810410"},
+    {"K": 258364, "seed_hex": "0x2025e32a", "repair_ids": [258364, 258365, 258381, 4294967295], "wire_digest64_hex": "0xbaab9e42b6b13d85"},
+    {"K": 262144, "seed_hex": "0x20221216", "repair_ids": [262144, 262145, 262161, 4294967295], "wire_digest64_hex": "0xed971a9485c04253"}
+  ],
+  "byte_exact_packet_vectors": [
+    {
+      "K": 2, "S": 7, "final_block_bytes": 7, "message_bytes": 14, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b335648570e000000000000000700000000000000",
+      "message_digest64_hex": "0x586696d19c78a759",
+      "repairs": [
+        {"packet_id": 2, "hex": "46e5d90b719237"},
+        {"packet_id": 3, "hex": "9046becc75fbdc"},
+        {"packet_id": 101, "hex": "2c31ac61c780f1"}
+      ]
+    },
+    {
+      "K": 4, "S": 31, "final_block_bytes": 19, "message_bytes": 112, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b3356485770000000000000001f00000000000000",
+      "message_digest64_hex": "0x36885c298fc66b63",
+      "repairs": [
+        {"packet_id": 4, "hex": "09fb7c71220c23c3ad82caf64c5f7dcffccde50f20d1f261d61455d3c13e16"},
+        {"packet_id": 5, "hex": "2b43fa5faeea961a93b927356748069c39303a165a50a487e81dc01c10014a"},
+        {"packet_id": 103, "hex": "187acb371279c12ed6fe701f0b6b983989b7d1e7765ab35b2dd28073c401b6"}
+      ]
+    },
+    {
+      "K": 16, "S": 32, "final_block_bytes": 32, "message_bytes": 512, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b3356485700020000000000002000000000000000",
+      "message_digest64_hex": "0x47b99a3616d3c205",
+      "repairs": [
+        {"packet_id": 16, "hex": "a8c379dc2752aade9dddc0b5e82582f0418f55e92198beea27620ceb6685d1c3"},
+        {"packet_id": 17, "hex": "6b95766ffea3c59f2bc59dddd4ea8587b1c0d4e16422a88b71bc4d920955704c"},
+        {"packet_id": 115, "hex": "a47ac864b881e4f77766807dbd0fafcdc199397a1ce617cc140294b848bf7bfc"}
+      ]
+    },
+    {
+      "K": 32, "S": 33, "final_block_bytes": 29, "message_bytes": 1052, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b335648571c040000000000002100000000000000",
+      "message_digest64_hex": "0x3280bebe1db55adf",
+      "repairs": [
+        {"packet_id": 32, "hex": "6f12045179fd2461eb345fd2a68db64ad7a2de68e15930a30b8cd4da6136a94498"},
+        {"packet_id": 33, "hex": "a11ccebd541fc78dc974dd7d09ac22b615c80da39c2e05987e5cd652cba22c10ad"},
+        {"packet_id": 131, "hex": "74f4eba4251bf501528ab6f0ff10702cc363dda536c37727d50a2ddfd92c73930e"}
+      ]
+    },
+    {
+      "K": 63, "S": 64, "final_block_bytes": 64, "message_bytes": 4032, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b33564857c00f0000000000004000000000000000",
+      "message_digest64_hex": "0x706b116caa9cc7f5",
+      "repairs": [
+        {"packet_id": 63, "hex": "0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09"},
+        {"packet_id": 64, "hex": "eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1"},
+        {"packet_id": 162, "hex": "3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82"}
+      ]
+    },
+    {
+      "K": 64, "S": 64, "final_block_bytes": 61, "message_bytes": 4093, "seed": 0,
+      "descriptor_32b_hex": "57485633010000003130304b33564857fd0f0000000000004000000000000000",
+      "message_digest64_hex": "0x0208a09b92cac605",
+      "repairs": [
+        {"packet_id": 64, "hex": "29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb"},
+        {"packet_id": 65, "hex": "06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3"},
+        {"packet_id": 163, "hex": "ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c"}
+      ]
+    }
+  ],
+  "mined_decode_recovery_witnesses": [
+    {
+      "class": "class1_peel_rank_deficiency",
+      "note": "K=3 sparse binary peel rank deficiency",
+      "K": 3, "seed": 3272780956, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0x7d11bb7eaefb08b6",
+      "packet_ids": [1045694, 1045695, 1045696, 1045697]
+    },
+    {
+      "class": "class1_peel_rank_deficiency",
+      "note": "K=4 sparse binary peel rank deficiency",
+      "K": 4, "seed": 4164219045, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0x8071547e170b3b5b",
+      "packet_ids": [130661, 130662, 130663, 130664, 130665]
+    },
+    {
+      "class": "class1_peel_rank_deficiency",
+      "note": "K=16 sparse binary peel rank deficiency",
+      "K": 16, "seed": 3862437505, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0x57d4924c0306c864",
+      "packet_ids": [419989, 419990, 419991, 419992, 419993, 419994, 419995, 419996, 419997, 419998, 419999, 420000, 420001, 420002, 420003, 420004, 420005]
+    },
+    {
+      "class": "class1_peel_rank_deficiency",
+      "note": "K=64 sparse binary peel rank deficiency",
+      "K": 64, "seed": 3093627173, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0x64001cc9ae3d3233",
+      "packet_ids": [903377, 903378, 903379, 903380, 903381, 903382, 903383, 903384, 903385, 903386, 903387, 903388, 903389, 903390, 903391, 903392, 903393, 903394, 903395, 903396, 903397, 903398, 903399, 903400, 903401, 903402, 903403, 903404, 903405, 903406, 903407, 903408, 903409, 903410, 903411, 903412, 903413, 903414, 903415, 903416, 903417, 903418, 903419, 903420, 903421, 903422, 903423, 903424, 903425, 903426, 903427, 903428, 903429, 903430, 903431, 903432, 903433, 903434, 903435, 903436, 903437, 903438, 903439, 903440, 903441]
+    },
+    {
+      "class": "class1_peel_rank_deficiency",
+      "note": "K=256 sparse binary peel rank deficiency",
+      "K": 256, "seed": 1498787, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0xacc07593c711f175",
+      "packet_ids": [256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512]
+    },
+    {
+      "class": "class2_singular_pencil_32x32",
+      "note": "K=63 full binary rank 95 with singular 32x32 pencil det(A+theta*B)==0 -> overdetermined K+1 recovery",
+      "K": 63, "seed": 3285203941, "extra_packets_to_solve": 1,
+      "s31_packets_digest64_hex": "0x921a360071564ea2",
+      "packet_ids": [183726, 183727, 183728, 183729, 183730, 183731, 183732, 183733, 183734, 183735, 183736, 183737, 183738, 183739, 183740, 183741, 183742, 183743, 183744, 183745, 183746, 183747, 183748, 183749, 183750, 183751, 183752, 183753, 183754, 183755, 183756, 183757, 183758, 183759, 183760, 183761, 183762, 183763, 183764, 183765, 183766, 183767, 183768, 183769, 183770, 183771, 183772, 183773, 183774, 183775, 183776, 183777, 183778, 183779, 183780, 183781, 183782, 183783, 183784, 183785, 183786, 183787, 183788, 183789]
+    },
+    {
+      "class": "class3_double_needmore_k_plus_2",
+      "note": "K=4 seed=0 double NeedMore -> K+2 recovery",
+      "K": 4, "seed": 0, "extra_packets_to_solve": 2,
+      "s31_packets_digest64_hex": "0x7e2777d2ada3398b",
+      "packet_ids": [3053, 4122, 9352, 4, 10211, 5]
+    },
+    {
+      "class": "class3_double_needmore_k_plus_2",
+      "note": "K=16 seed=0 double NeedMore -> K+2 recovery",
+      "K": 16, "seed": 0, "extra_packets_to_solve": 2,
+      "s31_packets_digest64_hex": "0x3568f9cde8b3608f",
+      "packet_ids": [11306, 14432, 3465, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 25166, 29]
+    },
+    {
+      "class": "class3_double_needmore_k_plus_2",
+      "note": "K=64 seed=0 double NeedMore -> K+2 recovery",
+      "K": 64, "seed": 0, "extra_packets_to_solve": 2,
+      "s31_packets_digest64_hex": "0x389bbed4f5a60512",
+      "packet_ids": [69719, 159942, 141903, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 187969, 125]
+    }
+  ],
+  "mined_encoder_bad_seed_witnesses": [
+    {"class": "class4_encoder_bad_seed_retry", "K": 16, "bad_seed": 5451127, "expected_bad_result": "WirehairV3_BadSeed", "retry_seed": 5451128, "expected_retry_result": "WirehairV3_Success"},
+    {"class": "class4_encoder_bad_seed_retry", "K": 64, "bad_seed": 673917, "expected_bad_result": "WirehairV3_BadSeed", "retry_seed": 673918, "expected_retry_result": "WirehairV3_Success"}
+  ]
+}

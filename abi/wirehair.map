@@ -77,6 +77,10 @@ WIREHAIR_3.0 {
         wirehair_v3_encoder_emit_repair_batch;
         wirehair_v3_encoder_encode_block;
         wirehair_v3_encoder_init;
+        wirehair_v3_encoder_init_with_plan;
         wirehair_v3_encoder_requirements;
+        wirehair_v3_encoder_requirements_with_plan;
+        wirehair_v3_plan_init;
+        wirehair_v3_plan_requirements;
         wirehair_v3_result_string;
 } WIREHAIR_2.0;

@@ -147,11 +147,10 @@ Multiplying row $`j`$ by $`\theta^j`$ and XORing all $`L`$ rows cancels every in
 
 ## 3.5 Step 4: Compile-Time Batch Inversion & Per-Strip Execution
 
-Because $`\deg p_i = L_i \le 48 \lt 64`$, $`p_i(\theta) \in \mathbb{F}_{2^{64}}`$ is directly the 64-bit mask `(1ULL << L_i) | chain_self_mask` (zero modular reduction). Computing $`p_0(\theta)^{-1}, \dots, p_{c-1}(\theta)^{-1}`$ once during compilation dispatches across three branches:
+Because $`\deg p_i = L_i \le 48 \lt 64`$, $`p_i(\theta) \in \mathbb{F}_{2^{64}}`$ is directly the 64-bit mask `(1ULL << L_i) | chain_self_mask` (zero modular reduction). Computing $`p_0(\theta)^{-1}, \dots, p_{c-1}(\theta)^{-1}`$ once during compilation dispatches cleanly across two cases:
 
 - **$`m_c = 0`$:** No field inversion required (pure singular-$`B'`$ deflation solved the entire pencil).
-- **$`1 \le m_c \le 32`$:** One extended binary polynomial GCD inversion in $`\mathbb{F}_{2^{64}}`$, plus $`3(c - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
-- **$`33 \le m_c \le 48`$:** One **Itoh–Tsujii addition-chain inversion** ([Itoh & Tsujii, 1988](#ref-itoh1988)) (`63` squarings + `9` multiplies computing $`a^{2^{64} - 2}`$), plus $`3(c - 1)`$ Montgomery batch multiplies.
+- **$`1 \le m_c \le 48`$:** One **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across all core sizes up to $`48`$, plus $`3(c - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
 
 At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
 
@@ -163,14 +162,14 @@ At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
 ### Corollary 3.3 (Exact Chain Statistics & Per-Strip Arithmetic Cost)
 
 - **Chain count distribution:** Deterministically $`0 \le c \le m_c \le f \le h \le 48`$ (worst case $`c = m_c`$ when $`T = 0`$). For a uniform random binary transition matrix $`T \in \mathbb{F}_2^{m_c \times m_c}`$ ($`m_c \in \{32, 48\}`$), the cyclic chain count satisfies exact mean **$`\mathbb{E}[c] = 2.0000`$** and **$`\mathbb{P}[c \le 3] = 96.13\%`$**.
-- **Algebraic vs. per-ISA multiply cost:** Each 64-byte strip performs **$`c`$ vector-scalar products** (`8c` lane products over $`\mathbb{F}_{2^{64}}`$). Hardware realization varies by ISA ([Ch. 4, Sec. 4.5](04-unpadded-tail-and-parallel.md)): `AVX-512+GFNI` executes `2` wide `VPCLMULQDQ` instructions for chain `0` and `0`-`VPCLMUL` `VGF2P8AFFINEQB` linear maps for secondary chains (`4` cached, remainder built in registers); `AVX-512`, `AVX2+GFNI`, `AVX2`, and `SSSE3` execute `8` 128-bit `PCLMULQDQ` instructions per strip multiply; baseline `ARMv8.0-A` NEON executes `57` byte-sliced Karatsuba `VMULL.P8` instructions per strip multiply.
+- **Algebraic vs. per-ISA multiply cost:** Each 64-byte strip performs **$`c`$ vector-scalar products** (`8c` lane products over $`\mathbb{F}_{2^{64}}`$). Hardware realization varies by ISA ([Ch. 4, Sec. 4.5](04-unpadded-tail-and-parallel.md)): `AVX-512+GFNI` executes `2` wide `VPCLMULQDQ` instructions for chain `0` and `0`-`VPCLMUL` `VGF2P8AFFINEQB` linear maps for secondary chains (`4` cached, remainder built in registers); `AVX-512`, `AVX2+GFNI`, `AVX2`, and `SSSE3` execute `8` 128-bit `PCLMULQDQ` instructions per strip multiply; runtime-gated `ARMv8+Crypto` `NEON_PMULL` executes `8` 64-bit `PMULL.1Q` (`vmull_p64`) carry-less multiplies with lazy `0x1B` reduction; baseline `ARMv8.0-A` `NEON` executes `57` byte-sliced Karatsuba `VMULL.P8` instructions per strip multiply.
 - **Logical `xtime` shift counts:** Compiled core + deflation replay uses $`2(m_c - c) + b \le 2(h - 1) \le 94`$ logical 1-bit shifts (`b <= nu` steps with `rec_upper_B != 0`; `AVX-512+GFNI` further pairs consecutive shifts into $`\theta^2`$ steps). Including the $`h`$ heavy-RHS shifts and up to $`h`$ residual-verification shifts (Section 3.6), a full strip pass performs at most $`190`$ logical `xtime`s at $`h = 48`$ (plus a read-only prevalidation pass when overdetermined). The Krylov working state is compact (`48 x 64 B = 3 KiB` per strip).
 
 ---
 
 ## 3.6 Full $`h`$-Row Residual Verification
 
-Whenever the system is overdetermined ($`f \lt h`$ or $`q_{\mathrm{chk}} \gt 0`$), solving the square $`m_c \times m_c`$ core yields the unique candidate $`D_{\mathrm{free}}`$, which is checked against all $`h`$ original rows:
+When $`f = h`$, $`q_{\mathrm{chk}} = 0`$, and $`m_c + \nu = h`$, the $`h \times h`$ pencil $`A_h \oplus \theta B_h`$ is a proven nonsingular linear bijection over $`\mathbb{F}_{2^{64}}`$, so `orig_A`/`orig_B` panels and residual verification are skipped completely (`2 * 36` active LUT cells instead of `4 * 36`). Whenever $`m_c + \nu \lt h`$ or the system is overdetermined ($`f \lt h`$ or $`q_{\mathrm{chk}} \gt 0`$), solving the square $`m_c \times m_c`$ core yields the unique candidate $`D_{\mathrm{free}}`$, which is checked against all $`h`$ original rows:
 
 ```math
 \Delta_r = \mathrm{rhs}_r \;\oplus\; \bigoplus_{j : A_f[r, j] = 1} D_{\mathrm{free}}[j] \;\oplus\; \theta \Bigl(\bigoplus_{j : B_f[r, j] = 1} D_{\mathrm{free}}[j]\Bigr) \qquad (0 \le r \lt h).
@@ -185,6 +184,5 @@ If any strip or tail lane exhibits $`\Delta_r \neq 0`$, the read-only prevalidat
 - <a id="ref-wiedemann1986"></a>D. H. Wiedemann, "Solving Sparse Linear Equations over Finite Fields," *IEEE Transactions on Information Theory*, 32(1):54–62, Jan. 1986.
 - <a id="ref-coppersmith1994"></a>D. Coppersmith, "Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm," *Mathematics of Computation*, 62(205):333–350, Jan. 1994.
 - <a id="ref-montgomery1987"></a>P. L. Montgomery, "Speeding the Pollard and Elliptic Curve Methods of Factorization," *Mathematics of Computation*, 48(177):243–264, Jan. 1987.
-- <a id="ref-itoh1988"></a>T. Itoh and S. Tsujii, "A Fast Algorithm for Computing Multiplicative Inverses in GF(2^m) Using Normal Bases," *Information and Computation*, 78(3):171–177, 1988.
 - <a id="ref-gantmacher1959"></a>F. R. Gantmacher, *The Theory of Matrices*, Vol. 2, Ch. XII ("Singular Pencils of Matrices"), Chelsea Publishing, 1959.
 - <a id="ref-lidlniederreiter"></a>R. Lidl and H. Niederreiter, *Finite Fields*, 2nd ed., Cambridge University Press, 1997.

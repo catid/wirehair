@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for Wirehair V3 (WIREHAIR_3.0, 20 C99 exports)."""
+"""Low-level ctypes bindings for Wirehair V3 (WIREHAIR_3.0, 24 C99 exports)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ WIREHAIR_V3_MAX_BLOCK_BYTES = 64 * 1024 * 1024
 WIREHAIR_V3_MIN_BLOCKS = 2
 WIREHAIR_V3_MAX_BLOCKS = 262_144
 WIREHAIR_V3_MAX_WORKERS = 63
-WIREHAIR_V3_PROFILE_STANDARD_2026_12 = 0x5748563332303236
-WIREHAIR_V3_PROFILE_DEFAULT = WIREHAIR_V3_PROFILE_STANDARD_2026_12
+WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2 = 0x574856334B303031
+WIREHAIR_V3_PROFILE_STANDARD_2026_12 = WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
+WIREHAIR_V3_PROFILE_DEFAULT = WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
 
 _IS_ILP32 = ctypes.sizeof(ctypes.c_void_p) == 4
 
@@ -79,6 +80,28 @@ else:
         ]
 
 
+class WirehairV3PlanOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_bytes", ctypes.c_uint32),
+        ("options_version", ctypes.c_uint32),
+        ("isa_override", ctypes.c_int32),
+        ("prefix_repair_cache", ctypes.c_uint32),
+        ("exec", WirehairV3Exec),
+        ("reserved", ctypes.c_uint64),
+    ]
+
+
+class WirehairV3PlanRequirements(ctypes.Structure):
+    _fields_ = [
+        ("arena_bytes", ctypes.c_uint64),
+        ("profile_id", ctypes.c_uint64),
+        ("block_count", ctypes.c_uint32),
+        ("seed", ctypes.c_uint32),
+        ("arena_alignment", ctypes.c_uint32),
+        ("regime", ctypes.c_int32),
+    ]
+
+
 class WirehairV3Requirements(ctypes.Structure):
     _fields_ = [
         ("arena_bytes", ctypes.c_uint64),
@@ -96,6 +119,8 @@ class WirehairV3Requirements(ctypes.Structure):
 assert ctypes.sizeof(WirehairV3Descriptor) == 32
 assert ctypes.sizeof(WirehairV3Requirements) == 40
 assert ctypes.sizeof(WirehairV3Exec) == 2 * ctypes.sizeof(ctypes.c_void_p) + 8
+assert ctypes.sizeof(WirehairV3PlanOptions) == 24 + ctypes.sizeof(WirehairV3Exec)
+assert ctypes.sizeof(WirehairV3PlanRequirements) == 32
 assert ctypes.sizeof(WirehairV3EncoderOptions) == 24 + ctypes.sizeof(WirehairV3Exec)
 assert ctypes.sizeof(WirehairV3DecoderOptions) == 40 + ctypes.sizeof(WirehairV3Exec)
 assert WirehairV3DecoderOptions.external_output_bytes.offset == 24
@@ -165,6 +190,46 @@ def load_library() -> ctypes.CDLL:
         ctypes.POINTER(WirehairV3Descriptor),
     ]
     lib.wirehair_v3_descriptor_validate.restype = c_i32
+
+    # Reusable Per-K Encoder Plan API
+    lib.wirehair_v3_plan_requirements.argtypes = [
+        c_u64,
+        c_u32,
+        c_u32,
+        ctypes.POINTER(WirehairV3PlanOptions),
+        ctypes.POINTER(WirehairV3PlanRequirements),
+    ]
+    lib.wirehair_v3_plan_requirements.restype = c_i32
+
+    lib.wirehair_v3_plan_init.argtypes = [
+        c_u64,
+        c_u32,
+        c_u32,
+        ctypes.POINTER(WirehairV3PlanOptions),
+        c_vp,
+        c_sz,
+        ctypes.POINTER(c_vp),
+    ]
+    lib.wirehair_v3_plan_init.restype = c_i32
+
+    lib.wirehair_v3_encoder_requirements_with_plan.argtypes = [
+        c_vp,
+        ctypes.POINTER(WirehairV3Descriptor),
+        ctypes.POINTER(WirehairV3EncoderOptions),
+        ctypes.POINTER(WirehairV3Requirements),
+    ]
+    lib.wirehair_v3_encoder_requirements_with_plan.restype = c_i32
+
+    lib.wirehair_v3_encoder_init_with_plan.argtypes = [
+        c_vp,
+        ctypes.POINTER(WirehairV3Descriptor),
+        c_vp,
+        ctypes.POINTER(WirehairV3EncoderOptions),
+        c_vp,
+        c_sz,
+        ctypes.POINTER(c_vp),
+    ]
+    lib.wirehair_v3_encoder_init_with_plan.restype = c_i32
 
     # 6-12: Encoder API
     lib.wirehair_v3_encoder_requirements.argtypes = [

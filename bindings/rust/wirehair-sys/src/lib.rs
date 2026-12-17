@@ -1,4 +1,4 @@
-//! Raw C99 FFI bindings for Wirehair V3 (`WIREHAIR_3.0`, 20 exported symbols).
+//! Raw C99 FFI bindings for Wirehair V3 (`WIREHAIR_3.0`, 24 exported symbols).
 //!
 //! Matches `include/wirehair/wirehair_v3.h` exactly on both LP64 and ILP32 targets.
 
@@ -18,8 +18,9 @@ pub const WIREHAIR_V3_MIN_BLOCKS: u32 = 2;
 pub const WIREHAIR_V3_MAX_BLOCKS: u32 = 262_144;
 pub const WIREHAIR_V3_MAX_WORKERS: u32 = 63;
 
-pub const WIREHAIR_V3_PROFILE_STANDARD_2026_12: u64 = 0x5748_5633_3230_3236;
-pub const WIREHAIR_V3_PROFILE_DEFAULT: u64 = WIREHAIR_V3_PROFILE_STANDARD_2026_12;
+pub const WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2: u64 = 0x5748_5633_4B30_3031;
+pub const WIREHAIR_V3_PROFILE_STANDARD_2026_12: u64 = WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2;
+pub const WIREHAIR_V3_PROFILE_DEFAULT: u64 = WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2;
 
 /// Fixed-width 32-bit result enum (`WirehairV3Result`).
 pub type WirehairV3Result = i32;
@@ -58,6 +59,13 @@ pub const WirehairV3Isa_AVX2_GFNI: WirehairV3IsaOverride = 4;
 pub const WirehairV3Isa_AVX512: WirehairV3IsaOverride = 5;
 pub const WirehairV3Isa_AVX512_GFNI: WirehairV3IsaOverride = 6;
 pub const WirehairV3Isa_NEON: WirehairV3IsaOverride = 7;
+pub const WirehairV3Isa_NEON_PMULL: WirehairV3IsaOverride = 8;
+
+/// Opaque immutable precompiled Wirehair V3 encoder plan handle.
+#[repr(C)]
+pub struct WirehairV3EncoderPlan {
+    _private: [u8; 0],
+}
 
 /// Opaque Wirehair V3 encoder handle.
 #[repr(C)]
@@ -181,6 +189,48 @@ pub struct WirehairV3Requirements {
 }
 
 // Compile-time ABI layout assertions matching include/wirehair/wirehair_v3.h.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct WirehairV3PlanOptions {
+    pub struct_bytes: u32,
+    pub options_version: u32,
+    pub isa_override: WirehairV3IsaOverride,
+    pub prefix_repair_cache: u32,
+    pub exec: WirehairV3Exec,
+    pub reserved: u64,
+}
+
+impl Default for WirehairV3PlanOptions {
+    fn default() -> Self {
+        Self {
+            struct_bytes: core::mem::size_of::<Self>() as u32,
+            options_version: WIREHAIR_V3_API_VERSION,
+            isa_override: WirehairV3Isa_Auto,
+            prefix_repair_cache: 0,
+            exec: WirehairV3Exec::default(),
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WirehairV3PlanRequirements {
+    pub arena_bytes: u64,
+    pub profile_id: u64,
+    pub block_count: u32,
+    pub seed: u32,
+    pub arena_alignment: u32,
+    pub regime: WirehairV3Regime,
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<WirehairV3PlanOptions>()
+            == 24 + core::mem::size_of::<WirehairV3Exec>()
+    );
+    assert!(core::mem::size_of::<WirehairV3PlanRequirements>() == 32);
+};
 const _: () = {
     assert!(core::mem::size_of::<WirehairV3Result>() == 4);
     assert!(core::mem::size_of::<WirehairV3Regime>() == 4);
@@ -229,6 +279,42 @@ extern "C" {
         bytes: *const c_void,
         byte_len: usize,
         desc_out: *mut WirehairV3Descriptor,
+    ) -> WirehairV3Result;
+
+    // Reusable Per-K Encoder Plan API
+    pub fn wirehair_v3_plan_requirements(
+        profile_id: u64,
+        block_count: u32,
+        seed: u32,
+        options: *const WirehairV3PlanOptions,
+        req_out: *mut WirehairV3PlanRequirements,
+    ) -> WirehairV3Result;
+
+    pub fn wirehair_v3_plan_init(
+        profile_id: u64,
+        block_count: u32,
+        seed: u32,
+        options: *const WirehairV3PlanOptions,
+        plan_arena: *mut c_void,
+        plan_arena_bytes: usize,
+        plan_out: *mut *mut WirehairV3EncoderPlan,
+    ) -> WirehairV3Result;
+
+    pub fn wirehair_v3_encoder_requirements_with_plan(
+        plan: *const WirehairV3EncoderPlan,
+        desc: *const WirehairV3Descriptor,
+        options: *const WirehairV3EncoderOptions,
+        req_out: *mut WirehairV3Requirements,
+    ) -> WirehairV3Result;
+
+    pub fn wirehair_v3_encoder_init_with_plan(
+        plan: *const WirehairV3EncoderPlan,
+        desc: *const WirehairV3Descriptor,
+        message: *const c_void,
+        options: *const WirehairV3EncoderOptions,
+        arena: *mut c_void,
+        arena_bytes: usize,
+        encoder_out: *mut *mut WirehairV3Encoder,
     ) -> WirehairV3Result;
 
     // 6-12: Encoder API

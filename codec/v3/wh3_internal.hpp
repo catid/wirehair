@@ -15,11 +15,15 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
 #include <type_traits>
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "Wirehair V3 requires lock-free std::atomic<uint32_t>");
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC)
 #include <intrin.h>
@@ -194,18 +198,13 @@ inline constexpr uint32_t WH3_PH_ALL          = (1u << WH3_PH_COUNT) - 1u;
 inline constexpr uint32_t WH3_PH_PRE_EXEC     = WH3_PH_FSM_PERSIST | WH3_PH_FSM_HASH | WH3_PH_SOLVE_COMP;
 
 struct Wh3LayoutPlanner {
-    struct AuditRecord {
-        size_t   off;
-        size_t   len;
-        uint32_t mask;
-    };
-
-    uint8_t*    base       = nullptr;
-    size_t      cap        = 0u;
-    size_t      peak_bytes = 0u;
-    bool        ok         = true;
-    uint32_t    rec_count  = 0u;
-    AuditRecord recs[64]{};
+    uint8_t* base                    = nullptr;
+    size_t   cap                     = 0u;
+    size_t   peak_bytes              = 0u;
+    size_t   phase_end[WH3_PH_COUNT] = {};
+    bool     ok                      = true;
+    bool     overflow                = false;
+    bool     too_small               = false;
 
     WH3_ALWAYS_INLINE explicit Wh3LayoutPlanner(uint8_t* arena_base = nullptr, size_t arena_cap = 0u) noexcept
         : base(arena_base), cap(arena_cap) {}
@@ -220,7 +219,7 @@ struct Wh3LayoutPlanner {
         return true;
     }
 
-    bool finalize(size_t& out_aligned_bytes) const noexcept;
+    bool finalize(size_t& out_aligned_bytes) noexcept;
 };
 
 // ============================================================================
@@ -414,6 +413,12 @@ static inline bool wh3_use_u32_indices(const Wh3PcParams& pm, uint32_t max_extra
 
 uint64_t wh3_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t msg_le) noexcept;
 
+void wh3_derive_prf_keys_konly(uint64_t profile_id,
+                               uint32_t seed,
+                               uint32_t k,
+                               const Wh3KernelTable& kt,
+                               Wh3PrfKeys* out) noexcept;
+
 void wh3_derive_prf_keys(const WirehairV3Descriptor& desc,
                          uint32_t k,
                          const Wh3KernelTable& kt,
@@ -479,42 +484,77 @@ bool wh3_build_precode_and_tags_u32(const Wh3PcParams& pm,
 // Encoder & Decoder Handles + Pure-Binary BLOCK_PC Engine Entry Points
 // ============================================================================
 
+inline constexpr uint32_t WH3_PLAN_MAGIC    = 0x57483350u; // "WH3P"
 inline constexpr uint32_t WH3_ENCODER_MAGIC = 0x57483345u; // "WH3E"
 inline constexpr uint32_t WH3_DECODER_MAGIC = 0x57483344u; // "WH3D"
+inline constexpr uint32_t WH3_DIRECT_W_MAX_K = 32u;
+
+// Immutable payload-independent precompiled encoder plan (`WIREHAIR_3.0` P-01 + P-02).
+// Every field and arena slice inside `[arena_base, arena_base + arena_cap)` is written strictly
+// during `wirehair_v3_plan_init` and is 100% read-only thereafter (safe in PROT_READ mmap).
+struct Wh3EncoderPlanBase {
+    uint32_t              magic;
+    WirehairV3Regime      regime;
+    uint64_t              profile_id;
+    uint32_t              K;
+    uint32_t              seed;
+    uint32_t              isa_override;
+    uint32_t              prefix_supp_count;
+    bool                  use_u32;
+    bool                  has_composed_panels;
+    bool                  has_direct_w;
+    uint8_t               pad0;
+    const Wh3KernelTable* kernels;
+    Wh3EmitDirectWFn      direct_w_fn;
+    uint8_t*              arena_base;
+    size_t                arena_cap;
+    Wh3PcParams           pm;
+    Wh3PrfKeys            keys;
+    const void*           compiled_plan; // immutable CompiledSystemT<uint16_t or uint32_t>*
+    const void*           prefix_supp;   // immutable [prefix_supp_count][max_supp_deg] ColIdx
+    const uint64_t*       direct_w;      // immutable [n * K] GF(2^64) matrix when has_direct_w
+    uint8_t*              plan_ws;       // compile scratch & persistent compiled_plan slice
+    size_t                plan_ws_bytes;
+};
 
 struct Wh3EncoderBase {
-    uint32_t               magic;
-    WirehairV3Regime       regime;
-    WirehairV3Descriptor   desc;
-    uint32_t               K;
-    uint32_t               block_bytes;
-    uint32_t               final_block_bytes;
-    uint32_t               num_u64_lanes;
-    uint32_t               num_strips_64;
-    uint32_t               tail_bytes;
-    bool                   use_u32;
-    bool                   encoded_ready;
-    uint8_t                pad0[2];
-    WirehairV3SourcePolicy source_policy;
-    WirehairV3Exec         exec;
-    const Wh3KernelTable*  kernels;
-    const uint8_t*         borrowed_msg;
-    uint8_t*               arena_base;
-    size_t                 arena_cap;
-    Wh3PcParams            pm;
-    Wh3PrfKeys             keys;
+    uint32_t                  magic;
+    WirehairV3Regime          regime;
+    WirehairV3Descriptor      desc;
+    uint32_t                  K;
+    uint32_t                  block_bytes;
+    uint32_t                  final_block_bytes;
+    uint32_t                  num_u64_lanes;
+    uint32_t                  num_strips_64;
+    uint32_t                  tail_bytes;
+    bool                      use_u32;
+    bool                      encoded_ready;
+    bool                      use_direct_w;
+    uint8_t                   pad0;
+    WirehairV3SourcePolicy    source_policy;
+    WirehairV3Exec            exec;
+    const Wh3KernelTable*     kernels;
+    Wh3EmitDirectWFn          direct_w_fn;
+    const Wh3EncoderPlanBase* ext_plan;
+    const uint8_t*            borrowed_msg;
+    uint8_t*                  owned_msg;     // [K * block_bytes] for Direct-W OwnedCopy / post-detach BorrowedImmutable
+    const uint8_t**           src_ptrs;      // [K] persistent source pointer array for plan-backed encoders
+    uint8_t*                  arena_base;
+    size_t                    arena_cap;
+    Wh3PcParams               pm;
+    Wh3PrfKeys                keys;
 
-    // Arena slices allocated by compute_encoder_arena_layout:
-    uint8_t*               d_table_64;       // [num_strips_64][n][64 B] strip-major reindexed D
-    Wh3U128*               d_tail;           // [n] optional S-TAIL lane when tail_bytes > 0
-    uint8_t*               padded_last_blk;  // [block_bytes] when final_block_bytes < block_bytes
-    uint8_t*               plan_ws;          // compiled SymbolicEncoderPlan + strip worker scratch
-    size_t                 plan_ws_bytes;
-    void*                  compiled_plan;    // Wh3CompiledSystemT<uint16_t or uint32_t>*
-    uint8_t*               exec_scratch;     // W_eff worker scratch slices for encode_block()
-    size_t                 exec_scratch_per_worker;
-    uint32_t               max_strip_workers;
-    mutable uint32_t       emit_scratch_claim;
+    // Arena slices allocated by compute_encoder_arena_layout(_with_plan):
+    uint8_t*                  d_table_64;       // [num_strips_64][n][64 B] strip-major reindexed D
+    Wh3U128*                  d_tail;           // [n] optional S-TAIL lane when tail_bytes > 0
+    uint8_t*                  padded_last_blk;  // [block_bytes] when final_block_bytes < block_bytes
+    uint8_t*                  plan_ws;          // compiled SymbolicEncoderPlan + strip worker scratch (standalone only)
+    size_t                    plan_ws_bytes;
+    const void*               compiled_plan;    // CompiledSystemT<uint16_t or uint32_t>*
+    uint8_t*                  exec_scratch;     // W_eff worker scratch slices for encode_block()
+    size_t                    exec_scratch_per_worker;
+    uint32_t                  max_strip_workers;
+    mutable std::atomic<uint32_t> emit_scratch_claim;
 };
 
 struct Wh3DecoderBase {
@@ -646,6 +686,23 @@ struct Wh3DecoderBase {
 };
 
 // Solver layout & execution functions (wh3_pencil_solver.cpp)
+bool wh3_pc_plan_layout(const Wh3PcParams& pm,
+                        uint32_t max_workers,
+                        uint32_t prefix_repair_cache,
+                        Wh3LayoutPlanner& layout,
+                        Wh3EncoderPlanBase* plan) noexcept;
+
+WirehairV3Result wh3_pc_plan_compile(Wh3EncoderPlanBase* plan,
+                                     const WirehairV3Exec* opt_exec) noexcept;
+
+bool wh3_pc_encoder_layout_with_plan(const Wh3EncoderPlanBase& ext_plan,
+                                     uint32_t block_bytes,
+                                     uint32_t final_block_bytes,
+                                     WirehairV3SourcePolicy source_policy,
+                                     uint32_t max_workers,
+                                     Wh3LayoutPlanner& layout,
+                                     Wh3EncoderBase* enc) noexcept;
+
 bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
                            uint32_t block_bytes,
                            uint32_t final_block_bytes,

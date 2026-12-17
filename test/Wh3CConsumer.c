@@ -1,5 +1,5 @@
 /*
-    Strict C99 ABI Consumer Test for <wirehair/wirehair_v3.h> (All 20/20 WIREHAIR_3.0 Exports!)
+    Strict C99 ABI Consumer Test for <wirehair/wirehair_v3.h> (All 24/24 WIREHAIR_3.0 Exports!)
     Compiled with -std=c99 -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror
 */
 
@@ -67,6 +67,16 @@ WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 32u + 2u * sizeof(void*)
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3EncoderOptions) == WH3_C_ABI_ALIGNOF_PTR,    eopts_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, exec) == 16u,                    eopts_off_exec);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, reserved) == 24u + 2u * sizeof(void*), eopts_off_res);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanOptions) == 32u + 2u * sizeof(void*),          popts_size);
+WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanOptions) == WH3_C_ABI_ALIGNOF_PTR,       popts_align);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanOptions, exec) == 16u,                       popts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanOptions, reserved) == 24u + 2u * sizeof(void*), popts_off_res);
+
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanRequirements) == 32u,                          preq_size_32b);
+WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanRequirements) == WH3_C_ABI_ALIGNOF_U64, preq_align);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, block_count) == 16u,           preq_off_k);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, regime) == 28u,                preq_off_reg);
 
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 48u + 2u * sizeof(void*),       dopts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3DecoderOptions) == WH3_C_ABI_ALIGNOF_U64, dopts_align);
@@ -322,7 +332,98 @@ int main(void)
         goto cleanup;
     }
 
-    printf("Wh3CConsumer PASS (20/20 WIREHAIR_3.0 APIs verified, ISA=%s, K=%u, regime=%d)\n",
+    /* 21-24: plan_requirements, plan_init, encoder_requirements_with_plan, encoder_init_with_plan + NULL packet_bytes_out */
+    {
+        WirehairV3PlanOptions popts;
+        WirehairV3PlanRequirements preq;
+        WirehairV3Requirements pe_req;
+        WirehairV3Descriptor d16;
+        WirehairV3EncoderOptions eo16;
+        WirehairV3EncoderPlan* plan16 = NULL;
+        WirehairV3Encoder* enc_p = NULL;
+        WirehairV3Encoder* enc_u = NULL;
+        void* plan_raw = NULL;
+        void* pe_raw = NULL;
+        void* ue_raw = NULL;
+        void* plan_arena = NULL;
+        void* pe_arena = NULL;
+        void* ue_arena = NULL;
+        WirehairV3Requirements ue_req;
+        uint8_t msg16[16u * 64u];
+        uint8_t rp_plan[64u];
+        uint8_t rp_unc[64u];
+        uint8_t sys_null_len[64u];
+        size_t j = 0u;
+
+        for (j = 0u; j < sizeof(msg16); ++j) {
+            msg16[j] = (uint8_t)((j * 73u + 29u) & 0xFFu);
+        }
+        memset(&popts, 0, sizeof(popts));
+        popts.struct_bytes    = (uint32_t)sizeof(popts);
+        popts.options_version = WIREHAIR_V3_API_VERSION;
+        popts.isa_override    = WirehairV3Isa_Auto;
+
+        if (wirehair_v3_plan_requirements(0ULL, 16u, 0xCAFEu, &popts, &preq) != WirehairV3_Success ||
+            preq.profile_id != WIREHAIR_V3_PROFILE_DEFAULT ||
+            preq.block_count != 16u) {
+            fprintf(stderr, "plan_requirements failed\n");
+            goto plan_cleanup;
+        }
+        plan_arena = alloc_aligned64((size_t)preq.arena_bytes, &plan_raw);
+        if (!plan_arena ||
+            wirehair_v3_plan_init(0ULL, 16u, 0xCAFEu, &popts, plan_arena, (size_t)preq.arena_bytes, &plan16) != WirehairV3_Success) {
+            fprintf(stderr, "plan_init failed\n");
+            goto plan_cleanup;
+        }
+        if (wirehair_v3_descriptor_init(&d16, 0ULL, sizeof(msg16), 64u, 0xCAFEu) != WirehairV3_Success) {
+            fprintf(stderr, "d16 init failed\n");
+            goto plan_cleanup;
+        }
+        memset(&eo16, 0, sizeof(eo16));
+        eo16.struct_bytes    = (uint32_t)sizeof(eo16);
+        eo16.options_version = WIREHAIR_V3_API_VERSION;
+        eo16.source_policy   = WirehairV3Source_BorrowedImmutable;
+        eo16.isa_override    = WirehairV3Isa_Auto;
+
+        if (wirehair_v3_encoder_requirements_with_plan(plan16, &d16, &eo16, &pe_req) != WirehairV3_Success ||
+            wirehair_v3_encoder_requirements(&d16, &eo16, &ue_req) != WirehairV3_Success) {
+            fprintf(stderr, "encoder_requirements_with_plan failed\n");
+            goto plan_cleanup;
+        }
+        pe_arena = alloc_aligned64((size_t)pe_req.arena_bytes, &pe_raw);
+        ue_arena = alloc_aligned64((size_t)ue_req.arena_bytes, &ue_raw);
+        if (!pe_arena || !ue_arena ||
+            wirehair_v3_encoder_init_with_plan(plan16, &d16, msg16, &eo16, pe_arena, (size_t)pe_req.arena_bytes, &enc_p) != WirehairV3_Success ||
+            wirehair_v3_encoder_init(&d16, msg16, &eo16, ue_arena, (size_t)ue_req.arena_bytes, &enc_u) != WirehairV3_Success) {
+            fprintf(stderr, "encoder_init_with_plan failed\n");
+            goto plan_cleanup;
+        }
+        /* B-11: emit_packet with NULL packet_bytes_out */
+        if (wirehair_v3_encoder_emit_packet(enc_p, 0u, sys_null_len, sizeof(sys_null_len), NULL) != WirehairV3_Success ||
+            memcmp(sys_null_len, msg16, 64u) != 0) {
+            fprintf(stderr, "emit_packet(..., NULL) systematic mismatch\n");
+            goto plan_cleanup;
+        }
+        if (wirehair_v3_encoder_emit_packet(enc_p, 16u, rp_plan, sizeof(rp_plan), NULL) != WirehairV3_Success ||
+            wirehair_v3_encoder_emit_repair(enc_u, 16u, rp_unc, sizeof(rp_unc), NULL) != WirehairV3_Success ||
+            memcmp(rp_plan, rp_unc, 64u) != 0) {
+            fprintf(stderr, "Direct-W plan vs uncached repair mismatch\n");
+            goto plan_cleanup;
+        }
+        free(ue_raw);
+        free(pe_raw);
+        free(plan_raw);
+        goto all_ok;
+
+plan_cleanup:
+        free(ue_raw);
+        free(pe_raw);
+        free(plan_raw);
+        goto cleanup;
+    }
+
+all_ok:
+    printf("Wh3CConsumer PASS (24/24 WIREHAIR_3.0 APIs verified, ISA=%s, K=%u, regime=%d)\n",
            wirehair_v3_active_isa_name(WirehairV3Isa_Auto),
            enc_req.block_count,
            (int)enc_req.regime);

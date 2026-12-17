@@ -14,7 +14,7 @@ A rateless (fountain) erasure code transforms a message $`M`$ of $`B_{\mathrm{ms
 Following the precoded fountain paradigm of Raptor codes ([Shokrollahi, 2006](#ref-shokrollahi2006); [RFC 6330](#ref-rfc6330)), Wirehair V3 introduces an $`N`$-symbol intermediate vector $`D = (D_0, \dots, D_{N-1})^\top`$ of length
 
 ```math
-N = K + S_{\mathrm{LDPC}} + h, \qquad h \in \{24, 32, 48\},
+N = K + S_{\mathrm{LDPC}} + h, \qquad h \in \{32, 48\},
 ```
 
 split into $`a = N - p`$ **active columns** $`[0, a)`$ and $`p \in [20, 320]`$ **permanent-inactive hub columns** $`[a, N)`$. Encoding solves the systematic instance (packet IDs $`0, \dots, K - 1`$) for $`D`$, after which emitting any repair packet $`i \ge K`$ combines $`w \in \{5, 6\}`$ elements of $`D`$ using $`w - 1 \in \{4, 5\}`$ vector XORs:
@@ -35,11 +35,11 @@ where $`G_{\mathrm{rx}} \in \mathbb{F}_2^{M_{\mathrm{rx}} \times N}`$, $`H_{\mat
 
 ## 1.2 Domain-Separated SipHash-2-4 Key Schedule
 
-All graph edges derive deterministically from the canonical 32-byte little-endian `"WHV3"` descriptor $`(\mathrm{profile\_id}, B_{\mathrm{msg}}, S, \mathrm{seed})`$ and $`K = \lceil B_{\mathrm{msg}} / S \rceil`$ via SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)). Setting
+Under the certified `"WHV3K001"` profile (`0x574856334B303031`), all graph edges derive injectively from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ alone ($`K = \lceil B_{\mathrm{msg}} / S \rceil`$) via SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)). Setting
 
 ```math
-m_0 = \mathrm{profile\_id} \oplus \big(\mathrm{seed} \mid (K \cdot 2^{32})\big), \qquad
-m_1 = B_{\mathrm{msg}} \oplus \big(S \cdot \mathtt{0x9E3779B97F4A7C15} \bmod 2^{64}\big),
+m_0 = \mathrm{profile\_id}, \qquad
+m_1 = \mathrm{seed} \mid \big(K \cdot 2^{32}\big),
 ```
 
 a two-level key derivation evaluates 64-bit-word SipHash-2-4 on eight fixed 64-bit big-endian-ASCII integer constants (passed directly as `uint64_t` words, not byte-swapped ASCII strings):
@@ -50,7 +50,7 @@ a two-level key derivation evaluates 64-bit-word SipHash-2-4 on eight fixed 64-b
    - $`(k_{\mathrm{chk},0}, k_{\mathrm{chk},1})`$ at `0x57483343484B4B30` / `...31` (`"WH3CHKK0/1"`) — binary LDPC precode $`H_{\mathrm{LDPC}}`$;
    - $`(k_{\mathrm{tag},0}, k_{\mathrm{tag},1})`$ at `0x5748335441474B30` / `...31` (`"WH3TAGK0/1"`) — heavy-pencil buckets and tags.
 
-Because all subkeys depend deterministically on the 32-byte descriptor (including $`S`$), encoder and decoder generate bit-identical graphs across all CPU architectures, ISA backends, and thread counts with zero stored tables.
+Because $`(m_0, m_1)`$ maps $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ bijectively into $`\{0, 1\}^{128}`$ without mixing $`B_{\mathrm{msg}}`$ or $`S`$, one `PROT_READ`-immutable `WirehairV3EncoderPlan` compiled for $`(K, \mathrm{seed})`$ can encode arbitrary message and block sizes satisfying $`\lceil B_{\mathrm{msg}} / S \rceil = K`$, while encoder and decoder generate bit-identical graphs across all CPU architectures, ISA backends, and thread counts. (Callers carry `profile_id`, `message_bytes`, `block_bytes`, `seed`, and packet payloads inside an authenticated or integrity-checked transport frame.)
 
 ---
 
@@ -77,9 +77,10 @@ For any packet identifier $`i \in [0, 2^{32})`$, Wirehair V3 draws a sparse supp
 
 ## 1.4 Sparse Binary LDPC Precode $`H_{\mathrm{LDPC}}`$
 
-Each of the $`N`$ columns enters $`c_0`$ or $`c_0 + 1`$ distinct rows of $`H_{\mathrm{LDPC}} \in \mathbb{F}_2^{S_{\mathrm{LDPC}} \times N}`$, generated serially in production from one SipHash-2-4 counter stream (`chk_k0, chk_k1`) in two linear CSR passes (degree histogram + scatter):
+Each of the $`N`$ columns enters $`c_0`$ or $`c_0 + 1`$ distinct rows of $`H_{\mathrm{LDPC}} \in \mathbb{F}_2^{S_{\mathrm{LDPC}} \times N}`$, generated deterministically from one SipHash-2-4 counter stream (`chk_k0, chk_k1`) in two linear CSR passes (degree histogram + scatter; parallelized bit-identically across up to `8` workers when $`N \ge 16{,}384`$):
 
-- **Tiny & small blocks ($`K \le 128`$):** Column weight $`5`$ or $`6`$ (mean $`5.5`$), drawn via branchless 1-word Lehmer unranking (`6x10b + 1b`, bit 63 selecting weight `5` vs `6`). Maximum empty-row probability across all production bands is $`2.40 \times 10^{-7}`$ (at $`K = 64, N = 128, S_{\mathrm{LDPC}} = 40`$).
+- **Tiny blocks ($`K \le 63`$):** Column weight $`c_0`$ or $`c_0 + 1`$ with $`c_0 = 9`$ ($`K \le 32`$), $`c_0 = 7`$ ($`33 \le K \le 48`$), or $`c_0 = 6`$ ($`49 \le K \le 63`$), drawn via branchless 2-word Lehmer unranking (bit 63 of word 0 selecting weight $`c_0`$ vs $`c_0 + 1`$). Raising $`S_{\mathrm{LDPC}}`$ to $`26\text{..}38`$ and $`c_0`$ to $`6\text{..}9`$ keeps both LDPC empty-row and 3D bucket-scatter rank loss strictly sub-millionth down to $`K = 2`$.
+- **Small blocks ($`64 \le K \le 128`$):** Column weight $`5`$ or $`6`$ (mean $`5.5`$), drawn via branchless 1-word Lehmer unranking (`6x10b + 1b`, bit 63 selecting weight `5` vs `6`).
 - **Small-mid blocks ($`129 \le K \le 256`$):** Column weight $`4`$ or $`5`$ (mean $`4.5`$), drawn via branchless 1-word Lehmer unranking (`5x12b + 1b`).
 - **Medium and large blocks ($`K \ge 257`$):** Column weight $`2`$ or $`3`$:
   - For $`769 \le K \le 2{,}048`$, packed bit-fields of width `20/21/21` bits plus the top 2 bits select $`25\%`$ weight-3 / $`75\%`$ weight-2 (mean $`2.25`$).
@@ -89,7 +90,7 @@ Each of the $`N`$ columns enters $`c_0`$ or $`c_0 + 1`$ distinct rows of $`H_{\m
 
 ## 1.5 Three-Bucket Heavy Matrix-Pencil Construction
 
-To keep the $`h \in \{24, 32, 48\}`$ heavy check rows $`(A_{\mathrm{heavy}} \oplus \theta B_{\mathrm{heavy}}) D = 0`$ linear-time in $`N`$, Wirehair V3 picks per-axis bucket count $`m \in [17, 87]`$ satisfying **$`N \lt m^3`$** across every band (`3m <= 261` buckets) and draws $`2h`$-bit bucket tag pairs $`(a_b, b_b) \in \mathbb{F}_2^h \times \mathbb{F}_2^h`$ from the `tag_k0, tag_k1` stream (packed into one 64-bit word `a = w0 & h_mask`, `b = (w0 >> h) & h_mask` for $`h \in \{24, 32\}`$, or two 64-bit words holding `48b` of $`a_b`$ + `16b|32b` of $`b_b`$ for $`h = 48`$):
+To keep the $`h \in \{32, 48\}`$ heavy check rows $`(A_{\mathrm{heavy}} \oplus \theta B_{\mathrm{heavy}}) D = 0`$ linear-time in $`N`$, Wirehair V3 picks per-axis bucket count $`m \in [21, 87]`$ satisfying **$`N \lt m^3`$** across every band (`3m <= 261` buckets) and draws $`2h`$-bit bucket tag pairs $`(a_b, b_b) \in \mathbb{F}_2^h \times \mathbb{F}_2^h`$ from the `tag_k0, tag_k1` stream (packed into one 64-bit word `a = w0 & h_mask`, `b = (w0 >> h) & h_mask` for $`h = 32`$, or two 64-bit words holding `48b` of $`a_b`$ + `16b|32b` of $`b_b`$ for $`h = 48`$):
 
 - **Tiny graphs ($`N \le 200`$):** Draws uniform triples $`(x_j, y_j, z_j) \in \{0, \dots, m - 1\}^3`$ without replacement using an L1-resident open-addressed duplicate-rejection table.
 - **Medium & large graphs ($`N \gt 200`$):** Drives a full-period base-$`m`$ affine odometer $`\mathrm{state}_j = (\mathrm{state}_0 + j \cdot \Delta) \bmod m^3`$ with $`\Delta = d_x m^2 + d_y m + d_z`$, $`\gcd(d_z, m) = 1`$, extracts base-$`m`$ digits $`(u_0, v_0, w_0)`$, and applies a **Generalized Feistel modular-shear bijection** using three Fisher–Yates S-boxes $`\pi_0, \pi_1, \pi_2`$ on $`\{0, \dots, m - 1\}`$:
@@ -112,25 +113,25 @@ For $`N \gt 8{,}192`$, these **3 rounds** output $`(x_j, y_j, z_j) = (u_1, v_1, 
 
 ## 1.6 Verified 11-Band Parameter Schedule (`K = 2 .. 262,144`)
 
-Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 60{,}000`$, max $`N = 65{,}488`$, automatically promoted to 32-bit decoder indices if $`K + \mathrm{max\_extra\_repairs} + S_{\mathrm{LDPC}} \gt 65{,}533`$) and **`Pc32`** (32-bit internal indices, $`60{,}001 \le K \le 262{,}144`$, max $`N = 288{,}816`$). Below is the exact executable schedule across all $`262{,}143`$ values of $`K`$ ($`A_b(x)`$ rounds $`x`$ up to a multiple of $`b`$):
+Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 58{,}368`$, max $`N = 64{,}368`$, guaranteeing $`K + \mathrm{max\_extra\_repairs} + S_{\mathrm{LDPC}} \le 65{,}344 \le 65{,}533`$ across all $`\mathrm{max\_extra\_repairs} \le 1{,}024`$, and automatically promoting decoder indices to 32-bit if $`\mathrm{max\_extra\_repairs}`$ exceeds `65,533 - K - S`) and **`Pc32`** (32-bit internal indices, $`58{,}369 \le K \le 262{,}144`$, max $`N = 288{,}816`$). Below is the exact executable schedule across all $`262{,}143`$ values of $`K`$ ($`A_b(x)`$ rounds $`x`$ up to a multiple of $`b`$):
 
 | $`K`$ Range | $`h`$ | $`S_{\mathrm{LDPC}}`$ (Exact Formula) | Hub $`p`$ (Exact Formula) | $`m`$ | Wt / Bits | Classes ($`0 / 1 / 2`$) | $`t_0, t_1`$ (`/32`) |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: |
-| $`2\text{..}16`$ | $`48`$ | $`12\text{..}16`$ ($`\max(12, A_4(8 + \lceil K/2 \rceil))`$) | $`20\text{..}24`$ ($`\max(20, A_4(16 + \lceil K/2 \rceil))`$) | $`47`$ | $`6 / 20`$ | $`3+3 / 4+2 / 6+0`$ | $`10, 21`$ |
-| $`17\text{..}63`$ | $`48`$ | $`16\text{..}20`$ ($`20`$ if $`\le 40`$, $`60-K`$ if $`41..44`$, $`16`$ else) | $`28\text{..}36`$ ($`A_4(28 + \lfloor 8(K-16)/46 \rfloor)`$) | $`47`$ | $`6 / 20`$ | $`3+3 / 4+2 / 6+0`$ | $`10, 25`$ |
-| $`64\text{..}128`$ | $`24`$ | $`40`$ | $`24`$ ($`\le 68`$), $`28`$ ($`\le 96`$), $`32`$ ($`\gt 96`$) | $`17`$ | $`6 / 20`$ | $`3+3 / 4+2 / 6+0`$ | $`8, 22`$ |
+| $`2\text{..}16`$ | $`32`$ | $`26\text{..}38`$ ($`26 + 2(K-2)`$ if $`\le 8`$, else $`38`$) | $`20`$ ($`\le 8`$), $`24`$ ($`\gt 8`$) | $`21`$ | $`6 / 20`$ | $`4+2 / 5+1 / 6+0`$ | $`16, 29`$ ($`\le 8`$), $`13, 27`$ |
+| $`17\text{..}63`$ | $`32`$ | $`38\text{..}32`$ ($`38`$ if $`\le 57`$, else $`95 - K`$) | $`24`$ | $`21`$ | $`6 / 20`$ | $`4+2 / 5+1 / 6+0`$ | $`10, 24`$ |
+| $`64\text{..}128`$ | $`32`$ | $`32`$ | $`24`$ ($`\le 68`$), $`28`$ ($`\le 96`$), $`32`$ ($`\gt 96`$) | $`21`$ | $`6 / 20`$ | $`4+2 / 5+1 / 6+0`$ | $`9, 23`$ |
 | $`129\text{..}256`$ | $`32`$ | $`36`$ ($`\le 192`$), $`40`$ ($`\gt 192`$) | $`48`$ | $`29`$ | $`6 / 20`$ | $`2+4 / 3+3 / 6+0`$ | $`13, 23`$ |
 | $`257\text{..}512`$ | $`48`$ | $`36\text{..}48`$ ($`A_4(36 + \lfloor 12(K-256)/256 \rfloor)`$) | $`60\text{..}88`$ ($`A_4(60 + \lfloor 28(K-256)/256 \rfloor)`$) | $`31`$ | $`6 / 20`$ | $`2+4 / 3+3 / 6+0`$ | $`16, 24`$ |
 | $`513\text{..}1{,}024`$ | $`32`$ | $`64\text{..}72`$ ($`64`$ at $`513`$, $`A_4(64 + \lfloor 8(K-512)/512 \rfloor)`$) | $`80\text{..}88`$ ($`A_4(80 + \lfloor 8(K-512)/512 \rfloor)`$) | $`31`$ | $`6 / 20`$ | $`2+4 / 3+3 / 6+0`$ | $`16, 22`$ |
 | $`1{,}025\text{..}2{,}048`$ | $`32`$ | $`72\text{..}168`$ ($`A_4(72 + \lfloor 96(K-1024)/1024 \rfloor)`$) | $`128\text{..}176`$ ($`A_4(128 + \lfloor 48(K-1024)/1024 \rfloor)`$) | $`31`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`14, 21`$ |
 | $`2{,}049\text{..}4{,}096`$ | $`48`$ | $`200\text{..}392`$ ($`A_8(\lceil 96K/1024 \rceil) + 8\mathbf{1}_{K \gt 3840}`$) | $`184\text{..}224`$ ($`A_8(180 + \lfloor 44(K-2048)/2048 \rfloor)`$) | $`47`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
 | $`4{,}097\text{..}16{,}384`$ | $`32`$ | $`408\text{..}1{,}664`$ ($`A_8(408 + \lfloor 1256(K-4096)/12288 \rfloor)`$) | $`192\text{..}256`$ ($`A_8(192 + \lfloor 64(K-4096)/12288 \rfloor)`$) | $`47/55`$ ($`K \ge 6{,}145`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
-| $`16{,}385\text{..}60{,}000`$ | $`48`$ | $`1{,}696\text{..}6{,}048`$ ($`\min(A_{32}(\lceil 104K/1024 \rceil), 65440 - K)`$) | $`256`$ | $`80/87`$ ($`K \ge 32{,}769`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22/21`$ ($`K \ge 59{,}407`$) |
-| $`60{,}001\text{..}262{,}144`$ | $`48`$ | $`6{,}144\text{..}26{,}624`$ ($`A_{64}(\lceil 104K/1024 \rceil)`$) | $`256`$ ($`\le 131072`$), $`320`$ ($`\gt 131072`$) | $`87`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
+| $`16{,}385\text{..}58{,}368`$ | $`48`$ | $`1{,}696\text{..}5{,}952`$ ($`A_{32}(\lceil 104K/1024 \rceil)`$) | $`256`$ | $`80/87`$ ($`K \ge 32{,}769`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
+| $`58{,}369\text{..}262{,}144`$ | $`48`$ | $`5{,}952\text{..}26{,}624`$ ($`A_{64}(\lceil 104K/1024 \rceil)`$) | $`256`$ ($`\le 131072`$), $`320`$ ($`\gt 131072`$) | $`87`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
 
 ### Exact-$`K`$ Rank Conditions
 
-When $`M_{\mathrm{rx}} = K`$ distinct packets arrive, the binary block $`[G_{\mathrm{rx}};\; H_{\mathrm{LDPC}}]`$ has $`K + S_{\mathrm{LDPC}} = N - h`$ rows and $`N`$ columns, so its nullity satisfies $`f \ge h`$. If binary rank drops by $`\Delta \ge 1`$, then $`f = h + \Delta \gt h`$ triggers the rank guard (`WirehairV3_NeedMore`) and recovery requires at least $`\Delta`$ additional independent packets. (At tiny $`K`$, birthday collisions over the finite support universe can occur for specific deterministic ID pairs; e.g., at $`K = 2`$, $`3.96 \times 10^7`$ distinct supports exist across $`2^{32}`$ IDs.) Conversely, whenever $`f \le h`$, the rectangular $`h \times f`$ binary pencil $`A_f \oplus \theta B_f`$ has full column rank over $`\mathbb{F}_{2^{64}}`$ if and only if it has a nonzero $`f \times f`$ maximal minor in $`\mathbb{F}_2[X]`$, because any nonzero minor has degree $`\le f \le 48 \lt 64`$ and therefore cannot vanish at $`\theta`$ (Theorem 3.2 in [Ch. 3](03-binary-pencil-and-krylov.md)).
+When $`M_{\mathrm{rx}} = K`$ distinct packets arrive, the binary block $`[G_{\mathrm{rx}};\; H_{\mathrm{LDPC}}]`$ has $`K + S_{\mathrm{LDPC}} = N - h`$ rows and $`N`$ columns, so its nullity satisfies $`f \ge h`$. If binary rank drops by $`\Delta \ge 1`$, then $`f = h + \Delta \gt h`$ triggers the rank guard (`WirehairV3_NeedMore`) and recovery requires at least $`\Delta`$ additional independent packets. (At tiny $`K`$, birthday collisions over the finite support universe can occur for specific deterministic ID pairs; e.g., at $`K = 2`$, $`3.96 \times 10^7`$ distinct supports exist across $`2^{32}`$ IDs.) Conversely, whenever $`f \le h`$, the rectangular $`h \times f`$ binary pencil $`A_f \oplus \theta B_f`$ has full column rank over $`\mathbb{F}_{2^{64}}`$ if and only if it has a nonzero $`f \times f`$ maximal minor in $`\mathbb{F}_2[X]`$, because any nonzero minor has degree $`\le f \le 48 \lt 64`$ and therefore cannot vanish at $`\theta`$ (Theorem 3.2 in [Ch. 3](03-binary-pencil-and-krylov.md)). Across all $`262{,}143`$ values of $`K`$, the 4-term analytical certification in `Wh3Test.cpp` — summing LDPC empty-row probability, active/hub column-isolation probability, random $`h \times h`$ binary pencil singularity ($`\approx (h - 1.6) \cdot 2^{-h} = 7.08 \times 10^{-9}`$ at $`h = 32`$, $`1.65 \times 10^{-13}`$ at $`h = 48`$), and 3D bucket-scatter rank deficiency — satisfies $`P_{\mathrm{cert}}(K) \le 7.81 \times 10^{-7} \lt 8.5 \times 10^{-7}`$ everywhere (confirmed by $`1.5 \times 10^8`$-trial Monte Carlo at $`2.20 \times 10^{-7}`$), and `seed = 0` succeeds systematically across all `262,143 / 262,143` values of $`K`$.
 
 ---
 

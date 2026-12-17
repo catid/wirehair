@@ -69,7 +69,7 @@ At `1T` `S = 1,408 B`, `99%`-loss full decode retains **`81.7%–97.8%`** of `10
 
 ![Wirehair V3 Full Decode Loss Stability and Zero-Copy RAM Overhead](docs/charts/wh3_loss_and_ram.png)
 
-All ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_9980x.csv`, `K = 4,096`, `1,408 B`, `50%` loss, `1T`; plus `ARMv8.0-A NEON` on ARM64):
+All 8 ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_9980x.csv`, `K = 4,096`, `1,408 B`, `50%` loss, `1T`; plus `ARMv8.0-A NEON` and runtime-gated `+crypto` `NEON_PMULL` on ARM64):
 
 | Runtime ISA | Cold Encode | Full Decode |
 | :--- | :---: | :---: |
@@ -86,9 +86,9 @@ All ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_99
 
 ## What's New in Wirehair V3
 
-1. **Constant-Weight `5–6` Sparse + LDPC Peel & 64-Bit Pencil Core:** Keeps almost all payload work in binary XOR while solving only `24`, `32`, or `48` dense rows over 64-bit lanes — eliminating byte-field tables and pushing exact-$`K`$ failure rates below $`10^{-6}`$.
-2. **4.1× Larger Blocks (`K = 262,144`) & Zero-Allocation Arenas:** Scales to `262,144` packets, runs 64-byte strips across caller thread pools (up to `63` workers), and decodes zero-copy directly into caller memory (`hot_alloc = 0`).
-3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 6 SIMD Backends:** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.0-A NEON`, and `Scalar`.
+1. **Exact-Weight `6` / `5` Sparse + LDPC Peel, `32/48`-Row Pencil & Reusable `WirehairV3EncoderPlan`:** Keeps almost all payload work in binary XOR while solving only `32` or `48` dense rows over 64-bit lanes — eliminating byte-field tables, certifying 4-term exact-$`K`$ failure ceilings strictly below $`10^{-6}`$ (`0 / 262,143` encoder `BadSeed` at `seed = 0`), and amortizing symbolic compilation via `PROT_READ`-immutable $`K`$-only `WirehairV3EncoderPlan` handles (with sub-microsecond lazy-reduction Direct-Form $`W`$ emission for $`K \le 32`$).
+2. **4.1× Larger Blocks (`K = 262,144`) & Zero-Allocation Arenas:** Scales to `262,144` packets (`24` `WIREHAIR_3.0` C99 exports), runs 64-byte strips across caller thread pools (up to `63` workers), and decodes zero-copy directly into caller memory (`hot_alloc = 0`).
+3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 7 SIMD Backends (`8` ISAs):** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and `Scalar`.
 
 ---
 
@@ -181,7 +181,7 @@ done:
 }
 ```
 
-Stage `recvfrom()` payloads zero-copy via `wirehair_v3_decoder_reserve_slot` / `_commit_slot` / `_try_decode`. Legacy `<wirehair/wirehair.h>`, `_k6.h`, and `_small.h` (`53` `WIREHAIR_2.0` exports) remain 100% compatible.
+Stage `recvfrom()` payloads zero-copy via `wirehair_v3_decoder_reserve_slot` / `_commit_slot` / `_try_decode`, or amortize small-$`K`$ encoding across arbitrary packet sizes with `wirehair_v3_plan_init` + `wirehair_v3_encoder_init_with_plan`. Wirehair V3 is a pure erasure codec without an internal MAC or CRC; carry `(profile_id, message_bytes, block_bytes, seed)` and packet payloads inside an authenticated or integrity-checked transport frame (e.g., AEAD / QUIC / DTLS / link CRC). Legacy `<wirehair/wirehair.h>`, `_k6.h`, and `_small.h` (`53` `WIREHAIR_2.0` exports) remain 100% compatible.
 
 | Language | Path | Quick Test |
 | :--- | :--- | :--- |
@@ -193,10 +193,10 @@ Stage `recvfrom()` payloads zero-copy via `wirehair_v3_decoder_reserve_slot` / `
 
 ## How Wirehair V3 Works
 
-Wirehair V3 maps a $`K`$-packet message onto a compact intermediate array so each repair packet is an XOR of `5` or `6` blocks. Solving starts with a deterministic SipHash-2-4 **constant-weight `5–6` sparse + LDPC peel** that clears nearly all equations in pure XOR, followed by `M4RI` binary RREF on the small inactive core. Only the final `24`, `32`, or `48` heavy rows use finite-field math — a binary matrix pencil $`A_f \oplus \theta B_f`$ over $`\mathbb{F}_{2^{64}}`$ compiled into cyclic Krylov companion chains (mean `2.00`) so every 64-byte strip runs independently via `VGF2P8AFFINEQB` or 4-bit nibble tables (`VPSHUFB`/`VQTBL1Q_U8`), with unpadded tails over $`\mathbb{F}_{2^{56}}\text{..}\mathbb{F}_{2^{112}}`$. Full proofs and wire specs live in **[math.md](math.md)** and **[math_details.md](math_details.md)** (`docs/math/`).
+Wirehair V3 maps a $`K`$-packet message onto a compact intermediate array so each packet equation combines exact weight `6` ($`K \le 1{,}024`$) or `5` ($`K \ge 1{,}025`$) intermediate blocks (`5` or `4` binary XORs). Solving starts with a deterministic SipHash-2-4 **exact-weight `6`/`5` sparse + LDPC peel** that clears nearly all equations in pure XOR, followed by `M4RI` binary RREF on the small inactive core. Only the final `32` or `48` heavy rows use finite-field math — a binary matrix pencil $`A_f \oplus \theta B_f`$ over $`\mathbb{F}_{2^{64}}`$ compiled into cyclic Krylov companion chains (mean `2.00`) so every 64-byte strip runs independently via `VGF2P8AFFINEQB` or 4-bit nibble tables (`VPSHUFB`/`VQTBL1Q_U8`), with unpadded tails over $`\mathbb{F}_{2^{56}}\text{..}\mathbb{F}_{2^{112}}`$. Full proofs and wire specs live in **[math.md](math.md)** and **[math_details.md](math_details.md)** (`docs/math/`).
 
 ---
 
 ## Credits & Prior Art
 
-Created by **Christopher A. Taylor** (`catid/wirehair`, **BSD 3-Clause**). Builds on fountain & Raptor coding (Luby 2002; Shokrollahi 2006; RFC 5053 / RFC 6330; benchmarked against `cberner/raptorq` and `ursoid-tech/nanorq`), unbiased sampling (Bentley–Floyd 1987; Lemire 2019), `M4RI` (Arlazarov et al. 1970; Bard 2006/2009; Albrecht–Bard–Hart 2010), Krylov & finite-field algebra (Wiedemann 1986; Coppersmith 1994; Montgomery 1987; Itoh–Tsujii 1988), SipHash-2-4 (Aumasson–Bernstein 2012), and Wirehair V1/V2.
+Created by **Christopher A. Taylor** (`catid/wirehair`, **BSD 3-Clause**). Builds on fountain & Raptor coding (Luby 2002; Shokrollahi 2006; RFC 5053 / RFC 6330; benchmarked against `cberner/raptorq` and `ursoid-tech/nanorq`), unbiased sampling (Bentley–Floyd 1987; Lemire 2019), `M4RI` (Arlazarov et al. 1970; Bard 2006/2009; Albrecht–Bard–Hart 2010), Krylov & finite-field algebra (Wiedemann 1986; Coppersmith 1994; Montgomery 1987), SipHash-2-4 (Aumasson–Bernstein 2012), and Wirehair V1/V2.

@@ -1188,7 +1188,7 @@ uint32_t ssse3_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_e
             }
             blk_cols[blk_cnt] = col;
             piv_cols[rank_r] = static_cast<uint16_t>(col);
-            is_piv[col] = 1u;
+            if (is_piv != nullptr) is_piv[col] = 1u;
             ++blk_cnt;
             ++rank_r;
             ++col;
@@ -1526,7 +1526,7 @@ WH3_SSSE3_NOINLINE bool ssse3_execute_pencil_64(const Wh3PencilSchedule* sched,
         }
     }
 
-    if (num_rec == 0u && m == h && f == h) return true;
+    if (m + num_rec == h && f == h) return true;
     Strip64 err_or = strip64_zero();
     for (uint32_t r = 0u; r < h; ++r) {
         Strip64 acc = strip64_loadu(rhs_h_x64 + static_cast<size_t>(r) * 64u);
@@ -1686,6 +1686,14 @@ WH3_SSSE3_NOINLINE bool ssse3_execute_pencil_64_panels_impl(const Wh3PencilSched
         }
     }
 
+    if (m + num_rec == h && f == h) {
+        if (x_transposed_out != nullptr) {
+            std::memcpy(x_transposed_out, out_x_f_x64, static_cast<size_t>(f) * 64u);
+            if (f < f_blk * 8u) std::memset(x_transposed_out + static_cast<size_t>(f) * 64u, 0, static_cast<size_t>(f_blk * 8u - f) * 64u);
+            ssse3_transpose_8x64_blocks(x_transposed_out, f_blk);
+        }
+        return true;
+    }
     std::memcpy(x_tmp, out_x_f_x64, static_cast<size_t>(f) * 64u);
     if (f < f_blk * 8u) std::memset(x_tmp + static_cast<size_t>(f) * 64u, 0, static_cast<size_t>(f_blk * 8u - f) * 64u);
     ssse3_transpose_8x64_blocks(x_tmp, f_blk);
@@ -1983,10 +1991,14 @@ bool ssse3_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             }
             ssse3_transpose_8x64_inline(dp);
         }
+        const uint8_t* cz_lut = plan->R_lut32;
+        const uint8_t* cw_lut = (cz_lut != nullptr)
+            ? (cz_lut + static_cast<size_t>(h2_blk) * k_blk * 32u)
+            : nullptr;
         if (plan->r_blk > 0u) {
-            ssse3_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+            ssse3_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false, cw_lut);
         }
-        ssse3_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
+        ssse3_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false, cz_lut);
         ssse3_transpose_8x64_blocks(ab_buf, h2_blk);
     } else {
         if (reidx) {
@@ -2275,6 +2287,77 @@ const Wh3IsaTestHooks kSsse3TestHooks = {
 };
 
 }  // namespace
+
+
+void wh3_emit_direct_w_ssse3(const uint64_t* w_coeffs,
+               const uint8_t* const* src_ptrs,
+               uint32_t k,
+               size_t num_u64_lanes,
+               uint8_t* dst) noexcept {
+    if (num_u64_lanes == 0u) return;
+    const __m128i vpoly = _mm_set1_epi64x(0x1BLL);
+    auto reduce_pair = [&](__m128i ae, __m128i ao) noexcept -> __m128i {
+        const __m128i m1e = _mm_clmulepi64_si128(ae,  vpoly, 0x01);
+        const __m128i m2e = _mm_clmulepi64_si128(m1e, vpoly, 0x01);
+        const __m128i re  = _mm_xor_si128(ae, _mm_xor_si128(m1e, m2e));
+        const __m128i m1o = _mm_clmulepi64_si128(ao,  vpoly, 0x01);
+        const __m128i m2o = _mm_clmulepi64_si128(m1o, vpoly, 0x01);
+        const __m128i ro  = _mm_xor_si128(ao, _mm_xor_si128(m1o, m2o));
+        return _mm_unpacklo_epi64(re, ro);
+    };
+
+    size_t lane = 0u;
+    for (; lane + 4u <= num_u64_lanes; lane += 4u) {
+        const size_t off = lane * 8u;
+        __m128i ae0 = _mm_setzero_si128();
+        __m128i ao0 = _mm_setzero_si128();
+        __m128i ae1 = _mm_setzero_si128();
+        __m128i ao1 = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
+            const uint8_t* sp = src_ptrs[j] + off;
+            const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+            const __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+            ae0 = _mm_xor_si128(ae0, _mm_clmulepi64_si128(s0, vc, 0x00));
+            ao0 = _mm_xor_si128(ao0, _mm_clmulepi64_si128(s0, vc, 0x11));
+            ae1 = _mm_xor_si128(ae1, _mm_clmulepi64_si128(s1, vc, 0x00));
+            ao1 = _mm_xor_si128(ao1, _mm_clmulepi64_si128(s1, vc, 0x11));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off),       reduce_pair(ae0, ao0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off + 16u), reduce_pair(ae1, ao1));
+    }
+    if (lane + 2u <= num_u64_lanes) {
+        const size_t off = lane * 8u;
+        __m128i ae = _mm_setzero_si128();
+        __m128i ao = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
+            const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
+            ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));
+            ao = _mm_xor_si128(ao, _mm_clmulepi64_si128(s0, vc, 0x11));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), reduce_pair(ae, ao));
+        lane += 2u;
+    }
+    if (lane < num_u64_lanes) {
+        const size_t off = lane * 8u;
+        __m128i ae = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_cvtsi64_si128(static_cast<long long>(c));
+            const __m128i s0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
+            ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));
+        }
+        const __m128i m1 = _mm_clmulepi64_si128(ae, vpoly, 0x01);
+        const __m128i m2 = _mm_clmulepi64_si128(m1, vpoly, 0x01);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(ae, _mm_xor_si128(m1, m2)));
+    }
+}
 
 const Wh3KernelTable* get_wh3_kernels_ssse3() noexcept {
     return &kSsse3Table;

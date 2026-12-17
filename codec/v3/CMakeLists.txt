@@ -11,6 +11,7 @@ endif()
 
 set(_wh3_x86_baseline_flags "")
 set(_wh3_arm64_baseline_flags "")
+set(_wh3_arm64_pmull_flags "")
 
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
     check_cxx_compiler_flag("-mssse3" _wh3_f_ssse3)
@@ -67,6 +68,23 @@ elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
             endif()
         endif()
     endif()
+    # Isolated 8th TU (P-03): runtime-gated ARMv8 PMULL64 (+aes/+crypto, still banning SVE/SHA3/LSE).
+    if(_wh3_f_arm_mcpu_generic)
+        list(APPEND _wh3_arm64_pmull_flags "-mcpu=generic")
+    endif()
+    foreach(_pm_flag
+            "-march=armv8-a+simd+aes+nosve+nosha3+nolse"
+            "-march=armv8-a+simd+aes+nosve+nosha3"
+            "-march=armv8-a+simd+crypto+nosve+nosha3"
+            "-march=armv8-a+simd+aes"
+            "-march=armv8-a+simd+crypto")
+        string(MAKE_C_IDENTIFIER "wh3_pm${_pm_flag}" _pm_var)
+        check_cxx_compiler_flag("${_pm_flag}" ${_pm_var})
+        if(${_pm_var})
+            list(APPEND _wh3_arm64_pmull_flags "${_pm_flag}")
+            break()
+        endif()
+    endforeach()
 endif()
 
 function(wirehair_v3_configure_object target export_def pic_flag)
@@ -191,6 +209,15 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
         endif()
         target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON=1)
         list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
+
+        if(_wh3_arm64_pmull_flags)
+            set(_tp "wirehair_v3_isa_neon_pmull${suffix}")
+            add_library(${_tp} OBJECT kernels/wh3_kernels_neon_pmull.cpp)
+            wirehair_v3_configure_object(${_tp} "${export_def}" ${pic_flag})
+            target_compile_options(${_tp} PRIVATE ${_wh3_arm64_pmull_flags})
+            target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON_PMULL=1)
+            list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_tp}>")
+        endif()
     endif()
 
     set(${out_var} "${_obj_exprs}" PARENT_SCOPE)

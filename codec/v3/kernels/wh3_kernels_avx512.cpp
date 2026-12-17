@@ -1387,15 +1387,157 @@ void avx512_symbolic_f_and_h_u32(const Wh3SparseStripPlanU32* plan, uint64_t* F_
     avx512_symbolic_f_and_h_impl<uint32_t>(plan, F_slab, H_aug, w0, sw, u_words, row_words);
 }
 
-uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_entries,
-                          uint8_t* is_piv, uint16_t* piv_cols, uint32_t q, uint32_t u,
-                          uint32_t row_words) noexcept {
+WH3_AVX512_NOINLINE void avx512_m4ri_strip_le8(uint64_t* H_aug,
+                                                    uint64_t* m4ri_tbl,
+                                                    uint32_t q,
+                                                    uint32_t row_words,
+                                                    uint32_t blk_row_start,
+                                                    uint32_t blk_cnt,
+                                                    const uint32_t* blk_cols,
+                                                    uint32_t w_off,
+                                                    uint32_t cw_len) noexcept {
+    const uint32_t tbl_sz = uint32_t{1u} << blk_cnt;
+    const uint32_t blk_row_end = blk_row_start + blk_cnt;
+    const bool contig = (blk_cols[blk_cnt - 1u] == blk_cols[0] + blk_cnt - 1u) &&
+                        ((blk_cols[0] >> 6u) == (blk_cols[blk_cnt - 1u] >> 6u));
+    const uint32_t cw0 = blk_cols[0] >> 6u;
+    const uint32_t cs0 = blk_cols[0] & 63u;
+    const uint32_t kmask = tbl_sz - 1u;
+
+    uint32_t cws[8] = {}, css[8] = {};
+    const uint32_t nb = (blk_cnt <= 8u) ? blk_cnt : 8u;
+    if (!contig) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t b = 0u; b < nb; ++b) {
+            cws[b] = blk_cols[b] >> 6u;
+            css[b] = blk_cols[b] & 63u;
+        }
+    }
+
+    auto extract_nib = [&](const uint64_t* rr) noexcept -> uint32_t {
+        if (contig) return static_cast<uint32_t>((rr[cw0] >> cs0) & kmask);
+        uint32_t nib = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t b = 0u; b < nb; ++b) {
+            nib |= static_cast<uint32_t>((rr[cws[b]] >> css[b]) & 1u) << b;
+        }
+        return nib;
+    };
+
+    auto sweep_with = WH3_ZMM_CAP(uint32_t stride_w, auto xor_acc_fn) noexcept {
+        auto sweep_range = WH3_ZMM_CAP(uint32_t r_beg, uint32_t r_end) noexcept {
+            for (uint32_t r = r_beg; r < r_end; ++r) {
+                uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
+                const uint32_t nib = extract_nib(rr);
+                if (nib != 0u) {
+                    xor_acc_fn(rr + w_off, m4ri_tbl + static_cast<size_t>(nib) * stride_w);
+                }
+            }
+        };
+        sweep_range(0u, blk_row_start);
+        sweep_range(blk_row_end, q);
+    };
+
+    auto build_gray4 = WH3_ZMM_CAP(uint32_t stride_w, auto zero_fn, auto ld_fn, auto st_fn, auto xor_fn) noexcept {
+        if (blk_cnt == 1u) {
+            st_fn(m4ri_tbl, zero_fn());
+            st_fn(m4ri_tbl + stride_w, ld_fn(H_aug + static_cast<size_t>(blk_row_start) * row_words + w_off));
+            return;
+        }
+        const auto p0v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 0u) * row_words + w_off);
+        const auto p1v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 1u) * row_words + w_off);
+        const auto p01 = xor_fn(p0v, p1v);
+        auto base = zero_fn();
+        const uint32_t hi_sz = uint32_t{1u} << (blk_cnt - 2u);
+        st_fn(m4ri_tbl + static_cast<size_t>(0u) * stride_w, base);
+        st_fn(m4ri_tbl + static_cast<size_t>(1u) * stride_w, p0v);
+        st_fn(m4ri_tbl + static_cast<size_t>(2u) * stride_w, p1v);
+        st_fn(m4ri_tbl + static_cast<size_t>(3u) * stride_w, p01);
+        for (uint32_t hi = 1u; hi < hi_sz; ++hi) {
+            const uint32_t g_hi = hi ^ (hi >> 1u);
+            const uint32_t bit = ctz64_fast(hi);
+            const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + 2u + bit) * row_words + w_off;
+            base = xor_fn(base, ld_fn(pr));
+            uint64_t* dst = m4ri_tbl + static_cast<size_t>(g_hi << 2u) * stride_w;
+            st_fn(dst + static_cast<size_t>(0u) * stride_w, base);
+            st_fn(dst + static_cast<size_t>(1u) * stride_w, xor_fn(base, p0v));
+            st_fn(dst + static_cast<size_t>(2u) * stride_w, xor_fn(base, p1v));
+            st_fn(dst + static_cast<size_t>(3u) * stride_w, xor_fn(base, p01));
+        }
+    };
+
+    if (cw_len == 8u) {
+        build_gray4(8u,
+            []() noexcept -> __m512i { return _mm512_setzero_si512(); },
+            [](const uint64_t* p) noexcept -> __m512i { return _mm512_loadu_si512(p); },
+            [](uint64_t* p, __m512i v) noexcept { _mm512_storeu_si512(p, v); },
+            [](__m512i a, __m512i b) noexcept -> __m512i { return _mm512_xor_epi64(a, b); });
+        sweep_with(8u, [](uint64_t* d, const uint64_t* s) noexcept {
+            _mm512_storeu_si512(d, _mm512_xor_epi64(_mm512_loadu_si512(d), _mm512_loadu_si512(s)));
+        });
+    } else if (cw_len == 1u) {
+        build_gray4(1u,
+            []() noexcept -> uint64_t { return 0u; },
+            [](const uint64_t* p) noexcept -> uint64_t { return p[0]; },
+            [](uint64_t* p, uint64_t v) noexcept { p[0] = v; },
+            [](uint64_t a, uint64_t b) noexcept -> uint64_t { return a ^ b; });
+        sweep_with(1u, [](uint64_t* d, const uint64_t* s) noexcept { d[0] ^= s[0]; });
+    } else if (cw_len == 2u) {
+        build_gray4(2u,
+            []() noexcept -> __m128i { return _mm_setzero_si128(); },
+            [](const uint64_t* p) noexcept -> __m128i { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); },
+            [](uint64_t* p, __m128i v) noexcept { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); },
+            [](__m128i a, __m128i b) noexcept -> __m128i { return _mm_xor_si128(a, b); });
+        sweep_with(2u, [](uint64_t* d, const uint64_t* s) noexcept {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d),
+                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(s))));
+        });
+    } else if (cw_len <= 4u) {
+        const __mmask8 km = static_cast<__mmask8>((1u << cw_len) - 1u);
+        build_gray4(cw_len,
+            []() noexcept -> __m256i { return _mm256_setzero_si256(); },
+            [km](const uint64_t* p) noexcept -> __m256i { return _mm256_maskz_loadu_epi64(km, p); },
+            [km](uint64_t* p, __m256i v) noexcept { _mm256_mask_storeu_epi64(p, km, v); },
+            [](__m256i a, __m256i b) noexcept -> __m256i { return _mm256_xor_si256(a, b); });
+        sweep_with(cw_len, [km](uint64_t* d, const uint64_t* s) noexcept {
+            _mm256_mask_storeu_epi64(d, km,
+                                     _mm256_xor_si256(_mm256_maskz_loadu_epi64(km, d),
+                                                      _mm256_maskz_loadu_epi64(km, s)));
+        });
+    } else {
+        const __mmask8 km = static_cast<__mmask8>((1u << cw_len) - 1u);
+        build_gray4(cw_len,
+            []() noexcept -> __m512i { return _mm512_setzero_si512(); },
+            [km](const uint64_t* p) noexcept -> __m512i { return _mm512_maskz_loadu_epi64(km, p); },
+            [km](uint64_t* p, __m512i v) noexcept { _mm512_mask_storeu_epi64(p, km, v); },
+            [](__m512i a, __m512i b) noexcept -> __m512i { return _mm512_xor_epi64(a, b); });
+        sweep_with(cw_len, [km](uint64_t* d, const uint64_t* s) noexcept {
+            _mm512_mask_storeu_epi64(d, km,
+                                     _mm512_xor_epi64(_mm512_maskz_loadu_epi64(km, d),
+                                                      _mm512_maskz_loadu_epi64(km, s)));
+        });
+    }
+}
+
+uint32_t avx512_m4ri_rref(uint64_t* H_aug,
+                               uint64_t* m4ri_tbl,
+                               uint32_t tbl_max_entries,
+                               uint8_t* is_piv,
+                               uint16_t* piv_cols,
+                               uint32_t q,
+                               uint32_t u,
+                               uint32_t row_words) noexcept {
     if (is_piv != nullptr && u > 0u) {
         std::memset(is_piv, 0, u);
     }
     if (q == 0u || u == 0u || tbl_max_entries < 2u || m4ri_tbl == nullptr) return 0u;
-    // OPT-09 + P2-OPT-06b/c: Right-to-left 8-word (64 B = 1 ZMM) L1D-pinned column-strip tiling
-    // (<= 16 KiB at k=8, <= 4 KiB at k=6), w_start = col >> 6, and 4-entry Gray table build.
+    // OPT-09 + P2-OPT-06b/c: Right-to-left L1D-pinned 8-word (64 B = 1 ZMM) column-strip tiling
+    // (<= 16 KiB at k=8, <= 4 KiB at k=6), w_start = col >> 6, and 4-entry Gray table generation.
     const size_t tbl_cap_words = static_cast<size_t>(tbl_max_entries) * row_words;
     const uint32_t strip_w_cap = (row_words < 8u) ? row_words : 8u;
     const uint32_t tile_cap_entries = (strip_w_cap > 0u)
@@ -1411,7 +1553,8 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
     else if (eff_entries >= 8u)                max_k = 3u;
     else if (eff_entries >= 4u)                max_k = 2u;
 
-    uint32_t rank_r = 0u, col = 0u;
+    uint32_t rank_r = 0u;
+    uint32_t col = 0u;
 
     while (col < u && rank_r < q) {
         uint32_t blk_cols[8] = {};
@@ -1427,16 +1570,24 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
             }
             const uint32_t cs = col & 63u;
             const uint64_t cb = uint64_t{1u} << cs;
+
             uint32_t piv_col_bits = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
             for (uint32_t p = 0u; p < blk_cnt; ++p) {
                 if ((H_aug[static_cast<size_t>(blk_row_start + p) * row_words + cw] & cb) != 0u) {
                     piv_col_bits |= (uint32_t{1u} << p);
                 }
             }
+
             uint32_t piv = q;
             if (piv_col_bits == 0u) {
                 for (uint32_t r = rank_r; r < q; ++r) {
-                    if ((H_aug[static_cast<size_t>(r) * row_words + cw] & cb) != 0u) { piv = r; break; }
+                    if ((H_aug[static_cast<size_t>(r) * row_words + cw] & cb) != 0u) {
+                        piv = r;
+                        break;
+                    }
                 }
             } else if ((blk_cols[0] >> 6u) == cw) {
                 uint64_t same_word_mask = cb;
@@ -1447,7 +1598,8 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
                     same_word_mask |= (uint64_t{1u} << (blk_cols[p] & 63u));
                 }
                 for (uint32_t r = rank_r; r < q; ++r) {
-                    if ((popcnt64_fast(H_aug[static_cast<size_t>(r) * row_words + cw] & same_word_mask) & 1u) != 0u) {
+                    const uint64_t masked = H_aug[static_cast<size_t>(r) * row_words + cw] & same_word_mask;
+                    if ((popcnt64_fast(masked) & 1u) != 0u) {
                         piv = r;
                         break;
                     }
@@ -1463,7 +1615,10 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
                         const uint32_t pc = blk_cols[p];
                         bit_val ^= ((rr[pc >> 6u] >> (pc & 63u)) & 1u);
                     }
-                    if (bit_val != 0u) { piv = r; break; }
+                    if (bit_val != 0u) {
+                        piv = r;
+                        break;
+                    }
                 }
             }
             if (piv == q) {
@@ -1474,13 +1629,16 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
             if (piv != rank_r) {
                 uint64_t* ra = H_aug + static_cast<size_t>(rank_r) * row_words + w_start;
                 uint64_t* rb = H_aug + static_cast<size_t>(piv) * row_words + w_start;
-                for (uint32_t w = 0u; w < rem_w; ++w) { const uint64_t t = ra[w]; ra[w] = rb[w]; rb[w] = t; }
+                for (uint32_t w = 0u; w < rem_w; ++w) {
+                    const uint64_t t = ra[w]; ra[w] = rb[w]; rb[w] = t;
+                }
             }
             uint64_t* cur = H_aug + static_cast<size_t>(rank_r) * row_words;
             for (uint32_t p = 0u; p < blk_cnt; ++p) {
                 const uint32_t pc = blk_cols[p];
                 if ((cur[pc >> 6u] & (uint64_t{1u} << (pc & 63u))) != 0u) {
-                    avx512_xor_u64_words(cur + w_start, H_aug + static_cast<size_t>(blk_row_start + p) * row_words + w_start, rem_w);
+                    const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
+                    avx512_xor_u64_words(cur + w_start, pr + w_start, rem_w);
                 }
             }
             for (uint32_t p = 0u; p < blk_cnt; ++p) {
@@ -1491,7 +1649,7 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
             }
             blk_cols[blk_cnt] = col;
             piv_cols[rank_r] = static_cast<uint16_t>(col);
-            is_piv[col] = 1u;
+            if (is_piv != nullptr) is_piv[col] = 1u;
             ++blk_cnt;
             ++rank_r;
             ++col;
@@ -1501,147 +1659,68 @@ uint32_t avx512_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_
         const uint32_t rem_w = row_words - w_start;
         const uint32_t tbl_sz = uint32_t{1u} << blk_cnt;
         const uint32_t blk_row_end = blk_row_start + blk_cnt;
-        const bool contig = (blk_cols[blk_cnt - 1u] == blk_cols[0] + blk_cnt - 1u) &&
-                            ((blk_cols[0] >> 6u) == (blk_cols[blk_cnt - 1u] >> 6u));
-        const uint32_t cw0 = blk_cols[0] >> 6u;
-        const uint32_t cs0 = blk_cols[0] & 63u;
-        const uint32_t kmask = tbl_sz - 1u;
-
-        uint32_t cws[8] = {}, css[8] = {};
-        const uint32_t nb = blk_cnt;
-        if (!contig) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable)
-#endif
-            for (uint32_t b = 0u; b < nb; ++b) { cws[b] = blk_cols[b] >> 6u; css[b] = blk_cols[b] & 63u; }
-        }
-
-        auto sweep_with = WH3_ZMM_CAP(uint32_t w_off, uint32_t stride_w, auto xor_acc_fn) noexcept {
-            auto sweep_range = WH3_ZMM_CAP(uint32_t r_beg, uint32_t r_end) noexcept {
-                if (contig) {
-                    for (uint32_t r = r_beg; r < r_end; ++r) {
-                        uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
-                        const uint32_t nib = static_cast<uint32_t>((rr[cw0] >> cs0) & kmask);
-                        if (nib != 0u) xor_acc_fn(rr + w_off, m4ri_tbl + static_cast<size_t>(nib) * stride_w);
-                    }
-                } else {
-                    for (uint32_t r = r_beg; r < r_end; ++r) {
-                        uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
-                        uint32_t nib = 0u;
-                        for (uint32_t b = 0u; b < nb; ++b) nib |= static_cast<uint32_t>((rr[cws[b]] >> css[b]) & 1u) << b;
-                        if (nib != 0u) xor_acc_fn(rr + w_off, m4ri_tbl + static_cast<size_t>(nib) * stride_w);
-                    }
-                }
-            };
-            sweep_range(0u, blk_row_start);
-            sweep_range(blk_row_end, q);
-        };
-
-        auto build_gray4 = WH3_ZMM_CAP(uint32_t w_off, uint32_t stride_w, auto zero_fn, auto ld_fn, auto st_fn, auto xor_fn) noexcept {
-            if (blk_cnt == 1u) {
-                st_fn(m4ri_tbl, zero_fn());
-                st_fn(m4ri_tbl + stride_w, ld_fn(H_aug + static_cast<size_t>(blk_row_start) * row_words + w_off));
-                return;
-            }
-            const auto p0v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 0u) * row_words + w_off);
-            const auto p1v = ld_fn(H_aug + static_cast<size_t>(blk_row_start + 1u) * row_words + w_off);
-            const auto p01 = xor_fn(p0v, p1v);
-            auto base = zero_fn();
-            const uint32_t hi_sz = uint32_t{1u} << (blk_cnt - 2u);
-            st_fn(m4ri_tbl + static_cast<size_t>(0u) * stride_w, base);
-            st_fn(m4ri_tbl + static_cast<size_t>(1u) * stride_w, p0v);
-            st_fn(m4ri_tbl + static_cast<size_t>(2u) * stride_w, p1v);
-            st_fn(m4ri_tbl + static_cast<size_t>(3u) * stride_w, p01);
-            for (uint32_t hi = 1u; hi < hi_sz; ++hi) {
-                const uint32_t g_hi = hi ^ (hi >> 1u);
-                const uint32_t bit = ctz64_fast(hi);
-                const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + 2u + bit) * row_words + w_off;
-                base = xor_fn(base, ld_fn(pr));
-                uint64_t* dst = m4ri_tbl + static_cast<size_t>(g_hi << 2u) * stride_w;
-                st_fn(dst + static_cast<size_t>(0u) * stride_w, base);
-                st_fn(dst + static_cast<size_t>(1u) * stride_w, xor_fn(base, p0v));
-                st_fn(dst + static_cast<size_t>(2u) * stride_w, xor_fn(base, p1v));
-                st_fn(dst + static_cast<size_t>(3u) * stride_w, xor_fn(base, p01));
-            }
-        };
-
-        auto run_strip_le8 = WH3_ZMM_CAP(uint32_t w_off, uint32_t cw_len) noexcept {
-            if (cw_len == 1u) {
-                build_gray4(w_off, 1u,
-                    []() noexcept -> uint64_t { return 0u; },
-                    [](const uint64_t* p) noexcept -> uint64_t { return p[0]; },
-                    [](uint64_t* p, uint64_t v) noexcept { p[0] = v; },
-                    [](uint64_t a, uint64_t b) noexcept -> uint64_t { return a ^ b; });
-                sweep_with(w_off, 1u, [](uint64_t* d, const uint64_t* s) noexcept { d[0] ^= s[0]; });
-            } else if (cw_len == 2u) {
-                build_gray4(w_off, 2u,
-                    []() noexcept -> __m128i { return _mm_setzero_si128(); },
-                    [](const uint64_t* p) noexcept -> __m128i { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); },
-                    [](uint64_t* p, __m128i v) noexcept { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); },
-                    [](__m128i a, __m128i b) noexcept -> __m128i { return _mm_xor_si128(a, b); });
-                sweep_with(w_off, 2u, [](uint64_t* d, const uint64_t* s) noexcept {
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(d),
-                                     _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d)),
-                                                   _mm_loadu_si128(reinterpret_cast<const __m128i*>(s))));
-                });
-            } else if (cw_len <= 4u) {
-                const __mmask8 km = static_cast<__mmask8>((1u << cw_len) - 1u);
-                build_gray4(w_off, cw_len,
-                    []() noexcept -> __m256i { return _mm256_setzero_si256(); },
-                    [km](const uint64_t* p) noexcept -> __m256i { return _mm256_maskz_loadu_epi64(km, p); },
-                    [km](uint64_t* p, __m256i v) noexcept { _mm256_mask_storeu_epi64(p, km, v); },
-                    [](__m256i a, __m256i b) noexcept -> __m256i { return _mm256_xor_si256(a, b); });
-                sweep_with(w_off, cw_len, [km](uint64_t* d, const uint64_t* s) noexcept {
-                    _mm256_mask_storeu_epi64(d, km,
-                                             _mm256_xor_si256(_mm256_maskz_loadu_epi64(km, d),
-                                                              _mm256_maskz_loadu_epi64(km, s)));
-                });
-            } else if (cw_len == 8u) {
-                build_gray4(w_off, 8u,
-                    []() noexcept -> __m512i { return _mm512_setzero_si512(); },
-                    [](const uint64_t* p) noexcept -> __m512i { return _mm512_loadu_si512(p); },
-                    [](uint64_t* p, __m512i v) noexcept { _mm512_storeu_si512(p, v); },
-                    [](__m512i a, __m512i b) noexcept -> __m512i { return _mm512_xor_si512(a, b); });
-                sweep_with(w_off, 8u, [](uint64_t* d, const uint64_t* s) noexcept {
-                    _mm512_storeu_si512(d, _mm512_xor_si512(_mm512_loadu_si512(d), _mm512_loadu_si512(s)));
-                });
-            } else {
-                const __mmask8 km = static_cast<__mmask8>((1u << cw_len) - 1u);
-                build_gray4(w_off, cw_len,
-                    []() noexcept -> __m512i { return _mm512_setzero_si512(); },
-                    [km](const uint64_t* p) noexcept -> __m512i { return _mm512_maskz_loadu_epi64(km, p); },
-                    [km](uint64_t* p, __m512i v) noexcept { _mm512_mask_storeu_epi64(p, km, v); },
-                    [](__m512i a, __m512i b) noexcept -> __m512i { return _mm512_xor_si512(a, b); });
-                sweep_with(w_off, cw_len, [km](uint64_t* d, const uint64_t* s) noexcept {
-                    _mm512_mask_storeu_epi64(d, km,
-                                             _mm512_xor_si512(_mm512_maskz_loadu_epi64(km, d),
-                                                              _mm512_maskz_loadu_epi64(km, s)));
-                });
-            }
-        };
 
         if ((blk_cols[blk_cnt - 1u] >> 6u) < w_start + 8u &&
             static_cast<size_t>(tbl_sz) * ((rem_w < 8u) ? rem_w : 8u) <= tbl_cap_words) {
+            // Right-to-left 8-word (64 B = 1 ZMM) L1D-pinned strips (<= 16 KiB even at k=8);
+            // pivot word(s) live in strip 0 (processed LAST!).
             const uint32_t last_tw = ((rem_w - 1u) / 8u) * 8u;
             for (uint32_t tw_rev = last_tw + 8u; tw_rev > 0u; tw_rev -= 8u) {
                 const uint32_t tw = tw_rev - 8u;
                 const uint32_t cw_len = ((rem_w - tw) >= 8u) ? 8u : (rem_w - tw);
-                run_strip_le8(w_start + tw, cw_len);
+                avx512_m4ri_strip_le8(H_aug, m4ri_tbl, q, row_words,
+                                           blk_row_start, blk_cnt, blk_cols, w_start + tw, cw_len);
             }
         } else {
+            // Degenerate wide-pivot untiled fallback (guaranteed tbl_sz <= tbl_max_entries)
+            const bool contig = (blk_cols[blk_cnt - 1u] == blk_cols[0] + blk_cnt - 1u) &&
+                                ((blk_cols[0] >> 6u) == (blk_cols[blk_cnt - 1u] >> 6u));
+            const uint32_t cw0 = blk_cols[0] >> 6u;
+            const uint32_t cs0 = blk_cols[0] & 63u;
+            const uint32_t kmask = tbl_sz - 1u;
+            uint32_t cws[8] = {}, css[8] = {};
+            const uint32_t nb = (blk_cnt <= 8u) ? blk_cnt : 8u;
+            if (!contig) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    cws[b] = blk_cols[b] >> 6u;
+                    css[b] = blk_cols[b] & 63u;
+                }
+            }
             std::memset(m4ri_tbl, 0, static_cast<size_t>(rem_w) * sizeof(uint64_t));
             uint32_t prev_g = 0u;
             for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
                 const uint32_t cur_g = idx ^ (idx >> 1u);
                 const uint32_t bit = ctz64_fast(idx);
-                avx512_xor_copy_u64_words(m4ri_tbl + static_cast<size_t>(cur_g) * rem_w,
-                                          m4ri_tbl + static_cast<size_t>(prev_g) * rem_w,
-                                          H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_start, rem_w);
+                const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_start;
+                const uint64_t* pt = m4ri_tbl + static_cast<size_t>(prev_g) * rem_w;
+                uint64_t* dt = m4ri_tbl + static_cast<size_t>(cur_g) * rem_w;
+                avx512_xor_copy_u64_words(dt, pt, pr, rem_w);
                 prev_g = cur_g;
             }
-            sweep_with(w_start, rem_w, [rem_w](uint64_t* d, const uint64_t* s) noexcept {
-                avx512_xor_u64_words(d, s, rem_w);
-            });
+            auto sweep_range = WH3_ZMM_CAP(uint32_t r_beg, uint32_t r_end) noexcept {
+                for (uint32_t r = r_beg; r < r_end; ++r) {
+                    uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
+                    uint32_t nib = 0u;
+                    if (contig) {
+                        nib = static_cast<uint32_t>((rr[cw0] >> cs0) & kmask);
+                    } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            nib |= static_cast<uint32_t>((rr[cws[b]] >> css[b]) & 1u) << b;
+                        }
+                    }
+                    if (nib != 0u) {
+                        avx512_xor_u64_words(rr + w_start, m4ri_tbl + static_cast<size_t>(nib) * rem_w, rem_w);
+                    }
+                }
+            };
+            sweep_range(0u, blk_row_start);
+            sweep_range(blk_row_end, q);
         }
     }
     return rank_r;
@@ -1852,7 +1931,7 @@ WH3_AVX512_NOINLINE bool avx512_execute_pencil_64(const Wh3PencilSchedule* sched
         }
     }
 
-    if (num_rec == 0u && m == h && f == h) return true;
+    if (m + num_rec == h && f == h) return true;
     __m512i err_or = _mm512_setzero_si512();
     for (uint32_t r = 0u; r < h; ++r) {
         __m512i acc = _mm512_loadu_si512(rhs_h_x64 + static_cast<size_t>(r) * 64u);
@@ -1990,6 +2069,12 @@ WH3_AVX512_NOINLINE bool avx512_execute_pencil_64_panels_impl(const Wh3PencilSch
         }
     }
 
+    if (m + num_rec == h && f == h) {
+        if (x_transposed_out != nullptr) {
+            avx512_transpose_8x64_copy_pad(x_transposed_out, out_x_f_x64, f, f_blk);
+        }
+        return true;
+    }
     avx512_transpose_8x64_copy_pad(x_tmp, out_x_f_x64, f, f_blk);
     avx512_panel_matvec_impl(r_cur, x_tmp, panels->orig_A_gfni, h_blk, f_blk, false, a_lut);
     avx512_panel_matvec_impl(y_buf, x_tmp, panels->orig_B_gfni, h_blk, f_blk, false, b_lut);
@@ -2469,10 +2554,14 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             _mm512_storeu_si512(dp + 4u * 64u, r4); _mm512_storeu_si512(dp + 5u * 64u, r5);
             _mm512_storeu_si512(dp + 6u * 64u, r6); _mm512_storeu_si512(dp + 7u * 64u, r7);
         }
+        const uint8_t* cz_lut = plan->R_lut32;
+        const uint8_t* cw_lut = (cz_lut != nullptr)
+            ? (cz_lut + static_cast<size_t>(h2_blk) * k_blk * 32u)
+            : nullptr;
         if (plan->r_blk > 0u) {
-            avx512_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+            avx512_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false, cw_lut);
         }
-        avx512_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
+        avx512_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false, cz_lut);
         for (uint32_t bi = 0u; bi < h2_blk; ++bi) avx512_transpose_8x64_inline(ab_buf + static_cast<size_t>(bi) * 512u);
     } else {
         if (reidx) {
@@ -2921,6 +3010,77 @@ const Wh3IsaTestHooks kAvx512TestHooks = {
 };
 
 }  // namespace
+
+
+void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs,
+               const uint8_t* const* src_ptrs,
+               uint32_t k,
+               size_t num_u64_lanes,
+               uint8_t* dst) noexcept {
+    if (num_u64_lanes == 0u) return;
+    const __m128i vpoly = _mm_set1_epi64x(0x1BLL);
+    auto reduce_pair = [&](__m128i ae, __m128i ao) noexcept -> __m128i {
+        const __m128i m1e = _mm_clmulepi64_si128(ae,  vpoly, 0x01);
+        const __m128i m2e = _mm_clmulepi64_si128(m1e, vpoly, 0x01);
+        const __m128i re  = _mm_xor_si128(ae, _mm_xor_si128(m1e, m2e));
+        const __m128i m1o = _mm_clmulepi64_si128(ao,  vpoly, 0x01);
+        const __m128i m2o = _mm_clmulepi64_si128(m1o, vpoly, 0x01);
+        const __m128i ro  = _mm_xor_si128(ao, _mm_xor_si128(m1o, m2o));
+        return _mm_unpacklo_epi64(re, ro);
+    };
+
+    size_t lane = 0u;
+    for (; lane + 4u <= num_u64_lanes; lane += 4u) {
+        const size_t off = lane * 8u;
+        __m128i ae0 = _mm_setzero_si128();
+        __m128i ao0 = _mm_setzero_si128();
+        __m128i ae1 = _mm_setzero_si128();
+        __m128i ao1 = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
+            const uint8_t* sp = src_ptrs[j] + off;
+            const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+            const __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+            ae0 = _mm_xor_si128(ae0, _mm_clmulepi64_si128(s0, vc, 0x00));
+            ao0 = _mm_xor_si128(ao0, _mm_clmulepi64_si128(s0, vc, 0x11));
+            ae1 = _mm_xor_si128(ae1, _mm_clmulepi64_si128(s1, vc, 0x00));
+            ao1 = _mm_xor_si128(ao1, _mm_clmulepi64_si128(s1, vc, 0x11));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off),       reduce_pair(ae0, ao0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off + 16u), reduce_pair(ae1, ao1));
+    }
+    if (lane + 2u <= num_u64_lanes) {
+        const size_t off = lane * 8u;
+        __m128i ae = _mm_setzero_si128();
+        __m128i ao = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
+            const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
+            ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));
+            ao = _mm_xor_si128(ao, _mm_clmulepi64_si128(s0, vc, 0x11));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), reduce_pair(ae, ao));
+        lane += 2u;
+    }
+    if (lane < num_u64_lanes) {
+        const size_t off = lane * 8u;
+        __m128i ae = _mm_setzero_si128();
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const __m128i vc = _mm_cvtsi64_si128(static_cast<long long>(c));
+            const __m128i s0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
+            ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));
+        }
+        const __m128i m1 = _mm_clmulepi64_si128(ae, vpoly, 0x01);
+        const __m128i m2 = _mm_clmulepi64_si128(m1, vpoly, 0x01);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(ae, _mm_xor_si128(m1, m2)));
+    }
+}
 
 const Wh3KernelTable* get_wh3_kernels_avx512() noexcept {
     return &kAvx512Table;

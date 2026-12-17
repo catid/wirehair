@@ -25,6 +25,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -38,7 +39,8 @@ const (
 	MinBlocks       uint32 = C.WIREHAIR_V3_MIN_BLOCKS
 	MaxBlocks       uint32 = C.WIREHAIR_V3_MAX_BLOCKS
 	MaxWorkers      uint32 = C.WIREHAIR_V3_MAX_WORKERS
-	ProfileDefault  uint64 = C.WIREHAIR_V3_PROFILE_DEFAULT
+	ProfileStandard202612R2 uint64 = C.WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
+	ProfileDefault          uint64 = C.WIREHAIR_V3_PROFILE_DEFAULT
 )
 
 // Error represents a non-success WirehairV3Result status code.
@@ -109,6 +111,7 @@ const (
 	ISAAVX512     ISAOverride = C.WirehairV3Isa_AVX512
 	ISAAVX512GFNI ISAOverride = C.WirehairV3Isa_AVX512_GFNI
 	ISANEON       ISAOverride = C.WirehairV3Isa_NEON
+	ISANEONPMULL  ISAOverride = C.WirehairV3Isa_NEON_PMULL
 )
 
 // ActiveISAName returns the SIMD kernel table selected for isa on this host.
@@ -286,12 +289,323 @@ func EncoderRequirements(desc Descriptor, opts EncoderOptions) (Requirements, er
 
 // Encoder is a Wirehair V3 encoder handle backed by a 64-byte-aligned C arena.
 // Always call Close when finished to release C arena and worker pool resources.
+// PlanOptions configures reusable per-(profileID, K, seed) EncoderPlan compilation.
+type PlanOptions struct {
+	ISAOverride       ISAOverride
+	PrefixRepairCache uint32
+	Workers           uint32
+}
+
+// PlanRequirements describes arena memory and geometry requirements for a Plan.
+type PlanRequirements struct {
+	ArenaBytes     uint64
+	ProfileID      uint64
+	BlockCount     uint32
+	Seed           uint32
+	ArenaAlignment uint32
+	Regime         Regime
+}
+
+func fromRawPlanRequirements(r C.WirehairV3PlanRequirements) PlanRequirements {
+	return PlanRequirements{
+		ArenaBytes:     uint64(r.arena_bytes),
+		ProfileID:      uint64(r.profile_id),
+		BlockCount:     uint32(r.block_count),
+		Seed:           uint32(r.seed),
+		ArenaAlignment: uint32(r.arena_alignment),
+		Regime:         Regime(r.regime),
+	}
+}
+
+func makeRawPlanOptions(o PlanOptions, pool *C.Wh3GoPool) (C.WirehairV3PlanOptions, error) {
+	if o.Workers > MaxWorkers {
+		return C.WirehairV3PlanOptions{}, ErrInvalidInput
+	}
+	var raw C.WirehairV3PlanOptions
+	raw.struct_bytes = C.uint32_t(unsafe.Sizeof(raw))
+	raw.options_version = C.WIREHAIR_V3_API_VERSION
+	raw.isa_override = C.WirehairV3IsaOverride(o.ISAOverride)
+	raw.prefix_repair_cache = C.uint32_t(o.PrefixRepairCache)
+	if pool != nil {
+		raw.exec = C.wh3_go_pool_exec(pool)
+	} else if o.Workers > 1 {
+		raw.exec = C.wh3_go_probe_exec(C.uint32_t(o.Workers))
+	} else {
+		raw.exec.max_workers = 1
+	}
+	return raw, nil
+}
+
+// QueryPlanRequirements queries arena size and regime for an immutable per-(K, seed) encoder plan.
+func QueryPlanRequirements(profileID uint64, blockCount, seed uint32, opts PlanOptions) (PlanRequirements, error) {
+	rawOpts, err := makeRawPlanOptions(opts, nil)
+	if err != nil {
+		return PlanRequirements{}, err
+	}
+	var req C.WirehairV3PlanRequirements
+	rc := C.wirehair_v3_plan_requirements(
+		C.uint64_t(profileID),
+		C.uint32_t(blockCount),
+		C.uint32_t(seed),
+		&rawOpts,
+		&req,
+	)
+	if err := checkResult(rc); err != nil {
+		return PlanRequirements{}, err
+	}
+	return fromRawPlanRequirements(req), nil
+}
+
+type planArenaHolder struct {
+	arena unsafe.Pointer
+	refs  atomic.Int64
+}
+
+func (h *planArenaHolder) release() {
+	if h != nil && h.refs.Add(-1) == 0 && h.arena != nil {
+		C.wh3_go_aligned_free(h.arena)
+		h.arena = nil
+	}
+}
+
+// Plan is an immutable precompiled per-(profileID, K, seed) Wirehair V3 encoder plan.
+// Safe for concurrent reuse across goroutines and arbitrary packet sizes S in [7 B .. 64 MiB].
+type Plan struct {
+	mu     sync.RWMutex
+	raw    *C.WirehairV3EncoderPlan
+	holder *planArenaHolder
+	req    PlanRequirements
+}
+
+// NewPlan compiles an immutable encoder plan for (blockCount, seed) under ProfileDefault.
+func NewPlan(blockCount, seed uint32, opts PlanOptions) (*Plan, error) {
+	return NewPlanWithProfile(ProfileDefault, blockCount, seed, opts)
+}
+
+// NewPlanWithProfile compiles an immutable encoder plan for (profileID, blockCount, seed).
+func NewPlanWithProfile(profileID uint64, blockCount, seed uint32, opts PlanOptions) (*Plan, error) {
+	if opts.Workers > MaxWorkers {
+		return nil, ErrInvalidInput
+	}
+	var pool *C.Wh3GoPool
+	if opts.Workers > 1 {
+		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
+		if pool == nil {
+			return nil, ErrInvalidInput
+		}
+		defer C.wh3_go_pool_destroy(pool)
+	}
+	rawOpts, err := makeRawPlanOptions(opts, pool)
+	if err != nil {
+		return nil, err
+	}
+	var rawReq C.WirehairV3PlanRequirements
+	if err := checkResult(C.wirehair_v3_plan_requirements(
+		C.uint64_t(profileID),
+		C.uint32_t(blockCount),
+		C.uint32_t(seed),
+		&rawOpts,
+		&rawReq,
+	)); err != nil {
+		return nil, err
+	}
+	req := fromRawPlanRequirements(rawReq)
+	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
+	if arena == nil {
+		return nil, ErrInvalidSize
+	}
+	var rawPlan *C.WirehairV3EncoderPlan
+	rc := C.wirehair_v3_plan_init(
+		C.uint64_t(profileID),
+		C.uint32_t(blockCount),
+		C.uint32_t(seed),
+		&rawOpts,
+		arena,
+		C.size_t(req.ArenaBytes),
+		&rawPlan,
+	)
+	if err := checkResult(rc); err != nil {
+		C.wh3_go_aligned_free(arena)
+		return nil, err
+	}
+	holder := &planArenaHolder{arena: arena}
+	holder.refs.Store(1)
+	p := &Plan{
+		raw:    rawPlan,
+		holder: holder,
+		req:    req,
+	}
+	runtime.SetFinalizer(p, (*Plan).Close)
+	return p, nil
+}
+
+// Close releases the Plan's reference to its C arena (deferred safely if any Encoder using it is still open).
+func (p *Plan) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	runtime.SetFinalizer(p, nil)
+	p.raw = nil
+	if p.holder != nil {
+		h := p.holder
+		p.holder = nil
+		h.release()
+	}
+	return nil
+}
+
+func (p *Plan) Requirements() PlanRequirements { return p.req }
+
+// EncoderRequirementsWithPlan queries arena requirements for an encoder backed by plan.
+func EncoderRequirementsWithPlan(plan *Plan, desc Descriptor, opts EncoderOptions) (Requirements, error) {
+	if plan == nil {
+		return Requirements{}, ErrInvalidInput
+	}
+	plan.mu.RLock()
+	defer plan.mu.RUnlock()
+	if plan.raw == nil {
+		return Requirements{}, ErrInvalidInput
+	}
+	rawOpts, err := makeRawEncoderOptions(opts, nil)
+	if err != nil {
+		return Requirements{}, err
+	}
+	var req C.WirehairV3Requirements
+	rc := C.wirehair_v3_encoder_requirements_with_plan(plan.raw, &desc.raw, &rawOpts, &req)
+	runtime.KeepAlive(plan)
+	if err := checkResult(rc); err != nil {
+		return Requirements{}, err
+	}
+	return fromRawRequirements(req), nil
+}
+
+// NewEncoderWithPlan initializes a fast plan-backed Encoder (using Direct-Form W for K <= 32 when SourceOwnedCopy or UseBorrowedImmutable is set).
+func NewEncoderWithPlan(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
+	if plan == nil || desc.BlockCount() == 0 {
+		return nil, ErrInvalidInput
+	}
+	if len(message) == 0 || uint64(len(message)) != desc.MessageBytes() {
+		return nil, ErrInvalidSize
+	}
+	if opts.Workers > MaxWorkers {
+		return nil, ErrInvalidInput
+	}
+
+	plan.mu.RLock()
+	if plan.raw == nil || plan.holder == nil {
+		plan.mu.RUnlock()
+		return nil, ErrInvalidInput
+	}
+	rawPlan := plan.raw
+	holder := plan.holder
+	holder.refs.Add(1)
+	plan.mu.RUnlock()
+
+	var pool *C.Wh3GoPool
+	if opts.Workers > 1 {
+		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
+		if pool == nil {
+			holder.release()
+			return nil, ErrInvalidInput
+		}
+	}
+
+	rawOpts, err := makeRawEncoderOptions(opts, pool)
+	if err != nil {
+		if pool != nil {
+			C.wh3_go_pool_destroy(pool)
+		}
+		holder.release()
+		return nil, err
+	}
+
+	var rawReq C.WirehairV3Requirements
+	if err := checkResult(C.wirehair_v3_encoder_requirements_with_plan(rawPlan, &desc.raw, &rawOpts, &rawReq)); err != nil {
+		if pool != nil {
+			C.wh3_go_pool_destroy(pool)
+		}
+		holder.release()
+		return nil, err
+	}
+	req := fromRawRequirements(rawReq)
+
+	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
+	if arena == nil {
+		if pool != nil {
+			C.wh3_go_pool_destroy(pool)
+		}
+		holder.release()
+		return nil, ErrInvalidSize
+	}
+
+	var msgPtr unsafe.Pointer
+	var borrowedBuf unsafe.Pointer
+	if opts.effectivePolicy() == SourceBorrowedImmutable {
+		borrowedBuf = C.malloc(C.size_t(len(message)))
+		if borrowedBuf == nil {
+			C.wh3_go_aligned_free(arena)
+			if pool != nil {
+				C.wh3_go_pool_destroy(pool)
+			}
+			holder.release()
+			return nil, ErrInvalidSize
+		}
+		C.memcpy(borrowedBuf, unsafe.Pointer(&message[0]), C.size_t(len(message)))
+		msgPtr = borrowedBuf
+	} else {
+		msgPtr = unsafe.Pointer(&message[0])
+	}
+
+	var rawEnc *C.WirehairV3Encoder
+	rc := C.wirehair_v3_encoder_init_with_plan(
+		rawPlan,
+		&desc.raw,
+		msgPtr,
+		&rawOpts,
+		arena,
+		C.size_t(req.ArenaBytes),
+		&rawEnc,
+	)
+	runtime.KeepAlive(message)
+	if err := checkResult(rc); err != nil {
+		if borrowedBuf != nil {
+			C.free(borrowedBuf)
+		}
+		C.wh3_go_aligned_free(arena)
+		if pool != nil {
+			C.wh3_go_pool_destroy(pool)
+		}
+		holder.release()
+		return nil, err
+	}
+
+	e := &Encoder{
+		raw:         rawEnc,
+		arena:       arena,
+		borrowedBuf: borrowedBuf,
+		pool:        pool,
+		planHolder:  holder,
+		desc:        desc,
+		req:         req,
+	}
+	runtime.SetFinalizer(e, (*Encoder).Close)
+	return e, nil
+}
+
+// NewEncoder creates a plan-backed Encoder from p.
+func (p *Plan) NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
+	return NewEncoderWithPlan(p, desc, message, opts)
+}
+
 type Encoder struct {
 	mu          sync.RWMutex
 	raw         *C.WirehairV3Encoder
 	arena       unsafe.Pointer
 	borrowedBuf unsafe.Pointer
 	pool        *C.Wh3GoPool
+	planHolder  *planArenaHolder
 	desc        Descriptor
 	req         Requirements
 }
@@ -413,6 +727,11 @@ func (e *Encoder) Close() error {
 	if e.pool != nil {
 		C.wh3_go_pool_destroy(e.pool)
 		e.pool = nil
+	}
+	if e.planHolder != nil {
+		h := e.planHolder
+		e.planHolder = nil
+		h.release()
 	}
 	return nil
 }

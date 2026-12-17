@@ -781,6 +781,39 @@ WH3_NEON_ALWAYS_INLINE void neon_mul4_bytes(poly8x8_t a0, poly8x8_t a1, poly8x8_
 #endif
 }
 
+#if defined(WH3_NEON_PMULL_TU)
+WH3_NEON_ALWAYS_INLINE uint64x2_t neon_pmull_reduce_pair(uint64x2_t pe, uint64x2_t po) noexcept {
+    const poly64_t   p1b   = static_cast<poly64_t>(0x1BULL);
+    const poly64x2_t v1b   = vdupq_n_p64(p1b);
+    const uint64x2_t lo    = vuzp1q_u64(pe, po);
+    const uint64x2_t hi    = vuzp2q_u64(pe, po);
+    const uint64x2_t m1e   = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(hi), 0), p1b));
+    const uint64x2_t m1o   = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(hi), v1b));
+    const uint64x2_t m1_lo = vuzp1q_u64(m1e, m1o);
+    const uint64x2_t m1_hi = vuzp2q_u64(m1e, m1o);
+    const uint64x2_t m2e   = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(m1_hi), 0), p1b));
+    const uint64x2_t m2o   = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(m1_hi), v1b));
+    return veorq_u64(veorq_u64(lo, m1_lo), vuzp1q_u64(m2e, m2o));
+}
+
+WH3_NEON_ALWAYS_INLINE uint64x2_t neon_pmull_mul_128(uint8x16_t a_bytes, poly64_t pb, poly64x2_t vb) noexcept {
+    const poly64x2_t pa = vreinterpretq_p64_u8(a_bytes);
+    const uint64x2_t pe = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(pa, 0), pb));
+    const uint64x2_t po = vreinterpretq_u64_p128(vmull_high_p64(pa, vb));
+    return neon_pmull_reduce_pair(pe, po);
+}
+
+WH3_NEON_NOINLINE Strip64 neon_gf64_mul_strip(Strip64 a, uint64_t b) noexcept {
+    const poly64_t   pb = static_cast<poly64_t>(b);
+    const poly64x2_t vb = vdupq_n_p64(pb);
+    Strip64 out;
+    out.v0 = vreinterpretq_u8_u64(neon_pmull_mul_128(a.v0, pb, vb));
+    out.v1 = vreinterpretq_u8_u64(neon_pmull_mul_128(a.v1, pb, vb));
+    out.v2 = vreinterpretq_u8_u64(neon_pmull_mul_128(a.v2, pb, vb));
+    out.v3 = vreinterpretq_u8_u64(neon_pmull_mul_128(a.v3, pb, vb));
+    return out;
+}
+#else
 WH3_NEON_NOINLINE Strip64 neon_gf64_mul_strip(Strip64 a, uint64_t b) noexcept {
     uint8x8_t x0, x1, x2, x3, x4, x5, x6, x7;
     neon_transpose_strip64_to_8d(a, x0, x1, x2, x3, x4, x5, x6, x7);
@@ -853,6 +886,7 @@ WH3_NEON_NOINLINE Strip64 neon_gf64_mul_strip(Strip64 a, uint64_t b) noexcept {
 
     return neon_transpose_8d_to_strip64(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7]);
 }
+#endif
 
 void neon_gf64_mul_64(uint8_t* dst64, const uint8_t* src64, uint64_t b) noexcept {
     strip64_storeu(dst64, neon_gf64_mul_strip(strip64_loadu(src64), b));
@@ -1471,7 +1505,7 @@ uint32_t neon_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
             }
             blk_cols[blk_cnt] = col;
             piv_cols[rank_r] = static_cast<uint16_t>(col);
-            is_piv[col] = 1u;
+            if (is_piv != nullptr) is_piv[col] = 1u;
             ++blk_cnt;
             ++rank_r;
             ++col;
@@ -1777,7 +1811,7 @@ WH3_NEON_NOINLINE bool neon_execute_pencil_64(const Wh3PencilSchedule* sched,
         }
     }
 
-    if (num_rec == 0u && m == h && f == h) return true;
+    if (m + num_rec == h && f == h) return true;
     Strip64 err_or = strip64_zero();
     for (uint32_t r = 0u; r < h; ++r) {
         Strip64 acc = strip64_loadu(rhs_h_x64 + static_cast<size_t>(r) * 64u);
@@ -1937,6 +1971,14 @@ WH3_NEON_NOINLINE bool neon_execute_pencil_64_panels_impl(const Wh3PencilSchedul
         }
     }
 
+    if (m + num_rec == h && f == h) {
+        if (x_transposed_out != nullptr) {
+            neon_copy_strips_64(x_transposed_out, out_x_f_x64, f);
+            if (f < f_blk * 8u) neon_zero_strips_64(x_transposed_out + static_cast<size_t>(f) * 64u, f_blk * 8u - f);
+            neon_transpose_8x64_blocks(x_transposed_out, f_blk);
+        }
+        return true;
+    }
     neon_copy_strips_64(x_tmp, out_x_f_x64, f);
     if (f < f_blk * 8u) neon_zero_strips_64(x_tmp + static_cast<size_t>(f) * 64u, f_blk * 8u - f);
     neon_transpose_8x64_blocks(x_tmp, f_blk);
@@ -2316,10 +2358,14 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
             }
             neon_transpose_8x64_inline(dp);
         }
+        const uint8_t* cz_lut = plan->R_lut32;
+        const uint8_t* cw_lut = (cz_lut != nullptr)
+            ? (cz_lut + static_cast<size_t>(h2_blk) * k_blk * 32u)
+            : nullptr;
         if (plan->r_blk > 0u) {
-            neon_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+            neon_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false, cw_lut);
         }
-        neon_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
+        neon_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false, cz_lut);
         neon_transpose_8x64_blocks(ab_buf, h2_blk);
     } else {
         if (reidx) {
@@ -2528,8 +2574,13 @@ void neon_emit_sparse_64_u32(const uint8_t* d_stripe, const uint32_t* emit_cols,
 }
 
 const Wh3KernelTable kNeonTable = {
+#if defined(WH3_NEON_PMULL_TU)
+    "NEON_PMULL",
+    static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL),
+#else
     "NEON",
     static_cast<uint32_t>(WirehairV3Isa_NEON),
+#endif
     0u,
     &neon_xor_row,
     &neon_xor_row_copy,
@@ -2551,8 +2602,13 @@ const Wh3KernelTable kNeonTable = {
 };
 
 const Wh3IsaTestHooks kNeonTestHooks = {
+#if defined(WH3_NEON_PMULL_TU)
+    "NEON_PMULL",
+    static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL),
+#else
     "NEON",
     static_cast<uint32_t>(WirehairV3Isa_NEON),
+#endif
     0u,
     &neon_xor_64,
     &neon_or_reduce_64,
@@ -2567,6 +2623,118 @@ const Wh3IsaTestHooks kNeonTestHooks = {
 
 }  // namespace
 
+#if defined(WH3_NEON_PMULL_TU)
+void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs,
+                                  const uint8_t* const* src_ptrs,
+                                  uint32_t k,
+                                  size_t num_u64_lanes,
+                                  uint8_t* dst) noexcept {
+    if (num_u64_lanes == 0u) return;
+    size_t lane = 0u;
+    for (; lane + 4u <= num_u64_lanes; lane += 4u) {
+        const size_t off = lane * 8u;
+        uint64x2_t ae0 = vdupq_n_u64(0u), ao0 = vdupq_n_u64(0u);
+        uint64x2_t ae1 = vdupq_n_u64(0u), ao1 = vdupq_n_u64(0u);
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const poly64_t   pc = static_cast<poly64_t>(c);
+            const poly64x2_t vc = vdupq_n_p64(pc);
+            const uint8_t* sp = src_ptrs[j] + off;
+            const poly64x2_t s0 = vreinterpretq_p64_u8(vld1q_u8(sp));
+            const poly64x2_t s1 = vreinterpretq_p64_u8(vld1q_u8(sp + 16u));
+            ae0 = veorq_u64(ae0, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(s0, 0), pc)));
+            ao0 = veorq_u64(ao0, vreinterpretq_u64_p128(vmull_high_p64(s0, vc)));
+            ae1 = veorq_u64(ae1, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(s1, 0), pc)));
+            ao1 = veorq_u64(ao1, vreinterpretq_u64_p128(vmull_high_p64(s1, vc)));
+        }
+        vst1q_u8(dst + off,       vreinterpretq_u8_u64(neon_pmull_reduce_pair(ae0, ao0)));
+        vst1q_u8(dst + off + 16u, vreinterpretq_u8_u64(neon_pmull_reduce_pair(ae1, ao1)));
+    }
+    if (lane + 2u <= num_u64_lanes) {
+        const size_t off = lane * 8u;
+        uint64x2_t ae = vdupq_n_u64(0u), ao = vdupq_n_u64(0u);
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const poly64_t   pc = static_cast<poly64_t>(c);
+            const poly64x2_t vc = vdupq_n_p64(pc);
+            const poly64x2_t s0 = vreinterpretq_p64_u8(vld1q_u8(src_ptrs[j] + off));
+            ae = veorq_u64(ae, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(s0, 0), pc)));
+            ao = veorq_u64(ao, vreinterpretq_u64_p128(vmull_high_p64(s0, vc)));
+        }
+        vst1q_u8(dst + off, vreinterpretq_u8_u64(neon_pmull_reduce_pair(ae, ao)));
+        lane += 2u;
+    }
+    if (lane < num_u64_lanes) {
+        const size_t off = lane * 8u;
+        uint64x2_t ae = vdupq_n_u64(0u);
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const poly64_t ps = vreinterpret_p64_u8(vld1_u8(src_ptrs[j] + off))[0];
+            ae = veorq_u64(ae, vreinterpretq_u64_p128(vmull_p64(ps, static_cast<poly64_t>(c))));
+        }
+        const uint64x2_t r = neon_pmull_reduce_pair(ae, vdupq_n_u64(0u));
+        vst1_u8(dst + off, vreinterpret_u8_u64(vget_low_u64(r)));
+    }
+}
+
+const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept {
+    return &kNeonTable;
+}
+
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept {
+    return &kNeonTestHooks;
+}
+#else
+void wh3_emit_direct_w_neon(const uint64_t* w_coeffs,
+                            const uint8_t* const* src_ptrs,
+                            uint32_t k,
+                            size_t num_u64_lanes,
+                            uint8_t* dst) noexcept {
+    if (num_u64_lanes == 0u) return;
+    const size_t full_strips = num_u64_lanes >> 3u;
+    if (full_strips > 0u) {
+        neon_zero_strips_64(dst, full_strips);
+        for (uint32_t j = 0u; j < k; ++j) {
+            const uint64_t c = w_coeffs[j];
+            if (c == 0ULL) continue;
+            const uint8_t* sp = src_ptrs[j];
+            if (c == 1ULL) {
+                neon_xor_row(dst, sp, full_strips * 64u);
+                continue;
+            }
+            for (size_t s_idx = 0u; s_idx < full_strips; ++s_idx) {
+                const size_t off = s_idx * 64u;
+                const Strip64 prod = neon_gf64_mul_strip(strip64_loadu(sp + off), c);
+                strip64_storeu(dst + off, strip64_xor(strip64_loadu(dst + off), prod));
+            }
+        }
+    }
+    const size_t lane = full_strips * 8u;
+    if (lane < num_u64_lanes) {
+        for (size_t l = lane; l < num_u64_lanes; ++l) {
+            const size_t off = l * 8u;
+            uint64_t acc = 0ULL;
+            for (uint32_t j = 0u; j < k; ++j) {
+                const uint64_t c = w_coeffs[j];
+                if (c == 0ULL) continue;
+                uint64_t a = 0ULL;
+                std::memcpy(&a, src_ptrs[j] + off, 8u);
+                if (a == 0ULL) continue;
+                uint64_t b = c, p = 0ULL;
+                for (uint32_t bit = 0u; bit < 64u; ++bit) {
+                    p ^= (0ULL - ((a >> bit) & 1ULL)) & b;
+                    b = (b << 1u) ^ ((0ULL - (b >> 63u)) & 0x1BULL);
+                }
+                acc ^= p;
+            }
+            std::memcpy(dst + off, &acc, 8u);
+        }
+    }
+}
+
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
     return &kNeonTable;
 }
@@ -2574,6 +2742,7 @@ const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
     return &kNeonTestHooks;
 }
+#endif
 
 }  // namespace v3
 }  // namespace wirehair
@@ -2583,6 +2752,23 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
 namespace wirehair {
 namespace v3 {
 
+#if defined(WH3_NEON_PMULL_TU)
+void wh3_emit_direct_w_neon_pmull(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
+    wh3_emit_direct_w_scalar(w, s, k, l, d);
+}
+
+const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept {
+    return get_wh3_kernels_scalar();
+}
+
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept {
+    return get_wh3_test_hooks_scalar();
+}
+#else
+void wh3_emit_direct_w_neon(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
+    wh3_emit_direct_w_scalar(w, s, k, l, d);
+}
+
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
     return get_wh3_kernels_scalar();
 }
@@ -2590,6 +2776,7 @@ const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
     return get_wh3_test_hooks_scalar();
 }
+#endif
 
 }  // namespace v3
 }  // namespace wirehair

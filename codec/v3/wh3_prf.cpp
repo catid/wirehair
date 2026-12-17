@@ -401,6 +401,7 @@ WH3_NOINLINE void parallel_prf_pass1_worker(void* raw_ctx, uint32_t task_idx) no
 
     // 1a. Counter-partitioned SipHash-2-4 precode row triples (bit-identical to 1T!)
     alignas(64) uint64_t sip_buf[128];
+    const bool bias_225 = (pm.k >= 769u && pm.k <= 2048u);
     const uint64_t s0 = pm.s;
     const uint64_t s1 = pm.s - 1u;
     const uint64_t s2 = pm.s - 2u;
@@ -410,11 +411,19 @@ WH3_NOINLINE void parallel_prf_pass1_worker(void* raw_ctx, uint32_t task_idx) no
         for (uint32_t b = 0u; b < batch; ++b) {
             const uint32_t i    = base_i + b;
             const uint64_t w    = sip_buf[b];
-            const uint32_t has3 = static_cast<uint32_t>(w >> 63u);
-            const uint32_t r0   = static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
-            uint32_t r1         = static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
+            const uint32_t has3 = bias_225
+                ? static_cast<uint32_t>((w >> 62u) == 3ULL)
+                : static_cast<uint32_t>(w >> 63u);
+            const uint32_t r0   = bias_225
+                ? static_cast<uint32_t>(((w & 0xFFFFFULL) * s0) >> 20u)
+                : static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
+            uint32_t r1         = bias_225
+                ? static_cast<uint32_t>((((w >> 20u) & 0x1FFFFFULL) * s1) >> 21u)
+                : static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
             r1 += (r1 >= r0) ? 1u : 0u;
-            uint32_t r2         = static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
+            uint32_t r2         = bias_225
+                ? static_cast<uint32_t>((((w >> 41u) & 0x1FFFFFULL) * s2) >> 21u)
+                : static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
             const uint32_t lo01 = (r0 < r1) ? r0 : r1;
             const uint32_t hi01 = (r0 < r1) ? r1 : r0;
             r2 += (r2 >= lo01) ? 1u : 0u;
@@ -540,7 +549,8 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         if (tcnt > max_col_tasks) tcnt = max_col_tasks;
         if (tcnt >= 2u) {
             SipStreamBatch tag_rng;
-            tag_rng.init(keys.tag_k0, keys.tag_k1, &kt);
+            const uint32_t par_tag_hint = ((pm.h <= 32u) ? m3 : (2u * m3)) + (m3 + 4u) / 2u + 8u;
+            tag_rng.init(keys.tag_k0, keys.tag_k1, &kt, par_tag_hint);
             const uint64_t h_mask = (pm.h >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << pm.h) - 1ULL);
             if (pm.h <= 32u) {
                 for (uint32_t i = 0u; i < m3; ++i) {
@@ -639,7 +649,7 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         : ((pm.c0 >= 6u && pm.c0 <= 11u && pm.c1 == 1u && pm.s >= 16u && pm.s <= 64u) ? (2u * pm.n) : ~0u);
     rng.init(keys.chk_k0, keys.chk_k1, &kt, chk_hint);
     if (pm.c0 == 2u && pm.c1 == 1u && pm.s >= 4u && pm.s <= 32768u) {
-        // Branchless 1-word distinct triple sampler; Regime B-hi (K in [513..2048]) uses 25% deg-3 / 75% deg-2
+        // Branchless 1-word distinct triple sampler; Regime B-hi (K in [769..2048]) uses 25% deg-3 / 75% deg-2
         // (mean sparse degree 2.25, S2B-OPT-04) via top 2 bits == 3, while other regimes use 50% deg-3 (w >> 63).
         const bool bias_225 = (pm.k >= 769u && pm.k <= 2048u);
         const uint64_t s0 = pm.s;
@@ -915,8 +925,8 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
     // Pass 2: Build 3*m 96-bit Heavy Tags + Division-Free Unpacked tag_coords_3[3*n]
     const uint64_t invm = make_inv42(m);
 
-    const uint32_t tag_hint = (pm.h <= 32u && pm.n <= 512u)
-        ? (m3 + (pm.n + 1u) / 2u + 8u) : ~0u;
+    const uint32_t tag_hint = ((pm.h <= 32u) ? m3 : (2u * m3)) +
+        ((pm.n <= 200u) ? ((pm.n + 1u) / 2u + 8u) : ((m3 + 4u) / 2u + 8u));
     rng.init(keys.tag_k0, keys.tag_k1, &kt, tag_hint);
     const uint64_t h_mask = (pm.h >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << pm.h) - 1ULL);
     if (pm.h <= 32u) {
@@ -934,32 +944,16 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         }
     }
 
-    if (pm.tag_dim == 2u) {
-        const uint32_t pop = m * m;
-        uint16_t* pool = start_trivial_array<uint16_t>(scratch, pop);
-        for (uint32_t i = 0u; i < pop; ++i) {
-            pool[i] = static_cast<uint16_t>(i);
-        }
-        for (uint32_t i = 0u; i < pm.n; ++i) {
-            const uint32_t j = rng.next_uniform(pop - i);
-            const uint32_t code = pool[j];
-            pool[j] = pool[pop - i - 1u];
-
-            const uint32_t r0 = div_inv42(code, invm);
-            const uint32_t r1 = code - r0 * m;
-            uint32_t r2 = r0 + r1;
-            if (r2 >= m) r2 -= m;
-            tag_coords_3[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(r0);
-            tag_coords_3[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(r1);
-            tag_coords_3[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(r2);
-        }
-    } else {
+    if (pm.tag_dim != 3u) {
+        return false;
+    }
+    {
         const uint32_t m2   = m * m;
         const uint32_t pop  = m2 * m;
         const uint64_t inv2 = make_inv42(m2);
         const uint32_t pop_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pop);
         if (pm.n <= 200u) {
-            // True uniform without-replacement 3D tag triples for pm.n <= 200 (K <= 120):
+            // True uniform without-replacement 3D tag triples for pm.n <= 200 (pm.n <= 200, K <= 136):
             // L1D-hot <= 2 KiB open-addressing table.
             const uint32_t hcap = (pm.n <= 128u) ? 256u : 512u;
             const uint32_t hmask = hcap - 1u;
@@ -1101,7 +1095,8 @@ bool Wh3LayoutPlanner::alloc_raw(void** ptr_out,
     if (count == 0u || elem_bytes == 0u) return true;
     size_t bytes = 0u;
     if (!wh3_checked_mul_sz(count, elem_bytes, &bytes)) {
-        ok = false;
+        overflow = true;
+        ok       = false;
         return false;
     }
     // P2A-P2-07: Enforce power-of-two alignment <= WIREHAIR_V3_ARENA_ALIGNMENT (64 B).
@@ -1110,63 +1105,56 @@ bool Wh3LayoutPlanner::alloc_raw(void** ptr_out,
         ok = false;
         return false;
     }
-    size_t start_off = 0u;
-    for (;;) {
-        if (bytes > (~size_t{0u}) - start_off) {
-            ok = false;
-            return false;
+    size_t max_end = 0u;
+    for (uint32_t ph = 0u; ph < WH3_PH_COUNT; ++ph) {
+        if (((phase_mask >> ph) & 1u) != 0u && phase_end[ph] > max_end) {
+            max_end = phase_end[ph];
         }
-        const size_t cand_end = start_off + bytes;
-        bool bumped = false;
-        for (uint32_t i = 0u; i < rec_count; ++i) {
-            if ((recs[i].mask & phase_mask) == 0u) continue;
-            const size_t r0 = recs[i].off;
-            const size_t r1 = r0 + recs[i].len;
-            if (start_off < r1 && r0 < cand_end) {
-                const size_t next_off = (r1 + (eff_align - 1u)) & ~(eff_align - 1u);
-                if (next_off < r1) {
-                    ok = false;
-                    return false;
-                }
-                start_off = next_off;
-                bumped    = true;
-                break;
-            }
-        }
-        if (!bumped) break;
+    }
+    if (max_end > (~size_t{0u}) - (eff_align - 1u)) {
+        overflow = true;
+        ok       = false;
+        return false;
+    }
+    const size_t start_off = (max_end + (eff_align - 1u)) & ~(eff_align - 1u);
+    if (bytes > (~size_t{0u}) - start_off) {
+        overflow = true;
+        ok       = false;
+        return false;
     }
     const size_t end_off = start_off + bytes;
-    if (base != nullptr && end_off > cap) {
-        ok = false;
-        return false;
-    }
     if (end_off > peak_bytes) peak_bytes = end_off;
-    if (rec_count >= 64u) {
-        ok = false;
-        return false;
+    for (uint32_t ph = 0u; ph < WH3_PH_COUNT; ++ph) {
+        if (((phase_mask >> ph) & 1u) != 0u) {
+            phase_end[ph] = end_off;
+        }
     }
-    recs[rec_count++] = AuditRecord{start_off, bytes, phase_mask};
-    if (base != nullptr && ptr_out != nullptr) {
-        *ptr_out = base + start_off;
+    if (base != nullptr) {
+        if (end_off > cap) {
+            too_small = true;
+            ok        = false;
+            return false;
+        }
+        if (ptr_out != nullptr) {
+            *ptr_out = base + start_off;
+        }
     }
     return true;
 }
 
-bool Wh3LayoutPlanner::finalize(size_t& out_aligned_bytes) const noexcept {
+bool Wh3LayoutPlanner::finalize(size_t& out_aligned_bytes) noexcept {
     if (!ok) return false;
-    for (uint32_t i = 0u; i < rec_count; ++i) {
-        const size_t a0 = recs[i].off;
-        const size_t a1 = a0 + recs[i].len;
-        for (uint32_t j = i + 1u; j < rec_count; ++j) {
-            if ((recs[i].mask & recs[j].mask) == 0u) continue;
-            const size_t b0 = recs[j].off;
-            const size_t b1 = b0 + recs[j].len;
-            if (a0 < b1 && b0 < a1) return false;
-        }
+    if (peak_bytes > (~size_t{0u}) - 63u) {
+        overflow = true;
+        ok       = false;
+        return false;
     }
-    if (peak_bytes > (~size_t{0u}) - 63u) return false;
     const size_t aligned = wh3_align_up_64(peak_bytes);
-    if (base != nullptr && aligned > cap) return false;
+    if (base != nullptr && aligned > cap) {
+        too_small = true;
+        ok        = false;
+        return false;
+    }
     out_aligned_bytes = aligned;
     return true;
 }
@@ -1401,14 +1389,13 @@ uint64_t wh3_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t msg_le) noexcept {
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-void wh3_derive_prf_keys(const WirehairV3Descriptor& desc,
-                         uint32_t k,
-                         const Wh3KernelTable& kt,
-                         Wh3PrfKeys* out) noexcept {
-    (void)desc.message_bytes;
-    (void)desc.block_bytes;
-    const uint64_t m0 = desc.profile_id;
-    const uint64_t m1 = static_cast<uint64_t>(desc.seed) | (static_cast<uint64_t>(k) << 32u);
+void wh3_derive_prf_keys_konly(uint64_t profile_id,
+                               uint32_t seed,
+                               uint32_t k,
+                               const Wh3KernelTable& kt,
+                               Wh3PrfKeys* out) noexcept {
+    const uint64_t m0 = profile_id;
+    const uint64_t m1 = static_cast<uint64_t>(seed) | (static_cast<uint64_t>(k) << 32u);
     static constexpr uint64_t kMasterDomains[2] = {
         0x5748334D53545230ULL, // "WH3MSTR0"
         0x5748334D53545231ULL  // "WH3MSTR1"
@@ -1432,6 +1419,13 @@ void wh3_derive_prf_keys(const WirehairV3Descriptor& desc,
     out->chk_k1 = okm[3];
     out->tag_k0 = okm[4];
     out->tag_k1 = okm[5];
+}
+
+void wh3_derive_prf_keys(const WirehairV3Descriptor& desc,
+                         uint32_t k,
+                         const Wh3KernelTable& kt,
+                         Wh3PrfKeys* out) noexcept {
+    wh3_derive_prf_keys_konly(desc.profile_id, desc.seed, k, kt, out);
 }
 
 bool wh3_sample_pc_support_u16(const Wh3PcParams& pm, const Wh3PrfKeys& keys, uint32_t pkt_id,
@@ -1466,10 +1460,7 @@ size_t wh3_build_precode_scratch_bytes(const Wh3PcParams& pm, bool /*use_u32*/) 
     const size_t pass1 = wh3_align_up_64(static_cast<size_t>(pm.n) * max_col_deg * sizeof(uint16_t)) +
                          wh3_align_up_64(static_cast<size_t>(pm.s) * sizeof(uint32_t));
     size_t pass2 = 0u;
-    if (pm.tag_dim == 2u) {
-        const size_t pop = static_cast<size_t>(pm.tag_m) * static_cast<size_t>(pm.tag_m);
-        pass2 = wh3_align_up_64(pop * sizeof(uint16_t));
-    } else if (pm.n <= 200u) {
+    if (pm.n <= 200u) {
         const size_t hcap = (pm.n <= 128u) ? 256u : 512u;
         pass2 = wh3_align_up_64(hcap * sizeof(uint32_t));
     }

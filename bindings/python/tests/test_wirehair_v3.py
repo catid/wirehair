@@ -281,6 +281,28 @@ class TestWirehairV3(unittest.TestCase):
             wh3.Encoder(desc, msg, workers=64)
         self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
 
+    def test_encoder_plan_direct_w_and_early_plan_close_safety(self) -> None:
+        self.assertEqual(wh3.PROFILE_DEFAULT, 0x574856334B303031)
+        for k in (2, 16, 32, 64):
+            seed = 0x3377 ^ k
+            plan = wh3.EncoderPlan(k, seed=seed)
+            self.assertEqual(plan.info.block_count, k)
+            self.assertEqual(plan.info.profile_id, wh3.PROFILE_DEFAULT)
+            for s in (31, 1216):
+                msg_len = k * s - 3
+                msg = make_payload(msg_len, k * 100 + s)
+                desc = wh3.Descriptor(msg_len, s, seed=seed)
+                with wh3.Encoder(desc, msg) as ref_enc:
+                    plan_enc = plan.new_encoder(desc, msg, source_policy=wh3.SourcePolicy.OWNED_COPY)
+                    for pid in (0, k - 1, k, k + 1, k + 75):
+                        self.assertEqual(plan_enc.emit_packet(pid), ref_enc.emit_packet(pid))
+                    if s == 1216:
+                        # Early plan.close() must keep C arena alive until plan_enc.close()!
+                        plan.close()
+                        self.assertEqual(plan_enc.emit_repair(k + 9), ref_enc.emit_repair(k + 9))
+                    plan_enc.close()
+            plan.close()
+
 
 if __name__ == "__main__":
     unittest.main()

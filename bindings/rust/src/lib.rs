@@ -62,8 +62,10 @@ pub const MAX_WORKERS: u32 = sys::WIREHAIR_V3_MAX_WORKERS;
 pub const DESCRIPTOR_BYTES: usize = sys::WIREHAIR_V3_DESCRIPTOR_BYTES;
 /// Required arena alignment in bytes (`64`).
 pub const ARENA_ALIGNMENT: usize = sys::WIREHAIR_V3_ARENA_ALIGNMENT;
-/// Standard certified V3.0 profile identifier (`"WHV32026"`).
+/// Standard certified V3.0 K-only profile identifier (`"WHV3K001"`).
 pub const PROFILE_DEFAULT: u64 = sys::WIREHAIR_V3_PROFILE_DEFAULT;
+/// Explicit R2 K-only profile constant (`0x5748_5633_4B30_3031`).
+pub const PROFILE_STANDARD_2026_12_R2: u64 = sys::WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2;
 
 /// Convenience `Result` alias for Wirehair V3 operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -224,8 +226,10 @@ pub enum IsaOverride {
     Avx512,
     /// x86-64 AVX-512 + GFNI + VPCLMULQDQ.
     Avx512Gfni,
-    /// ARMv8.0-A NEON (AdvSIMD).
+    /// ARMv8.0-A NEON (AdvSIMD, `+nocrypto`).
     Neon,
+    /// ARMv8-A NEON + 64-bit Polynomial Multiply (`PMULL64` / `+aes`).
+    NeonPmull,
 }
 
 impl IsaOverride {
@@ -239,6 +243,7 @@ impl IsaOverride {
             Self::Avx512 => sys::WirehairV3Isa_AVX512,
             Self::Avx512Gfni => sys::WirehairV3Isa_AVX512_GFNI,
             Self::Neon => sys::WirehairV3Isa_NEON,
+            Self::NeonPmull => sys::WirehairV3Isa_NEON_PMULL,
         }
     }
 }
@@ -923,14 +928,227 @@ fn emit_repair_batch_flat_raw(
 ///
 /// `Encoder` is both `Send` and `Sync`: emitting systematic/repair packets concurrently
 /// through `&Encoder` is synchronized and safe across threads.
+/// Configuration options for [`EncoderPlan::new`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Runtime SIMD ISA override (`IsaOverride::Auto` by default).
+    pub isa_override: IsaOverride,
+    /// Pre-cached sequential repair supports `[K .. K + count)` (`0` = default `max(64, min(K, 4096))`, `u32::MAX` = disabled).
+    pub prefix_repair_cache: u32,
+    /// Worker thread count for parallel precode compilation at large `K` (`1` by default).
+    pub workers: u32,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        Self {
+            isa_override: IsaOverride::Auto,
+            prefix_repair_cache: 0,
+            workers: 1,
+        }
+    }
+}
+
+impl PlanOptions {
+    /// Set runtime SIMD ISA override.
+    pub fn with_isa_override(mut self, isa_override: IsaOverride) -> Self {
+        self.isa_override = isa_override;
+        self
+    }
+
+    /// Set pre-cached sequential repair support count (`0` = default, `u32::MAX` = disabled).
+    pub fn with_prefix_repair_cache(mut self, count: u32) -> Self {
+        self.prefix_repair_cache = count;
+        self
+    }
+
+    /// Set worker thread count for plan compilation (`1..=63`).
+    pub fn with_workers(mut self, workers: u32) -> Self {
+        self.workers = workers;
+        self
+    }
+}
+
+/// Arena memory and geometry requirements for an [`EncoderPlan`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PlanRequirements {
+    /// Required 64-byte-aligned arena size in bytes.
+    pub arena_bytes: u64,
+    /// Validated profile identifier.
+    pub profile_id: u64,
+    /// Source block count `K`.
+    pub block_count: u32,
+    /// Precode seed.
+    pub seed: u32,
+    /// Required arena alignment in bytes (`64`).
+    pub arena_alignment: u32,
+    /// Internal index width regime (`Pc16` or `Pc32`).
+    pub regime: Regime,
+}
+
+impl PlanRequirements {
+    fn from_raw(raw: sys::WirehairV3PlanRequirements) -> Result<Self> {
+        Ok(Self {
+            arena_bytes: raw.arena_bytes,
+            profile_id: raw.profile_id,
+            block_count: raw.block_count,
+            seed: raw.seed,
+            arena_alignment: raw.arena_alignment,
+            regime: Regime::from_raw(raw.regime)?,
+        })
+    }
+}
+
+fn build_raw_plan_options(
+    options: PlanOptions,
+    pool: Option<&Arc<ThreadPool>>,
+) -> Result<sys::WirehairV3PlanOptions> {
+    let exec = match pool {
+        Some(p) => p.as_exec(),
+        None => {
+            if options.workers > MAX_WORKERS {
+                return Err(Error::InvalidInput);
+            }
+            if options.workers > 1 {
+                sys::WirehairV3Exec {
+                    parallel_for: Some(parallel_for_trampoline),
+                    exec_ctx: std::ptr::null_mut(),
+                    max_workers: options.workers,
+                    reserved: 0,
+                }
+            } else {
+                sys::WirehairV3Exec::default()
+            }
+        }
+    };
+    Ok(sys::WirehairV3PlanOptions {
+        struct_bytes: std::mem::size_of::<sys::WirehairV3PlanOptions>() as u32,
+        options_version: sys::WIREHAIR_V3_API_VERSION,
+        isa_override: options.isa_override.to_raw(),
+        prefix_repair_cache: options.prefix_repair_cache,
+        exec,
+        reserved: 0,
+    })
+}
+
+/// Immutable precompiled per-`(profile_id, K, seed)` Wirehair V3 encoder plan.
+///
+/// Once constructed via [`EncoderPlan::new`], the plan is 100% bitwise immutable (`Send + Sync`)
+/// and may be shared across threads and reused across arbitrary packet sizes `S in [7 B .. 64 MiB]`
+/// (via [`Encoder::with_plan`] or zero-copy [`BorrowedEncoder::with_plan`]).
+/// For `K <= 32`, `EncoderPlan` precomputes the Direct-Form `GF(2^64)` generator matrix `W`,
+/// enabling sub-microsecond encoder initialization with [`SourcePolicy::OwnedCopy`] or [`BorrowedEncoder::with_plan`].
+pub struct EncoderPlan {
+    raw: NonNull<sys::WirehairV3EncoderPlan>,
+    req: PlanRequirements,
+    _arena: AlignedArena,
+}
+
+// SAFETY: EncoderPlan's arena is 100% immutable after `wirehair_v3_plan_init` completes.
+unsafe impl Send for EncoderPlan {}
+unsafe impl Sync for EncoderPlan {}
+
+impl fmt::Debug for EncoderPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncoderPlan")
+            .field("req", &self.req)
+            .finish()
+    }
+}
+
+impl EncoderPlan {
+    /// Query arena requirements for an immutable `(K, seed)` encoder plan using [`PROFILE_DEFAULT`].
+    pub fn requirements(block_count: u32, seed: u32, options: PlanOptions) -> Result<PlanRequirements> {
+        Self::requirements_with_profile(PROFILE_DEFAULT, block_count, seed, options)
+    }
+
+    /// Query arena requirements for an immutable `(profile_id, K, seed)` encoder plan.
+    pub fn requirements_with_profile(
+        profile_id: u64,
+        block_count: u32,
+        seed: u32,
+        options: PlanOptions,
+    ) -> Result<PlanRequirements> {
+        let raw_opts = build_raw_plan_options(options, None)?;
+        let mut raw_req = sys::WirehairV3PlanRequirements::default();
+        // SAFETY: raw_opts and raw_req are valid disjoint stack structs.
+        let rc = unsafe {
+            sys::wirehair_v3_plan_requirements(profile_id, block_count, seed, &raw_opts, &mut raw_req)
+        };
+        Error::from_raw(rc)?;
+        PlanRequirements::from_raw(raw_req)
+    }
+
+    /// Compile an immutable reusable encoder plan for `(block_count, seed)` using [`PROFILE_DEFAULT`].
+    pub fn new(block_count: u32, seed: u32, options: PlanOptions) -> Result<Self> {
+        Self::with_profile(PROFILE_DEFAULT, block_count, seed, options)
+    }
+
+    /// Compile an immutable reusable encoder plan for `(profile_id, block_count, seed)`.
+    pub fn with_profile(
+        profile_id: u64,
+        block_count: u32,
+        seed: u32,
+        options: PlanOptions,
+    ) -> Result<Self> {
+        let pool = ThreadPool::new(options.workers)?;
+        let raw_opts = build_raw_plan_options(options, pool.as_ref())?;
+
+        let mut raw_req = sys::WirehairV3PlanRequirements::default();
+        // SAFETY: Valid stack structs.
+        let rc = unsafe {
+            sys::wirehair_v3_plan_requirements(profile_id, block_count, seed, &raw_opts, &mut raw_req)
+        };
+        Error::from_raw(rc)?;
+        let req = PlanRequirements::from_raw(raw_req)?;
+
+        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
+        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
+
+        let mut raw_plan: *mut sys::WirehairV3EncoderPlan = std::ptr::null_mut();
+        // SAFETY: `arena` is 64B-aligned and `pool` is used synchronously only during `plan_init`.
+        let rc = unsafe {
+            sys::wirehair_v3_plan_init(
+                profile_id,
+                block_count,
+                seed,
+                &raw_opts,
+                arena.as_mut_ptr(),
+                arena.len(),
+                &mut raw_plan,
+            )
+        };
+        Error::from_raw(rc)?;
+        let raw = NonNull::new(raw_plan).ok_or(Error::InvalidInput)?;
+
+        Ok(Self {
+            raw,
+            req,
+            _arena: arena,
+        })
+    }
+
+    /// Plan metadata & arena requirements.
+    pub fn info(&self) -> PlanRequirements {
+        self.req
+    }
+
+    /// Raw immutable FFI pointer.
+    pub fn as_raw(&self) -> *const sys::WirehairV3EncoderPlan {
+        self.raw.as_ptr()
+    }
+}
+
+/// Owned, self-contained Wirehair V3 encoder (`'static`).
 pub struct Encoder {
     raw: NonNull<sys::WirehairV3Encoder>,
     desc: Descriptor,
     req: Requirements,
-    // Drop order: `_arena` drops before `_pool`, ensuring the C handle's memory is released
-    // while the executor pool is still intact.
+    // Drop order: `_arena` drops before `_pool` and `_plan`, ensuring the C handle's memory is
+    // released while the executor pool and shared immutable `EncoderPlan` remain live.
     _arena: AlignedArena,
     _pool: Option<Arc<ThreadPool>>,
+    _plan: Option<Arc<EncoderPlan>>,
 }
 
 // SAFETY: Encoder owns its arena and pool exclusively and holds no borrowed caller pointers.
@@ -1010,6 +1228,90 @@ impl Encoder {
             req,
             _arena: arena,
             _pool: pool,
+            _plan: None,
+        })
+    }
+
+    /// Query arena requirements for a plan-backed encoder.
+    pub fn requirements_with_plan(
+        plan: &EncoderPlan,
+        desc: Descriptor,
+        options: EncoderOptions,
+    ) -> Result<Requirements> {
+        let raw_opts = build_raw_encoder_options(options, None)?;
+        let mut raw_req = sys::WirehairV3Requirements::default();
+        // SAFETY: plan.as_raw(), desc.as_raw(), raw_opts, and raw_req are valid disjoint structs.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_requirements_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                &raw_opts,
+                &mut raw_req,
+            )
+        };
+        Error::from_raw(rc)?;
+        Requirements::from_raw(raw_req)
+    }
+
+    /// Create an owned `'static` Wirehair V3 encoder backed by a shared [`EncoderPlan`].
+    ///
+    /// For `K <= 32`, passing `EncoderOptions::default().with_source_policy(SourcePolicy::OwnedCopy)`
+    /// uses the sub-microsecond Direct-Form `W` path (`0 B` `D`-table!).
+    pub fn with_plan(
+        plan: Arc<EncoderPlan>,
+        desc: Descriptor,
+        message: &[u8],
+        options: EncoderOptions,
+    ) -> Result<Self> {
+        if options.source_policy == SourcePolicy::BorrowedImmutable {
+            return Err(Error::InvalidInput);
+        }
+        if message.len() as u64 != desc.message_bytes() {
+            return Err(Error::InvalidSize);
+        }
+
+        let pool = ThreadPool::new(options.workers)?;
+        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
+
+        let mut raw_req = sys::WirehairV3Requirements::default();
+        // SAFETY: Valid pointers for requirements_with_plan query.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_requirements_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                &raw_opts,
+                &mut raw_req,
+            )
+        };
+        Error::from_raw(rc)?;
+        let req = Requirements::from_raw(raw_req)?;
+
+        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
+        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
+
+        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
+        // SAFETY: `plan` is retained inside `Self._plan` until after `Self._arena` drops.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_init_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                message.as_ptr().cast::<c_void>(),
+                &raw_opts,
+                arena.as_mut_ptr(),
+                arena.len(),
+                &mut raw_enc,
+            )
+        };
+        Error::from_raw(rc)?;
+        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
+
+        Ok(Self {
+            raw,
+            desc,
+            req,
+            _arena: arena,
+            _pool: pool,
+            _plan: Some(plan),
         })
     }
 
@@ -1093,6 +1395,8 @@ pub struct BorrowedEncoder<'a> {
     req: Requirements,
     _arena: AlignedArena,
     _pool: Option<Arc<ThreadPool>>,
+    _plan: Option<Arc<EncoderPlan>>,
+    uses_borrowed_plan: bool,
     _borrowed: PhantomData<&'a [u8]>,
 }
 
@@ -1156,6 +1460,128 @@ impl<'a> BorrowedEncoder<'a> {
             req,
             _arena: arena,
             _pool: pool,
+            _plan: None,
+            uses_borrowed_plan: false,
+            _borrowed: PhantomData,
+        })
+    }
+
+    /// Zero-copy plan-backed borrowed encoder (`0 B` `D`-table & `0 B` payload copy for `K <= 32`!).
+    ///
+    /// Both `plan` and `message` are tied at compile time to lifetime `'a`.
+    pub fn with_plan(
+        plan: &'a EncoderPlan,
+        desc: Descriptor,
+        message: &'a [u8],
+        mut options: EncoderOptions,
+    ) -> Result<Self> {
+        if message.len() as u64 != desc.message_bytes() {
+            return Err(Error::InvalidSize);
+        }
+        options.source_policy = SourcePolicy::BorrowedImmutable;
+
+        let pool = ThreadPool::new(options.workers)?;
+        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
+
+        let mut raw_req = sys::WirehairV3Requirements::default();
+        // SAFETY: Valid pointers for requirements_with_plan query.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_requirements_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                &raw_opts,
+                &mut raw_req,
+            )
+        };
+        Error::from_raw(rc)?;
+        let req = Requirements::from_raw(raw_req)?;
+
+        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
+        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
+
+        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
+        // SAFETY: Both `plan` and `message` are alive for `'a`.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_init_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                message.as_ptr().cast::<c_void>(),
+                &raw_opts,
+                arena.as_mut_ptr(),
+                arena.len(),
+                &mut raw_enc,
+            )
+        };
+        Error::from_raw(rc)?;
+        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
+
+        Ok(Self {
+            raw,
+            desc,
+            req,
+            _arena: arena,
+            _pool: pool,
+            _plan: None,
+            uses_borrowed_plan: true,
+            _borrowed: PhantomData,
+        })
+    }
+
+    /// Zero-copy plan-backed borrowed encoder holding `Arc<EncoderPlan>`, supporting [`Self::into_detached`].
+    pub fn with_arc_plan(
+        plan: Arc<EncoderPlan>,
+        desc: Descriptor,
+        message: &'a [u8],
+        mut options: EncoderOptions,
+    ) -> Result<Self> {
+        if message.len() as u64 != desc.message_bytes() {
+            return Err(Error::InvalidSize);
+        }
+        options.source_policy = SourcePolicy::BorrowedImmutable;
+
+        let pool = ThreadPool::new(options.workers)?;
+        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
+
+        let mut raw_req = sys::WirehairV3Requirements::default();
+        // SAFETY: Valid pointers for requirements_with_plan query.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_requirements_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                &raw_opts,
+                &mut raw_req,
+            )
+        };
+        Error::from_raw(rc)?;
+        let req = Requirements::from_raw(raw_req)?;
+
+        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
+        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
+
+        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
+        // SAFETY: `plan` is retained in `Self._plan` and `message` is alive for `'a`.
+        let rc = unsafe {
+            sys::wirehair_v3_encoder_init_with_plan(
+                plan.as_raw(),
+                desc.as_raw(),
+                message.as_ptr().cast::<c_void>(),
+                &raw_opts,
+                arena.as_mut_ptr(),
+                arena.len(),
+                &mut raw_enc,
+            )
+        };
+        Error::from_raw(rc)?;
+        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
+
+        Ok(Self {
+            raw,
+            desc,
+            req,
+            _arena: arena,
+            _pool: pool,
+            _plan: Some(plan),
+            uses_borrowed_plan: false,
             _borrowed: PhantomData,
         })
     }
@@ -1180,6 +1606,10 @@ impl<'a> BorrowedEncoder<'a> {
     /// Detach the borrowed source slice (`wirehair_v3_encoder_detach_input`) and promote this
     /// handle into an owned `'static` [`Encoder`] with zero extra allocation.
     pub fn into_detached(self) -> Result<Encoder> {
+        if self.uses_borrowed_plan {
+            // Cannot promote a `&'a EncoderPlan` reference to `'static`; use `with_arc_plan` instead.
+            return Err(Error::InvalidInput);
+        }
         // SAFETY: self.raw is valid and uniquely owned by `self`.
         let rc = unsafe { sys::wirehair_v3_encoder_detach_input(self.raw.as_ptr()) };
         Error::from_raw(rc)?;
@@ -1189,6 +1619,7 @@ impl<'a> BorrowedEncoder<'a> {
             req: self.req,
             _arena: self._arena,
             _pool: self._pool,
+            _plan: self._plan,
         })
     }
 
@@ -1907,5 +2338,68 @@ mod tests {
             Encoder::new(desc, &msg, EncoderOptions::default().with_workers(64)).unwrap_err(),
             Error::InvalidInput
         );
+    }
+
+    #[test]
+    fn encoder_plan_direct_w_cross_mtu_and_detach() {
+        for &k in &[2u32, 16, 32, 64] {
+            let seed = 0x4242 ^ k;
+            let plan = Arc::new(EncoderPlan::new(k, seed, PlanOptions::default()).expect("plan"));
+            assert_eq!(plan.info().profile_id, PROFILE_DEFAULT);
+            assert_eq!(plan.info().block_count, k);
+
+            for &s in &[31u32, 1216u32] {
+                let msg_len = (k as usize) * (s as usize) - 3;
+                let msg = make_payload(msg_len, (k as u64) * 1000 + s as u64);
+                let desc = Descriptor::new(msg_len as u64, s, seed).expect("desc");
+
+                let ref_enc = Encoder::new(desc, &msg, EncoderOptions::default()).expect("ref");
+                let owned_enc = Encoder::with_plan(
+                    Arc::clone(&plan),
+                    desc,
+                    &msg,
+                    EncoderOptions::default().with_source_policy(SourcePolicy::OwnedCopy),
+                )
+                .expect("owned with_plan");
+                let borrowed_enc =
+                    BorrowedEncoder::with_plan(&plan, desc, &msg, EncoderOptions::default())
+                        .expect("borrowed with_plan");
+
+                for pid in [0u32, k - 1, k, k + 1, k + 77] {
+                    let p_ref = ref_enc.emit_packet(pid).expect("ref pkt");
+                    let p_own = owned_enc.emit_packet(pid).expect("own pkt");
+                    let p_bor = borrowed_enc.emit_packet(pid).expect("bor pkt");
+                    assert_eq!(p_own, p_ref);
+                    assert_eq!(p_bor, p_ref);
+                }
+
+                // Verify `with_arc_plan` -> `into_detached` keeps functioning after dropping `msg`!
+                let detached = {
+                    let mut tmp = msg.clone();
+                    let arc_bor = BorrowedEncoder::with_arc_plan(
+                        Arc::clone(&plan),
+                        desc,
+                        &tmp,
+                        EncoderOptions::default(),
+                    )
+                    .expect("arc bor");
+                    let det = arc_bor.into_detached().expect("detach");
+                    tmp.fill(0xFF);
+                    det
+                };
+                assert_eq!(detached.emit_repair(k).expect("det rep"), ref_enc.emit_repair(k).unwrap());
+
+                let mut dec = Decoder::new(desc, DecoderOptions::default()).expect("dec");
+                for i in 0..k {
+                    let st = dec
+                        .push_packet(k + i, &owned_enc.emit_repair(k + i).unwrap())
+                        .expect("push");
+                    if i + 1 == k {
+                        assert_eq!(st, DecodeStatus::Decoded);
+                    }
+                }
+                assert_eq!(dec.recover().expect("recover"), msg);
+            }
+        }
     }
 }

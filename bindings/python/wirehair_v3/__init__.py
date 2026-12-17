@@ -24,10 +24,13 @@ from ._ffi import (
     WIREHAIR_V3_MIN_BLOCKS as MIN_BLOCKS,
     WIREHAIR_V3_PROFILE_DEFAULT as PROFILE_DEFAULT,
     WIREHAIR_V3_PROFILE_STANDARD_2026_12 as PROFILE_STANDARD_2026_12,
+    WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2 as PROFILE_STANDARD_2026_12_R2,
     WirehairV3DecoderOptions,
     WirehairV3Descriptor,
     WirehairV3EncoderOptions,
     WirehairV3Exec,
+    WirehairV3PlanOptions,
+    WirehairV3PlanRequirements,
     WirehairV3Requirements,
     load_library,
 )
@@ -44,6 +47,7 @@ __all__ = [
     "MIN_BLOCKS",
     "PROFILE_DEFAULT",
     "PROFILE_STANDARD_2026_12",
+    "PROFILE_STANDARD_2026_12_R2",
     "Result",
     "Regime",
     "SourcePolicy",
@@ -52,7 +56,9 @@ __all__ = [
     "result_string",
     "active_isa_name",
     "Descriptor",
+    "PlanRequirements",
     "Requirements",
+    "EncoderPlan",
     "Encoder",
     "Decoder",
     "ReservedSlot",
@@ -97,6 +103,7 @@ class IsaOverride(IntEnum):
     AVX512 = 5
     AVX512_GFNI = 6
     NEON = 7
+    NEON_PMULL = 8
 
 
 def result_string(code: int) -> str:
@@ -362,6 +369,202 @@ def _make_decoder_options(
     return opts
 
 
+@dataclass(frozen=True)
+class PlanRequirements:
+    arena_bytes: int
+    profile_id: int
+    block_count: int
+    seed: int
+    arena_alignment: int
+    regime: Regime
+
+    @classmethod
+    def _from_raw(cls, raw: WirehairV3PlanRequirements) -> "PlanRequirements":
+        return cls(
+            arena_bytes=int(raw.arena_bytes),
+            profile_id=int(raw.profile_id),
+            block_count=int(raw.block_count),
+            seed=int(raw.seed),
+            arena_alignment=int(raw.arena_alignment),
+            regime=Regime(int(raw.regime)),
+        )
+
+
+def _make_plan_options(
+    isa_override: IsaOverride,
+    prefix_repair_cache: int,
+    pool_ptr: Optional[int],
+    probe_workers: int = 1,
+) -> WirehairV3PlanOptions:
+    opts = WirehairV3PlanOptions()
+    opts.struct_bytes = ctypes.sizeof(WirehairV3PlanOptions)
+    opts.options_version = API_VERSION
+    opts.isa_override = int(isa_override)
+    opts.prefix_repair_cache = _check_u32(prefix_repair_cache)
+    if pool_ptr:
+        _LIB.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
+    elif probe_workers > 1:
+        _LIB.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
+    else:
+        opts.exec = WirehairV3Exec(0, 0, 1, 0)
+    opts.reserved = 0
+    return opts
+
+
+class EncoderPlan:
+    """Immutable precompiled per-(profile_id, K, seed) Wirehair V3 encoder plan."""
+
+    def __init__(
+        self,
+        block_count: int,
+        seed: int = 0,
+        *,
+        profile_id: int = PROFILE_DEFAULT,
+        isa_override: IsaOverride = IsaOverride.AUTO,
+        prefix_repair_cache: int = 0,
+        workers: int = 1,
+    ) -> None:
+        self._raw: Optional[int] = None
+        self._arena: Optional[int] = None
+        self._refs: int = 1
+        self._closed: bool = False
+
+        if workers < 0 or workers > MAX_WORKERS:
+            raise WirehairError(Result.INVALID_INPUT)
+        p_id = _check_u64(profile_id)
+        k_val = _check_u32(block_count)
+        s_val = _check_u32(seed)
+
+        pool_ptr: Optional[int] = None
+        try:
+            if workers > 1:
+                pool = _LIB.wh3_py_pool_create(int(workers))
+                if not pool:
+                    raise WirehairError(Result.INVALID_INPUT)
+                pool_ptr = int(pool)
+
+            raw_opts = _make_plan_options(isa_override, prefix_repair_cache, pool_ptr)
+            raw_req = WirehairV3PlanRequirements()
+            _check(
+                _LIB.wirehair_v3_plan_requirements(
+                    p_id,
+                    k_val,
+                    s_val,
+                    ctypes.byref(raw_opts),
+                    ctypes.byref(raw_req),
+                )
+            )
+            self._req = PlanRequirements._from_raw(raw_req)
+
+            arena = _LIB.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
+            if not arena:
+                raise MemoryError("failed to allocate Wirehair V3 plan arena")
+            self._arena = int(arena)
+
+            plan_out = ctypes.c_void_p(0)
+            _check(
+                _LIB.wirehair_v3_plan_init(
+                    p_id,
+                    k_val,
+                    s_val,
+                    ctypes.byref(raw_opts),
+                    ctypes.c_void_p(self._arena),
+                    self._req.arena_bytes,
+                    ctypes.byref(plan_out),
+                )
+            )
+            self._raw = int(plan_out.value or 0)
+            if not self._raw:
+                raise WirehairError(Result.INVALID_INPUT)
+        except Exception:
+            self.close()
+            raise
+        finally:
+            if pool_ptr:
+                _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool_ptr))
+
+    @classmethod
+    def requirements(
+        cls,
+        block_count: int,
+        seed: int = 0,
+        *,
+        profile_id: int = PROFILE_DEFAULT,
+        isa_override: IsaOverride = IsaOverride.AUTO,
+        prefix_repair_cache: int = 0,
+        workers: int = 1,
+    ) -> PlanRequirements:
+        if workers < 0 or workers > MAX_WORKERS:
+            raise WirehairError(Result.INVALID_INPUT)
+        p_id = _check_u64(profile_id)
+        k_val = _check_u32(block_count)
+        s_val = _check_u32(seed)
+        raw_opts = _make_plan_options(isa_override, prefix_repair_cache, None, probe_workers=workers)
+        raw_req = WirehairV3PlanRequirements()
+        _check(
+            _LIB.wirehair_v3_plan_requirements(
+                p_id,
+                k_val,
+                s_val,
+                ctypes.byref(raw_opts),
+                ctypes.byref(raw_req),
+            )
+        )
+        return PlanRequirements._from_raw(raw_req)
+
+    def _retain(self) -> int:
+        if self._closed or not self._raw:
+            raise WirehairError(Result.INVALID_INPUT)
+        self._refs += 1
+        return self._raw
+
+    def _release_ref(self) -> None:
+        self._refs -= 1
+        if self._refs <= 0 and self._arena:
+            _LIB.wh3_py_aligned_free(ctypes.c_void_p(self._arena))
+            self._arena = None
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._raw = None
+            self._release_ref()
+
+    def __enter__(self) -> "EncoderPlan":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def info(self) -> PlanRequirements:
+        return self._req
+
+    def new_encoder(
+        self,
+        descriptor: Descriptor,
+        message: bytes | bytearray | memoryview,
+        *,
+        source_policy: SourcePolicy = SourcePolicy.OWNED_COPY,
+        isa_override: IsaOverride = IsaOverride.AUTO,
+        workers: int = 1,
+    ) -> "Encoder":
+        return Encoder(
+            descriptor,
+            message,
+            source_policy=source_policy,
+            isa_override=isa_override,
+            workers=workers,
+            plan=self,
+        )
+
+
 class Encoder:
     """Wirehair V3 encoder backed by a 64-byte-aligned native arena."""
 
@@ -373,11 +576,13 @@ class Encoder:
         source_policy: SourcePolicy = SourcePolicy.PREPARED_FAST,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        plan: Optional[EncoderPlan] = None,
     ) -> None:
         self._raw: Optional[int] = None
         self._arena: Optional[int] = None
         self._borrowed_buf: Optional[int] = None
         self._pool: Optional[int] = None
+        self._plan_ref: Optional[EncoderPlan] = None
         self._desc = descriptor
 
         if workers < 0 or workers > MAX_WORKERS:
@@ -394,15 +599,30 @@ class Encoder:
                     raise WirehairError(Result.INVALID_INPUT)
                 self._pool = int(pool)
 
+            plan_raw_ptr: Optional[int] = None
+            if plan is not None:
+                plan_raw_ptr = plan._retain()
+                self._plan_ref = plan
+
             raw_opts = _make_encoder_options(source_policy, isa_override, self._pool)
             raw_req = WirehairV3Requirements()
-            _check(
-                _LIB.wirehair_v3_encoder_requirements(
-                    ctypes.byref(descriptor._raw),
-                    ctypes.byref(raw_opts),
-                    ctypes.byref(raw_req),
+            if plan_raw_ptr is not None:
+                _check(
+                    _LIB.wirehair_v3_encoder_requirements_with_plan(
+                        ctypes.c_void_p(plan_raw_ptr),
+                        ctypes.byref(descriptor._raw),
+                        ctypes.byref(raw_opts),
+                        ctypes.byref(raw_req),
+                    )
                 )
-            )
+            else:
+                _check(
+                    _LIB.wirehair_v3_encoder_requirements(
+                        ctypes.byref(descriptor._raw),
+                        ctypes.byref(raw_opts),
+                        ctypes.byref(raw_req),
+                    )
+                )
             self._req = Requirements._from_raw(raw_req)
 
             arena = _LIB.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
@@ -421,22 +641,55 @@ class Encoder:
                 init_msg_ptr = ctypes.c_void_p(self._borrowed_buf)
 
             enc_out = ctypes.c_void_p(0)
-            _check(
-                _LIB.wirehair_v3_encoder_init(
-                    ctypes.byref(descriptor._raw),
-                    init_msg_ptr,
-                    ctypes.byref(raw_opts),
-                    ctypes.c_void_p(self._arena),
-                    self._req.arena_bytes,
-                    ctypes.byref(enc_out),
+            if plan_raw_ptr is not None:
+                _check(
+                    _LIB.wirehair_v3_encoder_init_with_plan(
+                        ctypes.c_void_p(plan_raw_ptr),
+                        ctypes.byref(descriptor._raw),
+                        init_msg_ptr,
+                        ctypes.byref(raw_opts),
+                        ctypes.c_void_p(self._arena),
+                        self._req.arena_bytes,
+                        ctypes.byref(enc_out),
+                    )
                 )
-            )
+            else:
+                _check(
+                    _LIB.wirehair_v3_encoder_init(
+                        ctypes.byref(descriptor._raw),
+                        init_msg_ptr,
+                        ctypes.byref(raw_opts),
+                        ctypes.c_void_p(self._arena),
+                        self._req.arena_bytes,
+                        ctypes.byref(enc_out),
+                    )
+                )
             self._raw = int(enc_out.value or 0)
             if not self._raw:
                 raise WirehairError(Result.INVALID_INPUT)
         except Exception:
             self.close()
             raise
+
+    @classmethod
+    def from_plan(
+        cls,
+        plan: EncoderPlan,
+        descriptor: Descriptor,
+        message: bytes | bytearray | memoryview,
+        *,
+        source_policy: SourcePolicy = SourcePolicy.OWNED_COPY,
+        isa_override: IsaOverride = IsaOverride.AUTO,
+        workers: int = 1,
+    ) -> "Encoder":
+        return cls(
+            descriptor,
+            message,
+            source_policy=source_policy,
+            isa_override=isa_override,
+            workers=workers,
+            plan=plan,
+        )
 
     @classmethod
     def requirements(
@@ -446,18 +699,31 @@ class Encoder:
         source_policy: SourcePolicy = SourcePolicy.PREPARED_FAST,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        plan: Optional[EncoderPlan] = None,
     ) -> Requirements:
         if workers < 0 or workers > MAX_WORKERS:
             raise WirehairError(Result.INVALID_INPUT)
         raw_opts = _make_encoder_options(source_policy, isa_override, None, probe_workers=workers)
         raw_req = WirehairV3Requirements()
-        _check(
-            _LIB.wirehair_v3_encoder_requirements(
-                ctypes.byref(descriptor._raw),
-                ctypes.byref(raw_opts),
-                ctypes.byref(raw_req),
+        if plan is not None:
+            if not plan._raw:
+                raise WirehairError(Result.INVALID_INPUT)
+            _check(
+                _LIB.wirehair_v3_encoder_requirements_with_plan(
+                    ctypes.c_void_p(plan._raw),
+                    ctypes.byref(descriptor._raw),
+                    ctypes.byref(raw_opts),
+                    ctypes.byref(raw_req),
+                )
             )
-        )
+        else:
+            _check(
+                _LIB.wirehair_v3_encoder_requirements(
+                    ctypes.byref(descriptor._raw),
+                    ctypes.byref(raw_opts),
+                    ctypes.byref(raw_req),
+                )
+            )
         return Requirements._from_raw(raw_req)
 
     def close(self) -> None:
@@ -471,6 +737,10 @@ class Encoder:
         if self._pool:
             _LIB.wh3_py_pool_destroy(ctypes.c_void_p(self._pool))
             self._pool = None
+        if self._plan_ref is not None:
+            pref = self._plan_ref
+            self._plan_ref = None
+            pref._release_ref()
 
     def __enter__(self) -> "Encoder":
         return self
