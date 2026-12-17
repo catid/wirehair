@@ -399,7 +399,7 @@ def plot_chart_vs_raptorq(
     ax_d.set_title(f"1T Full Decode ({loss_pct}% Loss, GB/s)", pad=10, color=SLATE)
     ax_d.legend(loc="upper right", fontsize=8.6)
 
-    for i, off in {0: (6, -14), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
+    for i, off in {0: (-2, 13), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
         if i < len(ks):
             va = "top" if off[1] < 0 else "bottom"
             ax_d.annotate(
