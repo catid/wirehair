@@ -1319,6 +1319,9 @@ bool scalar_execute_pencil_64(const Wh3PencilSchedule* sched,
         }
     }
 
+    if (num_rec == 0u && m == h && f == h) {
+        return true;
+    }
     for (uint32_t r = 0u; r < h; ++r) {
         std::memcpy(tmp0, rhs_h_x64 + static_cast<size_t>(r) * 64u, 64u);
         uint64_t am = orig_A[r];

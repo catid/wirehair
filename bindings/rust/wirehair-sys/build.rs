@@ -103,8 +103,79 @@ fn all_flags_supported(root: &Path, is_msvc: bool, required: &[&str]) -> bool {
         .all(|&f| probe.is_flag_supported(f).unwrap_or(false))
 }
 
+fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool) {
+    if is_msvc {
+        return;
+    }
+    let mode = env::var("WH_PGO_MODE").unwrap_or_else(|_| "OFF".to_string());
+    let mode_uc = mode.trim().to_ascii_uppercase();
+    if mode_uc == "OFF" || mode_uc.is_empty() {
+        return;
+    }
+    let pgo_dir = env::var("WH_PGO_DIR").expect("WH_PGO_DIR must be set when WH_PGO_MODE != OFF");
+    let comp = b.get_compiler();
+    let is_clang = comp.is_like_clang();
+    match mode_uc.as_str() {
+        "GENERATE" => {
+            let _ = std::fs::create_dir_all(&pgo_dir);
+            b.flag(&format!("-fprofile-generate={}", pgo_dir));
+        }
+        "USE" => {
+            if is_clang {
+                let prof_file = Path::new(&pgo_dir).join("default.profdata");
+                let use_arg = if prof_file.is_file() {
+                    prof_file.display().to_string()
+                } else {
+                    pgo_dir
+                };
+                b.flag(&format!("-fprofile-use={}", use_arg));
+                b.flag("-Wno-profile-instr-out-of-date");
+                b.flag("-Wno-profile-instr-unprofiled");
+                b.flag("-Wno-backend-plugin");
+            } else {
+                b.flag(&format!("-fprofile-use={}", pgo_dir));
+                b.flag("-fprofile-correction");
+                b.flag("-fprofile-partial-training");
+                b.flag("-Wno-missing-profile");
+            }
+        }
+        other => panic!("Unknown WH_PGO_MODE='{}' (expected OFF, GENERATE, or USE)", other),
+    }
+}
+
+fn emit_pgo_link_flags(is_msvc: bool, target_arch: &str) {
+    if is_msvc {
+        return;
+    }
+    let mode = env::var("WH_PGO_MODE").unwrap_or_else(|_| "OFF".to_string());
+    if mode.trim().to_ascii_uppercase() != "GENERATE" {
+        return;
+    }
+    let comp = cc::Build::new().cpp(true).get_compiler();
+    if comp.is_like_clang() {
+        let rt_name = format!("libclang_rt.profile-{}.a", target_arch);
+        if let Ok(out) = comp.to_command().arg(format!("--print-file-name={}", rt_name)).output() {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if Path::new(&p).is_file() {
+                    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+                    let dst = out_dir.join("libwh3_clang_rt_profile.a");
+                    let _ = std::fs::copy(&p, &dst);
+                    println!("cargo:rustc-link-search=native={}", out_dir.display());
+                    println!("cargo:rustc-link-lib=static:+whole-archive=wh3_clang_rt_profile");
+                }
+            }
+        }
+    } else if comp.is_like_gnu() {
+        println!("cargo:rustc-link-lib=gcov");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=WIREHAIR_SRC_DIR");
+    println!("cargo:rerun-if-env-changed=WH_PGO_MODE");
+    println!("cargo:rerun-if-env-changed=WH_PGO_DIR");
+    println!("cargo:rerun-if-env-changed=CXX");
 
     let root = find_wirehair_root();
     let v3_dir = root.join("codec/v3");
@@ -290,6 +361,7 @@ fn main() {
     for leaf in &active_leaves {
         core.define(leaf.macro_name, "1");
     }
+    apply_opt_pgo(&mut core, is_msvc);
     core.compile("wirehair_v3_core");
 
     // 2. Compile each SIMD leaf in its own isolated TU/archive.
@@ -305,6 +377,9 @@ fn main() {
         for &f in leaf.flags {
             lb.flag(f);
         }
+        apply_opt_pgo(&mut lb, is_msvc);
         lb.compile(leaf.lib_name);
     }
+
+    emit_pgo_link_flags(is_msvc, &target_arch);
 }

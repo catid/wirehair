@@ -1487,6 +1487,7 @@ WH3_AVX2G_NOINLINE bool avx2_gfni_execute_pencil_64(const Wh3PencilSchedule* sch
         }
     }
 
+    if (num_rec == 0u && m == h && f == h) return true;
     Strip64 err_or = strip64_zero();
     for (uint32_t r = 0u; r < h; ++r) {
         Strip64 acc = strip64_loadu(rhs_h_x64 + static_cast<size_t>(r) * 64u);
@@ -1593,18 +1594,20 @@ WH3_AVX2G_NOINLINE bool avx2_gfni_execute_pencil_64_panels_impl(const Wh3PencilS
         avx2_gfni_panel_matvec_impl(x_tmp, y_buf, panels->W_core_gfni, f_blk, m_blk, false);
 
         if (num_rec == 0u) {
-            avx2_gfni_panel_matvec_impl(r_cur, x_tmp, panels->orig_A_gfni, h_blk, f_blk, false);
-            avx2_gfni_panel_matvec_impl(y_buf, x_tmp, panels->orig_B_gfni, h_blk, f_blk, false);
-            avx2_gfni_priv_inv_blocks(r_cur, h_blk);
-            avx2_gfni_priv_inv_blocks(y_buf, h_blk);
-            Strip64 err_or = strip64_zero();
-            for (uint32_t r = 0u; r < h; ++r) {
-                const Strip64 vr = strip64_loadu(rhs_h_x64 + static_cast<size_t>(r) * 64u);
-                const Strip64 va = strip64_loadu(r_cur + static_cast<size_t>(r) * 64u);
-                const Strip64 vb = avx2_gf64_xt_strip(strip64_loadu(y_buf + static_cast<size_t>(r) * 64u), vz, v1b);
-                err_or = strip64_or(err_or, strip64_xor(vr, strip64_xor(va, vb)));
+            if (!(m == h && f == h)) {
+                avx2_gfni_panel_matvec_impl(r_cur, x_tmp, panels->orig_A_gfni, h_blk, f_blk, false);
+                avx2_gfni_panel_matvec_impl(y_buf, x_tmp, panels->orig_B_gfni, h_blk, f_blk, false);
+                avx2_gfni_priv_inv_blocks(r_cur, h_blk);
+                avx2_gfni_priv_inv_blocks(y_buf, h_blk);
+                Strip64 err_or = strip64_zero();
+                for (uint32_t r = 0u; r < h; ++r) {
+                    const Strip64 vr = strip64_loadu(rhs_h_x64 + static_cast<size_t>(r) * 64u);
+                    const Strip64 va = strip64_loadu(r_cur + static_cast<size_t>(r) * 64u);
+                    const Strip64 vb = avx2_gf64_xt_strip(strip64_loadu(y_buf + static_cast<size_t>(r) * 64u), vz, v1b);
+                    err_or = strip64_or(err_or, strip64_xor(vr, strip64_xor(va, vb)));
+                }
+                if (!strip64_is_zero(err_or)) return false;
             }
-            if (!strip64_is_zero(err_or)) return false;
             if (x_transposed_out != nullptr) {
                 std::memcpy(x_transposed_out, x_tmp, static_cast<size_t>(f_blk) * 512u);
             }

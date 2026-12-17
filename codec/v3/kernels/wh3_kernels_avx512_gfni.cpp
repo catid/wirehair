@@ -29,6 +29,14 @@
 #define WH3_AVX512_ALWAYS_INLINE inline
 #endif
 
+#if defined(__clang__)
+#define WH3_ZMM_CAP [&]
+#elif defined(__GNUC__)
+#define WH3_ZMM_CAP [&] __attribute__((always_inline))
+#else
+#define WH3_ZMM_CAP [&]
+#endif
+
 namespace wirehair {
 namespace v3 {
 
@@ -392,7 +400,7 @@ WH3_AVX512_NOINLINE void avx512_gfni_panel_matvec_t(uint8_t* dst_transposed,
                 const __m512i vm1b = _mm512_set1_epi64(static_cast<long long>(m1b));
                 const uint8_t* sba = src_transposed + static_cast<size_t>(bj) * 512u;
                 const uint8_t* sbb = sba + 512u;
-                auto pair_row = [&](__m512i& accA, __m512i& accB, size_t roff) noexcept {
+                auto pair_row = WH3_ZMM_CAP(__m512i& accA, __m512i& accB, size_t roff) noexcept {
                     const __m512i sa = _mm512_loadu_si512(sba + roff);
                     const __m512i sb = _mm512_loadu_si512(sbb + roff);
                     accA = _mm512_ternarylogic_epi64(
@@ -418,7 +426,7 @@ WH3_AVX512_NOINLINE void avx512_gfni_panel_matvec_t(uint8_t* dst_transposed,
                 if (m0 != 0u && m1 != 0u) {
                     const __m512i vm0 = _mm512_set1_epi64(static_cast<long long>(m0));
                     const __m512i vm1 = _mm512_set1_epi64(static_cast<long long>(m1));
-                    auto one_pair = [&](__m512i& accA, __m512i& accB, size_t roff) noexcept {
+                    auto one_pair = WH3_ZMM_CAP(__m512i& accA, __m512i& accB, size_t roff) noexcept {
                         const __m512i sv = _mm512_loadu_si512(sb + roff);
                         accA = _mm512_xor_si512(accA, _mm512_gf2p8affine_epi64_epi8(sv, vm0, 0));
                         accB = _mm512_xor_si512(accB, _mm512_gf2p8affine_epi64_epi8(sv, vm1, 0));
@@ -458,7 +466,7 @@ WH3_AVX512_NOINLINE void avx512_gfni_panel_matvec_t(uint8_t* dst_transposed,
                 if (m0 != 0u && m1 != 0u) {
                     const __m512i vm0 = _mm512_set1_epi64(static_cast<long long>(m0));
                     const __m512i vm1 = _mm512_set1_epi64(static_cast<long long>(m1));
-                    auto one_pair = [&](__m512i& accA, __m512i& accB, size_t roff) noexcept {
+                    auto one_pair = WH3_ZMM_CAP(__m512i& accA, __m512i& accB, size_t roff) noexcept {
                         const __m512i sv = _mm512_loadu_si512(sb + roff);
                         accA = _mm512_xor_si512(accA, _mm512_gf2p8affine_epi64_epi8(sv, vm0, 0));
                         accB = _mm512_xor_si512(accB, _mm512_gf2p8affine_epi64_epi8(sv, vm1, 0));
@@ -528,7 +536,7 @@ WH3_AVX512_NOINLINE void avx512_gfni_panel_matvec_t(uint8_t* dst_transposed,
                 const __m512i vm1 = _mm512_set1_epi64(static_cast<long long>(m1));
                 const uint8_t* sba = src_transposed + static_cast<size_t>(bj) * 512u;
                 const uint8_t* sbb = sba + 512u;
-                auto pair_one = [&](__m512i& acc, size_t roff) noexcept {
+                auto pair_one = WH3_ZMM_CAP(__m512i& acc, size_t roff) noexcept {
                     acc = _mm512_ternarylogic_epi64(
                         acc,
                         _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(sba + roff), vm0, 0),
@@ -604,7 +612,7 @@ WH3_AVX512_NOINLINE bool avx512_gfni_panel_check_zero(const uint8_t* src_transpo
                 const __m512i vm1 = _mm512_set1_epi64(static_cast<long long>(m1));
                 const uint8_t* sba = src_transposed + static_cast<size_t>(bj) * 512u;
                 const uint8_t* sbb = sba + 512u;
-                auto pair_one = [&](__m512i& acc, size_t roff) noexcept {
+                auto pair_one = WH3_ZMM_CAP(__m512i& acc, size_t roff) noexcept {
                     acc = _mm512_ternarylogic_epi64(
                         acc,
                         _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(sba + roff), vm0, 0),
@@ -715,18 +723,20 @@ WH3_AVX512_NOINLINE __m512i avx512_gfni_gf64_mul_uncached_vec(__m512i x, uint64_
     const __m512i kMask14 = _mm512_set1_epi64(static_cast<long long>(0x0000CCCC0000CCCCULL));
     const __m512i kMask28 = _mm512_set1_epi64(static_cast<long long>(0x00000000F0F0F0F0ULL));
 
-    auto byte_t8 = [&](__m512i v) noexcept -> __m512i {
+    auto byte_t8 = WH3_ZMM_CAP(__m512i v) noexcept -> __m512i {
         return _mm512_permutexvar_epi16(kWordPerm, _mm512_shuffle_epi8(v, kByteShuf));
     };
 
     const __m512i xt = byte_t8(x);
-    uint64_t p[8];
-    uint64_t cur = scalar;
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        p[k] = cur;
-        cur = (cur << 1u) ^ ((cur >> 63u) ? uint64_t{0x1Bu} : uint64_t{0u});
-    }
-    __m512i V = _mm512_loadu_si512(p);
+    const __m512i vpoly = _mm512_set1_epi64(0x1B);
+    auto xt1 = WH3_ZMM_CAP(__m512i w) noexcept -> __m512i {
+        const __m512i hi = _mm512_srai_epi64(w, 63);
+        return _mm512_xor_si512(_mm512_add_epi64(w, w), _mm512_and_si512(hi, vpoly));
+    };
+    const __m512i v0   = _mm512_set1_epi64(static_cast<long long>(scalar));
+    const __m512i v01  = _mm512_mask_mov_epi64(v0,  static_cast<__mmask8>(0xAAu), xt1(v0));
+    const __m512i v03  = _mm512_mask_mov_epi64(v01, static_cast<__mmask8>(0xCCu), xt1(xt1(v01)));
+    __m512i V          = _mm512_mask_mov_epi64(v03, static_cast<__mmask8>(0xF0u), xt1(xt1(xt1(xt1(v03)))));
     __m512i yt = _mm512_setzero_si512();
 
     for (uint32_t ib = 0u; ib < 8u; ++ib) {
@@ -963,6 +973,161 @@ inline bool avx512_support_rule_valid(const Wh3SupportRule* rule) noexcept {
     return true;
 }
 
+
+template <typename ColIdx>
+struct FastSuppRow20 {
+    uint32_t r[6];
+    uint32_t th[6];
+    uint32_t b[6];
+    ColIdx   fb[6];
+};
+
+template <typename ColIdx>
+inline bool init_fast_supp_rows_20(const Wh3SupportRule* rule, FastSuppRow20<ColIdx> rows[3], uint32_t* out_mode) noexcept {
+    if (rule->sel_t0 > rule->sel_t1) return false;
+    const uint32_t w   = rule->draw_w;
+    const uint32_t deg = rule->max_supp_deg;
+    if (!((w == 20u && (deg == 6u || deg == 5u)) || (w == 24u && deg == 5u))) return false;
+    if (static_cast<uint32_t>(rule->d0_a) + rule->d0_p != deg ||
+        static_cast<uint32_t>(rule->d1_a) + rule->d1_p != deg ||
+        rule->d2_a != deg) {
+        return false;
+    }
+    const uint32_t two_w = 1u << w;
+    const uint32_t a = rule->a;
+    const uint32_t p = rule->p;
+    const uint32_t da[3] = {rule->d0_a, rule->d1_a, rule->d2_a};
+    const uint32_t dp[3] = {rule->d0_p, rule->d1_p, 0u};
+    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+        uint32_t k = 0u;
+        for (uint32_t j = a - da[ci]; j < a; ++j, ++k) {
+            const uint32_t rt = j + 1u;
+            rows[ci].r[k]  = rt;
+            rows[ci].th[k] = two_w % rt;
+            rows[ci].b[k]  = 0u;
+            rows[ci].fb[k] = static_cast<ColIdx>(j);
+        }
+        for (uint32_t j = p - dp[ci]; j < p; ++j, ++k) {
+            const uint32_t rt = j + 1u;
+            rows[ci].r[k]  = rt;
+            rows[ci].th[k] = two_w % rt;
+            rows[ci].b[k]  = a;
+            rows[ci].fb[k] = static_cast<ColIdx>(a + j);
+        }
+    }
+    *out_mode = (w == 24u) ? 24u : deg;
+    return true;
+}
+
+template <typename ColIdx>
+inline bool extract_fast_supp_lane_24_deg5(uint64_t lo,
+                                           uint64_t hi,
+                                           uint32_t sel_t0,
+                                           uint32_t sel_t1,
+                                           const FastSuppRow20<ColIdx> rows[3],
+                                           ColIdx* dst) noexcept {
+    const uint32_t sel = static_cast<uint32_t>(lo & 0x1Fu);
+    const uint32_t ci  = static_cast<uint32_t>(sel >= sel_t0) + static_cast<uint32_t>(sel >= sel_t1);
+    const FastSuppRow20<ColIdx>& rw = rows[ci];
+
+    const uint64_t x0 = (lo >>  5u) & 0xFFFFFFULL;
+    const uint64_t x1 = (lo >> 29u) & 0xFFFFFFULL;
+    const uint64_t x2 = ((lo >> 53u) | (hi << 11u)) & 0xFFFFFFULL;
+    const uint64_t x3 = (hi >> 13u) & 0xFFFFFFULL;
+    const uint64_t x4 = (hi >> 37u) & 0xFFFFFFULL;
+
+    const uint64_t p0 = x0 * rw.r[0];
+    const uint64_t p1 = x1 * rw.r[1];
+    const uint64_t p2 = x2 * rw.r[2];
+    const uint64_t p3 = x3 * rw.r[3];
+    const uint64_t p4 = x4 * rw.r[4];
+
+    const uint32_t bad = static_cast<uint32_t>((static_cast<uint32_t>(p0) & 0xFFFFFFu) < rw.th[0]) |
+                         static_cast<uint32_t>((static_cast<uint32_t>(p1) & 0xFFFFFFu) < rw.th[1]) |
+                         static_cast<uint32_t>((static_cast<uint32_t>(p2) & 0xFFFFFFu) < rw.th[2]) |
+                         static_cast<uint32_t>((static_cast<uint32_t>(p3) & 0xFFFFFFu) < rw.th[3]) |
+                         static_cast<uint32_t>((static_cast<uint32_t>(p4) & 0xFFFFFFu) < rw.th[4]);
+    if (bad != 0u) [[unlikely]] {
+        return false;
+    }
+
+    const ColIdx c0 = static_cast<ColIdx>(rw.b[0] + static_cast<uint32_t>(p0 >> 24u));
+    ColIdx c1 = static_cast<ColIdx>(rw.b[1] + static_cast<uint32_t>(p1 >> 24u));
+    c1 = (c1 == c0) ? rw.fb[1] : c1;
+    ColIdx c2 = static_cast<ColIdx>(rw.b[2] + static_cast<uint32_t>(p2 >> 24u));
+    c2 = ((static_cast<uint32_t>(c2 == c0) | static_cast<uint32_t>(c2 == c1)) != 0u) ? rw.fb[2] : c2;
+    ColIdx c3 = static_cast<ColIdx>(rw.b[3] + static_cast<uint32_t>(p3 >> 24u));
+    c3 = ((static_cast<uint32_t>(c3 == c0) | static_cast<uint32_t>(c3 == c1) |
+           static_cast<uint32_t>(c3 == c2)) != 0u) ? rw.fb[3] : c3;
+    ColIdx c4 = static_cast<ColIdx>(rw.b[4] + static_cast<uint32_t>(p4 >> 24u));
+    c4 = ((static_cast<uint32_t>(c4 == c0) | static_cast<uint32_t>(c4 == c1) |
+           static_cast<uint32_t>(c4 == c2) | static_cast<uint32_t>(c4 == c3)) != 0u) ? rw.fb[4] : c4;
+
+    dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3; dst[4] = c4;
+    return true;
+}
+
+template <typename ColIdx, uint32_t Deg>
+inline bool extract_fast_supp_lane_20(uint64_t lo,
+                                      uint64_t hi,
+                                      uint32_t sel_t0,
+                                      uint32_t sel_t1,
+                                      const FastSuppRow20<ColIdx> rows[3],
+                                      ColIdx* dst) noexcept {
+    const uint32_t sel = static_cast<uint32_t>(lo & 0x1Fu);
+    const uint32_t ci  = static_cast<uint32_t>(sel >= sel_t0) + static_cast<uint32_t>(sel >= sel_t1);
+    const FastSuppRow20<ColIdx>& rw = rows[ci];
+
+    const uint64_t x0 = (lo >>  5u) & 0xFFFFFULL;
+    const uint64_t x1 = (lo >> 25u) & 0xFFFFFULL;
+    const uint64_t x2 = ((lo >> 45u) | (hi << 19u)) & 0xFFFFFULL;
+    const uint64_t x3 = (hi >>  1u) & 0xFFFFFULL;
+    const uint64_t x4 = (hi >> 21u) & 0xFFFFFULL;
+
+    const uint64_t p0 = x0 * rw.r[0];
+    const uint64_t p1 = x1 * rw.r[1];
+    const uint64_t p2 = x2 * rw.r[2];
+    const uint64_t p3 = x3 * rw.r[3];
+    const uint64_t p4 = x4 * rw.r[4];
+
+    uint32_t bad = static_cast<uint32_t>((static_cast<uint32_t>(p0) & 0xFFFFFu) < rw.th[0]) |
+                   static_cast<uint32_t>((static_cast<uint32_t>(p1) & 0xFFFFFu) < rw.th[1]) |
+                   static_cast<uint32_t>((static_cast<uint32_t>(p2) & 0xFFFFFu) < rw.th[2]) |
+                   static_cast<uint32_t>((static_cast<uint32_t>(p3) & 0xFFFFFu) < rw.th[3]) |
+                   static_cast<uint32_t>((static_cast<uint32_t>(p4) & 0xFFFFFu) < rw.th[4]);
+    uint64_t p5 = 0ULL;
+    if constexpr (Deg == 6u) {
+        const uint64_t x5 = (hi >> 41u) & 0xFFFFFULL;
+        p5 = x5 * rw.r[5];
+        bad |= static_cast<uint32_t>((static_cast<uint32_t>(p5) & 0xFFFFFu) < rw.th[5]);
+    }
+    if (bad != 0u) [[unlikely]] {
+        return false;
+    }
+
+    const ColIdx c0 = static_cast<ColIdx>(rw.b[0] + static_cast<uint32_t>(p0 >> 20u));
+    ColIdx c1 = static_cast<ColIdx>(rw.b[1] + static_cast<uint32_t>(p1 >> 20u));
+    c1 = (c1 == c0) ? rw.fb[1] : c1;
+    ColIdx c2 = static_cast<ColIdx>(rw.b[2] + static_cast<uint32_t>(p2 >> 20u));
+    c2 = ((static_cast<uint32_t>(c2 == c0) | static_cast<uint32_t>(c2 == c1)) != 0u) ? rw.fb[2] : c2;
+    ColIdx c3 = static_cast<ColIdx>(rw.b[3] + static_cast<uint32_t>(p3 >> 20u));
+    c3 = ((static_cast<uint32_t>(c3 == c0) | static_cast<uint32_t>(c3 == c1) |
+           static_cast<uint32_t>(c3 == c2)) != 0u) ? rw.fb[3] : c3;
+    ColIdx c4 = static_cast<ColIdx>(rw.b[4] + static_cast<uint32_t>(p4 >> 20u));
+    c4 = ((static_cast<uint32_t>(c4 == c0) | static_cast<uint32_t>(c4 == c1) |
+           static_cast<uint32_t>(c4 == c2) | static_cast<uint32_t>(c4 == c3)) != 0u) ? rw.fb[4] : c4;
+
+    dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3; dst[4] = c4;
+    if constexpr (Deg == 6u) {
+        ColIdx c5 = static_cast<ColIdx>(rw.b[5] + static_cast<uint32_t>(p5 >> 20u));
+        c5 = ((static_cast<uint32_t>(c5 == c0) | static_cast<uint32_t>(c5 == c1) |
+               static_cast<uint32_t>(c5 == c2) | static_cast<uint32_t>(c5 == c3) |
+               static_cast<uint32_t>(c5 == c4)) != 0u) ? rw.fb[5] : c5;
+        dst[5] = c5;
+    }
+    return true;
+}
+
 template <typename ColIdx>
 void avx512_sample_pc_support_retry0_impl(uint64_t sup_k0,
                                           uint64_t sup_k1,
@@ -1009,6 +1174,67 @@ void avx512_sample_pc_support_retry0_impl(uint64_t sup_k0,
     size_t rej_cnt = 0u;
     alignas(64) uint64_t lo_arr[8];
     alignas(64) uint64_t hi_arr[8];
+
+    FastSuppRow20<ColIdx> fast_rows_buf[3];
+    FastSuppRow20<ColIdx>* fast_rows = fast_rows_buf;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(fast_rows));
+#endif
+    uint32_t fast_deg = 0u;
+    if (init_fast_supp_rows_20<ColIdx>(rule, fast_rows, &fast_deg)) {
+        size_t fi = 0u;
+        while (fi < count) {
+            const size_t n_batch = ((count - fi) >= 8u) ? 8u : (count - fi);
+            __m512i mids;
+            if (pkt_ids != nullptr) {
+                if (n_batch == 8u) {
+                    mids = _mm512_cvtepu32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pkt_ids + fi)));
+                } else {
+                    const __mmask8 km = static_cast<__mmask8>((1u << n_batch) - 1u);
+                    mids = _mm512_cvtepu32_epi64(_mm256_maskz_loadu_epi32(km, pkt_ids + fi));
+                }
+            } else {
+                const __m256i vbase32 = _mm256_set1_epi32(static_cast<int>(id_base + static_cast<uint32_t>(fi)));
+                mids = _mm512_cvtepu32_epi64(_mm256_add_epi32(vbase32, vramp32));
+            }
+            __m512i vlo, vhi;
+            avx512_siphash_8x2(iv0, iv1, iv2, iv3, vb, vff, mids, _mm512_or_si512(mids, vhi_bit), vlo, vhi);
+            uint64_t* lp = lo_arr;
+            uint64_t* hp = hi_arr;
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__("" : "+r"(lp), "+r"(hp));
+#endif
+
+
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(lp), vlo);
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(hp), vhi);
+            if (fast_deg == 6u) {
+                for (size_t lane = 0u; lane < n_batch; ++lane) {
+                    if (!extract_fast_supp_lane_20<ColIdx, 6u>(
+                            lp[lane], hp[lane], sel_t0, sel_t1, fast_rows, out_supp + (fi + lane) * 6u)) [[unlikely]] {
+                        out_reject_indices[rej_cnt++] = static_cast<uint32_t>(fi + lane);
+                    }
+                }
+            } else if (fast_deg == 24u) {
+                for (size_t lane = 0u; lane < n_batch; ++lane) {
+                    if (!extract_fast_supp_lane_24_deg5<ColIdx>(
+                            lp[lane], hp[lane], sel_t0, sel_t1, fast_rows, out_supp + (fi + lane) * 5u)) [[unlikely]] {
+                        out_reject_indices[rej_cnt++] = static_cast<uint32_t>(fi + lane);
+                    }
+                }
+            } else {
+                for (size_t lane = 0u; lane < n_batch; ++lane) {
+                    if (!extract_fast_supp_lane_20<ColIdx, 5u>(
+                            lp[lane], hp[lane], sel_t0, sel_t1, fast_rows, out_supp + (fi + lane) * 5u)) [[unlikely]] {
+                        out_reject_indices[rej_cnt++] = static_cast<uint32_t>(fi + lane);
+                    }
+                }
+            }
+            fi += n_batch;
+        }
+        *out_reject_count = rej_cnt;
+        return;
+    }
 
     size_t i = 0u;
     while (i < count) {
@@ -1458,8 +1684,8 @@ WH3_AVX512_NOINLINE void avx512_gfni_m4ri_strip_le8(uint64_t* H_aug,
         return nib;
     };
 
-    auto sweep_with = [&](uint32_t stride_w, auto xor_acc_fn) noexcept {
-        auto sweep_range = [&](uint32_t r_beg, uint32_t r_end) noexcept {
+    auto sweep_with = WH3_ZMM_CAP(uint32_t stride_w, auto xor_acc_fn) noexcept {
+        auto sweep_range = WH3_ZMM_CAP(uint32_t r_beg, uint32_t r_end) noexcept {
             for (uint32_t r = r_beg; r < r_end; ++r) {
                 uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
                 const uint32_t nib = extract_nib(rr);
@@ -1472,7 +1698,7 @@ WH3_AVX512_NOINLINE void avx512_gfni_m4ri_strip_le8(uint64_t* H_aug,
         sweep_range(blk_row_end, q);
     };
 
-    auto build_gray4 = [&](uint32_t stride_w, auto zero_fn, auto ld_fn, auto st_fn, auto xor_fn) noexcept {
+    auto build_gray4 = WH3_ZMM_CAP(uint32_t stride_w, auto zero_fn, auto ld_fn, auto st_fn, auto xor_fn) noexcept {
         if (blk_cnt == 1u) {
             st_fn(m4ri_tbl, zero_fn());
             st_fn(m4ri_tbl + stride_w, ld_fn(H_aug + static_cast<size_t>(blk_row_start) * row_words + w_off));
@@ -1730,7 +1956,7 @@ uint32_t avx512_gfni_m4ri_rref(uint64_t* H_aug,
                 avx512_xor_copy_u64_words(dt, pt, pr, rem_w);
                 prev_g = cur_g;
             }
-            auto sweep_range = [&](uint32_t r_beg, uint32_t r_end) noexcept {
+            auto sweep_range = WH3_ZMM_CAP(uint32_t r_beg, uint32_t r_end) noexcept {
                 for (uint32_t r = r_beg; r < r_end; ++r) {
                     uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
                     uint32_t nib = 0u;
@@ -1774,7 +2000,7 @@ void avx512_reverse_tag_prop_96_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
     auto st128 = [](Wh3Tag96* p, __m128i v) noexcept {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v);
     };
-    auto xor128 = [&](uint32_t idx, __m128i v) noexcept {
+    auto xor128 = WH3_ZMM_CAP(uint32_t idx, __m128i v) noexcept {
         Wh3Tag96* p = TT + idx;
         st128(p, _mm_xor_si128(ld128(p), v));
     };
@@ -2063,6 +2289,7 @@ WH3_AVX512_NOINLINE bool avx512_gfni_execute_pencil_64(const Wh3PencilSchedule* 
         }
     }
 
+    if (num_rec == 0u && m == h && f == h) return true;
     __m512i err_or = _mm512_setzero_si512();
     for (uint32_t r = 0u; r < h; ++r) {
         __m512i acc = _mm512_loadu_si512(rhs_h_x64 + static_cast<size_t>(r) * 64u);
@@ -2115,7 +2342,7 @@ WH3_AVX512_NOINLINE bool avx512_gfni_verify_pencil_fused(const uint8_t* x_transp
             const __m512i vmB1 = _mm512_set1_epi64(static_cast<long long>(mB1));
             const uint8_t* sba = x_transposed + static_cast<size_t>(bj) * 512u;
             const uint8_t* sbb = sba + 512u;
-            auto pair_row = [&](__m512i& accA, __m512i& accB, size_t roff) noexcept {
+            auto pair_row = WH3_ZMM_CAP(__m512i& accA, __m512i& accB, size_t roff) noexcept {
                 const __m512i sa = _mm512_loadu_si512(sba + roff);
                 const __m512i sb = _mm512_loadu_si512(sbb + roff);
                 accA = _mm512_ternarylogic_epi64(
@@ -2138,7 +2365,7 @@ WH3_AVX512_NOINLINE bool avx512_gfni_verify_pencil_fused(const uint8_t* x_transp
                 const __m512i vmA = _mm512_set1_epi64(static_cast<long long>(mA));
                 const __m512i vmB = _mm512_set1_epi64(static_cast<long long>(mB));
                 const uint8_t* sb = x_transposed + static_cast<size_t>(bj) * 512u;
-                auto one_row = [&](__m512i& accA, __m512i& accB, size_t roff) noexcept {
+                auto one_row = WH3_ZMM_CAP(__m512i& accA, __m512i& accB, size_t roff) noexcept {
                     const __m512i sv = _mm512_loadu_si512(sb + roff);
                     accA = _mm512_xor_si512(accA, _mm512_gf2p8affine_epi64_epi8(sv, vmA, 0));
                     accB = _mm512_xor_si512(accB, _mm512_gf2p8affine_epi64_epi8(sv, vmB, 0));
@@ -2154,7 +2381,7 @@ WH3_AVX512_NOINLINE bool avx512_gfni_verify_pencil_fused(const uint8_t* x_transp
 
         const uint32_t base_r = bi * 8u;
         const uint8_t* rp = rhs_h_x64 + static_cast<size_t>(base_r) * 64u;
-        auto chk_row = [&](__m512i ra, __m512i rb, size_t roff) noexcept -> __m512i {
+        auto chk_row = WH3_ZMM_CAP(__m512i ra, __m512i rb, size_t roff) noexcept -> __m512i {
             const __m512i vr = _mm512_loadu_si512(rp + roff);
             return _mm512_ternarylogic_epi64(vr, ra, avx512_gf64_xt_vec(rb, vpoly), 0x96);
         };
@@ -2221,7 +2448,8 @@ WH3_AVX512_NOINLINE bool avx512_gfni_execute_pencil_64_panels_impl(const Wh3Penc
             avx512_gfni_priv_fwd_copy_pad(y_buf, y_buf, m, m_blk);
             uint8_t* x_t_dst = (x_transposed_out != nullptr && f_blk <= h_blk) ? x_transposed_out : x_tmp;
             avx512_gfni_panel_matvec_t<false, false>(x_t_dst, y_buf, panels->W_core_gfni, f_blk, m_blk);
-            if (!avx512_gfni_verify_pencil_fused(
+            if (!(m == h && f == h) &&
+                !avx512_gfni_verify_pencil_fused(
                     x_t_dst, panels->orig_A_gfni, panels->orig_B_gfni, rhs_h_x64, h, h_blk, f_blk)) {
                 return false;
             }
@@ -3043,7 +3271,7 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe,
     };
 
     if (strip_len == 64u && deg == 5u) {
-        auto emit_one_5 = [&](const ColIdx* cs) noexcept -> __m512i {
+        auto emit_one_5 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
@@ -3198,7 +3426,7 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe,
     }
 
     if (strip_len == 64u && deg == 6u) {
-        auto emit_one_6 = [&](const ColIdx* cs) noexcept -> __m512i {
+        auto emit_one_6 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
