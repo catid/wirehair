@@ -103,7 +103,30 @@ fn all_flags_supported(root: &Path, is_msvc: bool, required: &[&str]) -> bool {
         .all(|&f| probe.is_flag_supported(f).unwrap_or(false))
 }
 
-fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool) {
+fn collect_gcda_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_gcda_files(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("gcda") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn require_nonempty_pgo_dir() -> String {
+    let raw = env::var("WH_PGO_DIR").expect("WH_PGO_DIR must be set when WH_PGO_MODE != OFF");
+    let trimmed = raw.trim().to_string();
+    assert!(
+        !trimmed.is_empty(),
+        "WH_PGO_DIR must be a non-empty path when WH_PGO_MODE != OFF"
+    );
+    trimmed
+}
+
+fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
     if is_msvc {
         return;
     }
@@ -112,27 +135,69 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool) {
     if mode_uc == "OFF" || mode_uc.is_empty() {
         return;
     }
-    let pgo_dir = env::var("WH_PGO_DIR").expect("WH_PGO_DIR must be set when WH_PGO_MODE != OFF");
+    let pgo_dir = require_nonempty_pgo_dir();
     let comp = b.get_compiler();
     let is_clang = comp.is_like_clang();
     match mode_uc.as_str() {
         "GENERATE" => {
-            let _ = std::fs::create_dir_all(&pgo_dir);
+            std::fs::create_dir_all(&pgo_dir)
+                .unwrap_or_else(|e| panic!("Failed to create WH_PGO_DIR '{}': {}", pgo_dir, e));
             b.flag(&format!("-fprofile-generate={}", pgo_dir));
         }
         "USE" => {
             if is_clang {
-                let prof_file = Path::new(&pgo_dir).join("default.profdata");
-                let use_arg = if prof_file.is_file() {
-                    prof_file.display().to_string()
+                let p_path = Path::new(&pgo_dir);
+                let prof_path = if p_path.is_dir() {
+                    p_path.join("default.profdata")
                 } else {
-                    pgo_dir
+                    p_path.to_path_buf()
                 };
-                b.flag(&format!("-fprofile-use={}", use_arg));
+                assert!(
+                    prof_path.is_file(),
+                    "WH_PGO_MODE=USE (Clang): profile file '{}' does not exist",
+                    prof_path.display()
+                );
+                if emit_rerun {
+                    println!("cargo:rerun-if-changed={}", prof_path.display());
+                }
+                b.flag(&format!("-fprofile-use={}", prof_path.display()));
                 b.flag("-Wno-profile-instr-out-of-date");
                 b.flag("-Wno-profile-instr-unprofiled");
                 b.flag("-Wno-backend-plugin");
             } else {
+                let p_path = Path::new(&pgo_dir);
+                assert!(
+                    p_path.is_dir(),
+                    "WH_PGO_MODE=USE (GCC): WH_PGO_DIR '{}' does not exist or is not a directory",
+                    pgo_dir
+                );
+                let mut gcdas = Vec::new();
+                collect_gcda_files(p_path, &mut gcdas);
+                let out_dir = env::var("OUT_DIR").unwrap_or_default();
+                let mangled_out: String = out_dir
+                    .chars()
+                    .map(|c| if c == '/' || c == '\\' || c == ':' { '#' } else { c })
+                    .collect();
+                let matching: Vec<&PathBuf> = gcdas
+                    .iter()
+                    .filter(|g| {
+                        let s = g.to_string_lossy();
+                        (!mangled_out.is_empty() && s.contains(&mangled_out))
+                            || (!out_dir.is_empty() && s.contains(&out_dir))
+                    })
+                    .collect();
+                assert!(
+                    !matching.is_empty(),
+                    "WH_PGO_MODE=USE (GCC): found 0 .gcda files matching OUT_DIR '{}' in WH_PGO_DIR '{}'.                      Run WH_PGO_MODE=GENERATE and WH_PGO_MODE=USE with the same CARGO_TARGET_DIR.",
+                    out_dir,
+                    pgo_dir
+                );
+                if emit_rerun {
+                    println!("cargo:rerun-if-changed={}", pgo_dir);
+                    for g in &matching {
+                        println!("cargo:rerun-if-changed={}", g.display());
+                    }
+                }
                 b.flag(&format!("-fprofile-use={}", pgo_dir));
                 b.flag("-fprofile-correction");
                 b.flag("-fprofile-partial-training");
@@ -143,7 +208,49 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool) {
     }
 }
 
-fn emit_pgo_link_flags(is_msvc: bool, target_arch: &str) {
+fn find_clang_profile_runtime(comp: &cc::Tool, target_arch: &str, target_os: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<String> = Vec::new();
+    if target_os == "macos" || target_os == "ios" {
+        candidates.push("libclang_rt.profile_osx.a".to_string());
+    }
+    candidates.push("libclang_rt.profile.a".to_string());
+    candidates.push(format!("libclang_rt.profile-{}.a", target_arch));
+    if target_arch == "aarch64" {
+        candidates.push("libclang_rt.profile-arm64.a".to_string());
+    }
+
+    // 1. Query `clang --print-runtime-dir` (multiarch layout on Clang 16..20, e.g. Linux aarch64 & macOS)
+    if let Ok(out) = comp.to_command().arg("--print-runtime-dir").output() {
+        if out.status.success() {
+            let rt_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            for name in &candidates {
+                let p = rt_dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 2. Query `clang --print-file-name=<candidate>`
+    for name in &candidates {
+        if let Ok(out) = comp
+            .to_command()
+            .arg(format!("--print-file-name={}", name))
+            .output()
+        {
+            if out.status.success() {
+                let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn emit_pgo_link_flags(is_msvc: bool, target_arch: &str, target_os: &str) {
     if is_msvc {
         return;
     }
@@ -151,21 +258,27 @@ fn emit_pgo_link_flags(is_msvc: bool, target_arch: &str) {
     if mode.trim().to_ascii_uppercase() != "GENERATE" {
         return;
     }
+    let _ = require_nonempty_pgo_dir();
     let comp = cc::Build::new().cpp(true).get_compiler();
     if comp.is_like_clang() {
-        let rt_name = format!("libclang_rt.profile-{}.a", target_arch);
-        if let Ok(out) = comp.to_command().arg(format!("--print-file-name={}", rt_name)).output() {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if Path::new(&p).is_file() {
-                    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-                    let dst = out_dir.join("libwh3_clang_rt_profile.a");
-                    let _ = std::fs::copy(&p, &dst);
-                    println!("cargo:rustc-link-search=native={}", out_dir.display());
-                    println!("cargo:rustc-link-lib=static:+whole-archive=wh3_clang_rt_profile");
-                }
-            }
-        }
+        let rt_path = find_clang_profile_runtime(&comp, target_arch, target_os).unwrap_or_else(|| {
+            panic!(
+                "WH_PGO_MODE=GENERATE (Clang): failed to locate libclang_rt.profile archive for arch='{}' os='{}'.                  Install compiler-rt / libclang-rt-dev for your Clang toolchain.",
+                target_arch, target_os
+            )
+        });
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let dst = out_dir.join("libwh3_clang_rt_profile.a");
+        std::fs::copy(&rt_path, &dst).unwrap_or_else(|e| {
+            panic!(
+                "WH_PGO_MODE=GENERATE (Clang): failed to copy '{}' to '{}': {}",
+                rt_path.display(),
+                dst.display(),
+                e
+            )
+        });
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static:+whole-archive=wh3_clang_rt_profile");
     } else if comp.is_like_gnu() {
         println!("cargo:rustc-link-lib=gcov");
     }
@@ -361,7 +474,7 @@ fn main() {
     for leaf in &active_leaves {
         core.define(leaf.macro_name, "1");
     }
-    apply_opt_pgo(&mut core, is_msvc);
+    apply_opt_pgo(&mut core, is_msvc, true);
     core.compile("wirehair_v3_core");
 
     // 2. Compile each SIMD leaf in its own isolated TU/archive.
@@ -377,9 +490,10 @@ fn main() {
         for &f in leaf.flags {
             lb.flag(f);
         }
-        apply_opt_pgo(&mut lb, is_msvc);
+        apply_opt_pgo(&mut lb, is_msvc, false);
         lb.compile(leaf.lib_name);
     }
 
-    emit_pgo_link_flags(is_msvc, &target_arch);
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    emit_pgo_link_flags(is_msvc, &target_arch, &target_os);
 }

@@ -342,11 +342,17 @@ inline void transpose_8x8_bytes_u64(uint64_t x[8]) noexcept {
 }
 
 // Branch-free 5-stage 32x32 bit-matrix transpose on `m[0..31]` (packs pairs into 16 uint64_t registers!)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define WH3_X86_DEBLOAT_NOINLINE inline
+#define wh3_transpose_64x64_local(m) wh3_transpose_64x64(m)
+#else
+#define WH3_X86_DEBLOAT_NOINLINE WH3_NOINLINE
 WH3_NOINLINE void wh3_transpose_64x64_local(uint64_t m[64]) noexcept {
     wh3_transpose_64x64(m);
 }
+#endif
 
-WH3_NOINLINE void wh3_transpose_32x32_u64(uint64_t m[32]) noexcept {
+WH3_X86_DEBLOAT_NOINLINE void wh3_transpose_32x32_u64(uint64_t m[32]) noexcept {
     for (uint32_t i = 0u; i < 32u; i += 2u) {
         const uint64_t a0 = m[i], a1 = m[i + 1u];
         const uint64_t t  = ((a0 >> 1u) ^ a1) & 0x55555555ULL;
