@@ -239,7 +239,14 @@ if(NOT MSVC)
         list(APPEND WIREHAIR_OPT_LINK_OPTIONS "${WH_LTO_FLAG}")
     endif()
 
+    set(WIREHAIR_PGO_OBJECT_DEPENDS "")
     string(TOUPPER "${WH_PGO_MODE}" WH_PGO_UC)
+    if(WH_PGO_UC STREQUAL "GENERATE" OR WH_PGO_UC STREQUAL "USE")
+        string(STRIP "${WH_PGO_DIR}" _wh_pgo_dir_trimmed)
+        if(_wh_pgo_dir_trimmed STREQUAL "")
+            message(FATAL_ERROR "WH_PGO_DIR must be a non-empty path when WH_PGO_MODE='${WH_PGO_MODE}'")
+        endif()
+    endif()
     if(WH_PGO_UC STREQUAL "GENERATE")
         file(MAKE_DIRECTORY "${WH_PGO_DIR}")
         list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
@@ -247,28 +254,81 @@ if(NOT MSVC)
         list(APPEND WIREHAIR_OPT_LINK_OPTIONS
             "-fprofile-generate=${WH_PGO_DIR}")
     elseif(WH_PGO_UC STREQUAL "USE")
+        set(_wh_clang_prof "${WH_PGO_DIR}")
+        if(IS_DIRECTORY "${WH_PGO_DIR}" AND EXISTS "${WH_PGO_DIR}/default.profdata")
+            set(_wh_clang_prof "${WH_PGO_DIR}/default.profdata")
+        endif()
+        set(_wh_has_clang_prof FALSE)
+        if(EXISTS "${_wh_clang_prof}" AND NOT IS_DIRECTORY "${_wh_clang_prof}")
+            set(_wh_has_clang_prof TRUE)
+        endif()
+
+        string(REGEX REPLACE "[/:\\]" "#" _wh_bdir_mangled "${CMAKE_BINARY_DIR}")
+        set(_wh_gcda_matching "")
+        if(IS_DIRECTORY "${WH_PGO_DIR}")
+            file(GLOB _wh_gcda_flat "${WH_PGO_DIR}/*${_wh_bdir_mangled}#*.gcda")
+            file(GLOB_RECURSE _wh_gcda_sub "${WH_PGO_DIR}${CMAKE_BINARY_DIR}/*.gcda")
+            list(APPEND _wh_gcda_matching ${_wh_gcda_flat} ${_wh_gcda_sub})
+            list(REMOVE_DUPLICATES _wh_gcda_matching)
+        endif()
+
+        # Primary library & V3 language is CXX: enforce fail-closed profile presence for CXX
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            set(_wh_clang_prof "${WH_PGO_DIR}")
-            if(IS_DIRECTORY "${WH_PGO_DIR}" AND EXISTS "${WH_PGO_DIR}/default.profdata")
-                set(_wh_clang_prof "${WH_PGO_DIR}/default.profdata")
+            if(NOT _wh_has_clang_prof)
+                message(FATAL_ERROR
+                    "WH_PGO_MODE=USE (Clang): profile file '${_wh_clang_prof}' not found. "
+                    "Merge .profraw files with llvm-profdata merge -output=${WH_PGO_DIR}/default.profdata first.")
             endif()
+            list(APPEND WIREHAIR_PGO_OBJECT_DEPENDS "${_wh_clang_prof}")
             list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
-                "-fprofile-use=${_wh_clang_prof}"
-                -Wno-profile-instr-out-of-date
-                -Wno-profile-instr-unprofiled
-                -Wno-backend-plugin)
+                "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-use=${_wh_clang_prof}>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-out-of-date>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-unprofiled>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-backend-plugin>")
             list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-                "-fprofile-use=${_wh_clang_prof}")
+                "$<$<LINK_LANGUAGE:CXX>:-fprofile-use=${_wh_clang_prof}>")
         else()
+            if(NOT _wh_gcda_matching)
+                message(FATAL_ERROR
+                    "WH_PGO_MODE=USE (GCC): no .gcda profile files matching build directory '${CMAKE_BINARY_DIR}' "
+                    "found in WH_PGO_DIR='${WH_PGO_DIR}'. GCC encodes the build directory into .gcda paths; "
+                    "configure WH_PGO_MODE=GENERATE and WH_PGO_MODE=USE in the SAME build directory (-B <same_dir>).")
+            endif()
+            list(APPEND WIREHAIR_PGO_OBJECT_DEPENDS ${_wh_gcda_matching})
             list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
-                "-fprofile-use=${WH_PGO_DIR}"
-                -fprofile-correction
-                -fprofile-partial-training
-                -Wno-missing-profile)
+                "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-use=${WH_PGO_DIR}>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-correction>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-partial-training>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-profile>")
             list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-                "-fprofile-use=${WH_PGO_DIR}"
-                -fprofile-correction
-                -Wno-missing-profile)
+                "$<$<LINK_LANGUAGE:CXX>:-fprofile-use=${WH_PGO_DIR}>"
+                "$<$<LINK_LANGUAGE:CXX>:-fprofile-correction>"
+                "$<$<LINK_LANGUAGE:CXX>:-Wno-missing-profile>")
+        endif()
+
+        # Per-language C target handling (supports mixed Clang C + GCC CXX and GCC C + Clang CXX cleanly)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+            if(_wh_has_clang_prof)
+                list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>"
+                    "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
+                    "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
+                    "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
+                list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                    "$<$<LINK_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>")
+            endif()
+        else()
+            if(_wh_gcda_matching)
+                list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
+                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-correction>"
+                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-partial-training>"
+                    "$<$<COMPILE_LANGUAGE:C>:-Wno-missing-profile>")
+                list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                    "$<$<LINK_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
+                    "$<$<LINK_LANGUAGE:C>:-fprofile-correction>"
+                    "$<$<LINK_LANGUAGE:C>:-Wno-missing-profile>")
+            endif()
         endif()
     elseif(NOT WH_PGO_UC STREQUAL "OFF")
         message(FATAL_ERROR "Unknown WH_PGO_MODE='${WH_PGO_MODE}' (expected OFF, GENERATE, or USE)")
@@ -298,6 +358,17 @@ function(wirehair_apply_project_options target)
     if(WIREHAIR_OPT_COMPILE_OPTIONS)
         target_compile_options(${target} PRIVATE
             ${WIREHAIR_OPT_COMPILE_OPTIONS})
+    endif()
+    if(WIREHAIR_PGO_OBJECT_DEPENDS)
+        get_target_property(_wh_tgt_srcs ${target} SOURCES)
+        if(_wh_tgt_srcs)
+            foreach(_wh_src IN LISTS _wh_tgt_srcs)
+                if(NOT _wh_src MATCHES "^\\$<")
+                    set_property(SOURCE "${_wh_src}" DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                        APPEND PROPERTY OBJECT_DEPENDS ${WIREHAIR_PGO_OBJECT_DEPENDS})
+                endif()
+            endforeach()
+        endif()
     endif()
     get_target_property(_wirehair_target_type ${target} TYPE)
     if(WIREHAIR_OPT_LINK_OPTIONS AND

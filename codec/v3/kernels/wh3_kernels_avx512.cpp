@@ -45,11 +45,11 @@ namespace {
 inline constexpr uint64_t kMask48 = (uint64_t{1u} << 48u) - 1u;
 
 template <typename ColIdx>
-inline constexpr ColIdx col_sentinel() noexcept {
+WH3_AVX512_ALWAYS_INLINE constexpr ColIdx col_sentinel() noexcept {
     return static_cast<ColIdx>(~ColIdx{0u});
 }
 
-inline uint32_t ctz64_fast(uint64_t x) noexcept {
+WH3_AVX512_ALWAYS_INLINE uint32_t ctz64_fast(uint64_t x) noexcept {
 #if defined(_MSC_VER) && defined(_M_X64)
     unsigned long idx = 0u;
     _BitScanForward64(&idx, x);
@@ -68,7 +68,7 @@ inline uint32_t ctz64_fast(uint64_t x) noexcept {
 #endif
 }
 
-inline uint32_t popcnt64_fast(uint64_t x) noexcept {
+WH3_AVX512_ALWAYS_INLINE uint32_t popcnt64_fast(uint64_t x) noexcept {
 #if defined(_MSC_VER) && defined(_M_X64)
     return static_cast<uint32_t>(__popcnt64(x));
 #elif defined(_MSC_VER)
@@ -79,7 +79,7 @@ inline uint32_t popcnt64_fast(uint64_t x) noexcept {
 #endif
 }
 
-inline __m512i load_strip_u512(const uint8_t* src, size_t strip_len) noexcept {
+WH3_AVX512_ALWAYS_INLINE __m512i load_strip_u512(const uint8_t* src, size_t strip_len) noexcept {
     if (strip_len == 64u) {
         return _mm512_loadu_si512(src);
     }
@@ -87,7 +87,7 @@ inline __m512i load_strip_u512(const uint8_t* src, size_t strip_len) noexcept {
     return _mm512_maskz_loadu_epi8(km, src);
 }
 
-inline void store_strip_u512(uint8_t* dst, __m512i v, size_t strip_len) noexcept {
+WH3_AVX512_ALWAYS_INLINE void store_strip_u512(uint8_t* dst, __m512i v, size_t strip_len) noexcept {
     if (strip_len == 64u) {
         _mm512_storeu_si512(dst, v);
     } else {
@@ -96,7 +96,7 @@ inline void store_strip_u512(uint8_t* dst, __m512i v, size_t strip_len) noexcept
     }
 }
 
-inline __m512i load_rhs_512(const uint8_t* const* input_ptrs,
+WH3_AVX512_ALWAYS_INLINE __m512i load_rhs_512(const uint8_t* const* input_ptrs,
                             uint32_t pkt_count,
                             uint32_t row,
                             size_t off,
@@ -578,7 +578,7 @@ inline __m512i avx512_gf64_mul_vec(__m512i va, uint64_t scalar) noexcept {
     return _mm512_xor_si512(vT, _mm512_slli_epi64(vQ, 3));
 }
 
-inline __m512i avx512_gf64_xt_vec(__m512i va, __m512i vpoly) noexcept {
+WH3_AVX512_ALWAYS_INLINE __m512i avx512_gf64_xt_vec(__m512i va, __m512i vpoly) noexcept {
     const __m512i mask = _mm512_srai_epi64(va, 63);
     const __m512i shl  = _mm512_add_epi64(va, va);
     return _mm512_ternarylogic_epi64(shl, mask, vpoly, 0x78);
@@ -1104,7 +1104,7 @@ void avx512_sample_pc_support_retry0_u32(uint64_t sup_k0, uint64_t sup_k1, const
 // ============================================================================
 
 template <typename ColIdx>
-inline void avx512_get_plan_row(const Wh3SparseStripPlanT<ColIdx>& plan,
+WH3_AVX512_ALWAYS_INLINE void avx512_get_plan_row(const Wh3SparseStripPlanT<ColIdx>& plan,
                                 uint32_t row,
                                 const ColIdx** out_ptr,
                                 uint32_t* out_len) noexcept {
