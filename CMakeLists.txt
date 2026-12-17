@@ -249,10 +249,17 @@ if(NOT MSVC)
     endif()
     if(WH_PGO_UC STREQUAL "GENERATE")
         file(MAKE_DIRECTORY "${WH_PGO_DIR}")
-        list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
-            "-fprofile-generate=${WH_PGO_DIR}")
-        list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-            "-fprofile-generate=${WH_PGO_DIR}")
+        if(CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+            list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                "-fprofile-generate=${WH_PGO_DIR}")
+            list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                "-fprofile-generate=${WH_PGO_DIR}")
+        else()
+            list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-generate=${WH_PGO_DIR}>")
+            list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                "$<$<LINK_LANGUAGE:CXX>:-fprofile-generate=${WH_PGO_DIR}>")
+        endif()
     elseif(WH_PGO_UC STREQUAL "USE")
         set(_wh_clang_prof "${WH_PGO_DIR}")
         if(IS_DIRECTORY "${WH_PGO_DIR}" AND EXISTS "${WH_PGO_DIR}/default.profdata")
@@ -306,28 +313,31 @@ if(NOT MSVC)
                 "$<$<LINK_LANGUAGE:CXX>:-Wno-missing-profile>")
         endif()
 
-        # Per-language C target handling (supports mixed Clang C + GCC CXX and GCC C + Clang CXX cleanly)
-        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-            if(_wh_has_clang_prof)
-                list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
-                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>"
-                    "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
-                    "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
-                    "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
-                list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-                    "$<$<LINK_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>")
-            endif()
-        else()
-            if(_wh_gcda_matching)
-                list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
-                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
-                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-correction>"
-                    "$<$<COMPILE_LANGUAGE:C>:-fprofile-partial-training>"
-                    "$<$<COMPILE_LANGUAGE:C>:-Wno-missing-profile>")
-                list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-                    "$<$<LINK_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
-                    "$<$<LINK_LANGUAGE:C>:-fprofile-correction>"
-                    "$<$<LINK_LANGUAGE:C>:-Wno-missing-profile>")
+        # Instrument C consumer targets only when C and CXX share the same compiler/runtime;
+        # libwirehair itself has 0 .c files, so mixed C/CXX toolchains safely skip C PGO flags.
+        if(CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+            if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+                if(_wh_has_clang_prof)
+                    list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                        "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>"
+                        "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
+                        "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
+                        "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
+                    list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                        "$<$<LINK_LANGUAGE:C>:-fprofile-use=${_wh_clang_prof}>")
+                endif()
+            else()
+                if(_wh_gcda_matching)
+                    list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                        "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
+                        "$<$<COMPILE_LANGUAGE:C>:-fprofile-correction>"
+                        "$<$<COMPILE_LANGUAGE:C>:-fprofile-partial-training>"
+                        "$<$<COMPILE_LANGUAGE:C>:-Wno-missing-profile>")
+                    list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                        "$<$<LINK_LANGUAGE:C>:-fprofile-use=${WH_PGO_DIR}>"
+                        "$<$<LINK_LANGUAGE:C>:-fprofile-correction>"
+                        "$<$<LINK_LANGUAGE:C>:-Wno-missing-profile>")
+                endif()
             endif()
         endif()
     elseif(NOT WH_PGO_UC STREQUAL "OFF")
