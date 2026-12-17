@@ -1,0 +1,18 @@
+[package]
+name = "wh3_raptorq_shootout"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Apples-to-apples RFC 6330 RaptorQ (cberner/raptorq + ursoid-tech/nanorq) vs Wirehair V3 shootout harness"
+
+[dependencies]
+wirehair-sys = { path = "../../bindings/rust/wirehair-sys" }
+raptorq = { git = "https://github.com/cberner/raptorq.git", rev = "3bec7755fe01c9ad232355838d4a9cc56ca8f386" }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
