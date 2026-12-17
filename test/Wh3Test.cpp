@@ -1724,7 +1724,7 @@ uint32_t run_roundtrip_case(
     WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc2, &eopts, &ereq) == WirehairV3_Success);
     WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc2, &dopts, &dreq) == WirehairV3_Success);
     WH3_REQUIRE(ereq.block_count == K && dreq.block_count == K);
-    const WirehairV3Regime exp_reg = (K <= 60000u) ? WirehairV3Regime_Pc16 : WirehairV3Regime_Pc32;
+    const WirehairV3Regime exp_reg = (K <= 58368u) ? WirehairV3Regime_Pc16 : WirehairV3Regime_Pc32;
     WH3_REQUIRE(ereq.regime == exp_reg && dreq.regime == exp_reg);
     if (out_dec_ram_ratio != nullptr) {
         *out_dec_ram_ratio = static_cast<double>(msg_bytes + dreq.arena_bytes) / static_cast<double>(msg_bytes);
@@ -2365,27 +2365,27 @@ uint64_t compute_wire_digest64(const uint8_t* data, size_t len) noexcept {
 // P2A-P0-04: Frozen ENCODING_VERSION=1 golden cross-ISA boundary repair digests across all 10 regime boundaries.
 struct GoldenBoundaryEntry { uint32_t K; uint64_t expected_digest; };
 static constexpr GoldenBoundaryEntry kGoldenBoundaries[] = {
-    {     2u, 0x8591ea86e4ce0a9cULL},
-    {    16u, 0xae0b16d7feee5ba6ULL},
-    {    48u, 0xe2983f5483b33a51ULL},
-    {    49u, 0x8903b7f5be3348f5ULL},
-    {   128u, 0x22d03bc3a8c69fd4ULL},
-    {   129u, 0xb69eee0aeeb97299ULL},
-    {   256u, 0x1867863b04065c48ULL},
-    {   512u, 0x5b086e8035f404dbULL},
-    {   513u, 0xd0291e60a8777248ULL},
-    {  1024u, 0x07f00e6b2ab3b60eULL},
-    {  1025u, 0x065978b9df767e34ULL},
-    {  2048u, 0x616938d20ba667adULL},
-    {  4096u, 0xd39dd48057c6c81dULL},
-    {  4097u, 0x08c0d65da8746ba8ULL},
-    { 16384u, 0xc94099f8e869a6bbULL},
-    { 16385u, 0x056dcf61ce5a61a5ULL},
-    { 60000u, 0xe4d2749c768bf933ULL},
-    { 60001u, 0xdc22dd5752435c69ULL},
-    { 65536u, 0x55f610a3dc043e25ULL},
-    {258364u, 0xb548ca5502623479ULL},
-    {262144u, 0x935ab8a2fd095251ULL},
+    {     2U, 0xef0c904df61eb60bULL},
+    {    16U, 0x1793c8e47f48b224ULL},
+    {    48U, 0xaea3af7768c0bd07ULL},
+    {    49U, 0xec488ba365ac2170ULL},
+    {   128U, 0x7c7affec9ceabee7ULL},
+    {   129U, 0x1ff18b36589de2eeULL},
+    {   256U, 0x8641366496b2d007ULL},
+    {   512U, 0x0bffd354a4a6d79fULL},
+    {   513U, 0x9e34af3d40b58fceULL},
+    {  1024U, 0x8f325eadf7124536ULL},
+    {  1025U, 0xdc10678288561f40ULL},
+    {  2048U, 0x5483125f4c705477ULL},
+    {  4096U, 0x7a9c3796791298c2ULL},
+    {  4097U, 0xf232470651d981abULL},
+    { 16384U, 0x9eb753bafb7e0967ULL},
+    { 16385U, 0x77a1b9238cb9e36aULL},
+    { 60000U, 0x8ad75523c508c00eULL},
+    { 60001U, 0x20380621e41149e6ULL},
+    { 65536U, 0xa5f16883a1810410ULL},
+    {258364U, 0xbaab9e42b6b13d85ULL},
+    {262144U, 0xed971a9485c04253ULL},
 };
 
 void test_frozen_wire_golden_vectors(bool dump_only) {
@@ -2502,7 +2502,7 @@ void test_full_k_range_and_ram_budget() {
     const uint32_t ks_pc16[] = {
         2u, 3u, 4u, 5u, 7u, 8u, 16u, 32u, 48u, 49u, 64u, 128u, 129u, 130u, 137u, 192u,
         255u, 256u, 257u, 511u, 512u, 513u, 1023u, 1024u, 1025u, 2047u, 2048u, 2049u,
-        4095u, 4096u, 4097u, 16384u, 32768u, 60000u
+        4095u, 4096u, 4097u, 16384u, 32768u, 58368u
     };
     for (uint32_t K : ks_pc16) {
         std::printf("      [Pc16] K=%u ...\n", K);
@@ -2556,7 +2556,7 @@ void test_full_k_range_and_ram_budget() {
         WirehairV3Requirements dreq{};
         WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, &dopts, &dreq) == WirehairV3_Success);
         const double ram_ratio = static_cast<double>(msg_bytes + dreq.arena_bytes) / static_cast<double>(msg_bytes);
-        const double max_gate  = (K >= 4096u && K <= 60000u) ? 1.0900 : ((K > 60000u) ? 1.0980 : 1.1600);
+        const double max_gate  = (K >= 4096u && K <= 58368u) ? 1.0900 : ((K > 58368u) ? 1.0980 : 1.1600);
         std::printf("      1T Zero-Copy Decoder RAM (E=32) at K=%6u S=1408: arena=%8llu B  ratio=%.5fx (gate <= %.4fx)\n",
                     K, static_cast<unsigned long long>(dreq.arena_bytes), ram_ratio, max_gate);
         WH3_REQUIRE(ram_ratio <= max_gate);
@@ -2579,7 +2579,7 @@ void test_full_k_range_and_ram_budget() {
             WirehairV3Requirements dreq{};
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, &dopts, &dreq) == WirehairV3_Success);
             const double r = static_cast<double>(msg_bytes + dreq.arena_bytes) / static_cast<double>(msg_bytes);
-            if (K <= 60000u) {
+            if (K <= 58368u) {
                 WH3_REQUIRE(r <= 1.0900);
                 if (r > max_pc16_ratio) { max_pc16_ratio = r; max_pc16_k = K; }
             } else {

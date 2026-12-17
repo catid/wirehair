@@ -403,7 +403,7 @@ struct Wh3PcParams {
 bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept;
 
 static inline WirehairV3Regime wh3_select_regime(uint32_t k) noexcept {
-    return (k <= 60000u) ? WirehairV3Regime_Pc16 : WirehairV3Regime_Pc32;
+    return (k <= 58368u) ? WirehairV3Regime_Pc16 : WirehairV3Regime_Pc32;
 }
 
 static inline bool wh3_use_u32_indices(const Wh3PcParams& pm, uint32_t max_extra_repairs) noexcept {
