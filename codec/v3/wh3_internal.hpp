@@ -27,12 +27,15 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define WH3_NOINLINE __attribute__((noinline))
+#define WH3_COLD __attribute__((noinline, cold))
 #define WH3_ALWAYS_INLINE __attribute__((always_inline)) inline
 #elif defined(_MSC_VER)
 #define WH3_NOINLINE __declspec(noinline)
+#define WH3_COLD __declspec(noinline)
 #define WH3_ALWAYS_INLINE __forceinline
 #else
 #define WH3_NOINLINE
+#define WH3_COLD
 #define WH3_ALWAYS_INLINE inline
 #endif
 

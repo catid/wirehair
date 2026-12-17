@@ -218,6 +218,7 @@ endif()
 
 set(WIREHAIR_OPT_COMPILE_OPTIONS "")
 set(WIREHAIR_OPT_LINK_OPTIONS "")
+set(WIREHAIR_PGO_COMPILE_OPTIONS "")
 if(NOT MSVC)
     string(TOUPPER "${WH_LTO}" WH_LTO_UC)
     set(WH_LTO_FLAG "")
@@ -241,21 +242,39 @@ if(NOT MSVC)
     string(TOUPPER "${WH_PGO_MODE}" WH_PGO_UC)
     if(WH_PGO_UC STREQUAL "GENERATE")
         file(MAKE_DIRECTORY "${WH_PGO_DIR}")
-        list(APPEND WIREHAIR_OPT_COMPILE_OPTIONS
+        list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
             "-fprofile-generate=${WH_PGO_DIR}")
         list(APPEND WIREHAIR_OPT_LINK_OPTIONS
             "-fprofile-generate=${WH_PGO_DIR}")
     elseif(WH_PGO_UC STREQUAL "USE")
-        list(APPEND WIREHAIR_OPT_COMPILE_OPTIONS
-            "-fprofile-use=${WH_PGO_DIR}"
-            -fprofile-correction
-            -Wno-missing-profile)
-        list(APPEND WIREHAIR_OPT_LINK_OPTIONS
-            "-fprofile-use=${WH_PGO_DIR}"
-            -fprofile-correction
-            -Wno-missing-profile)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            set(_wh_clang_prof "${WH_PGO_DIR}")
+            if(IS_DIRECTORY "${WH_PGO_DIR}" AND EXISTS "${WH_PGO_DIR}/default.profdata")
+                set(_wh_clang_prof "${WH_PGO_DIR}/default.profdata")
+            endif()
+            list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                "-fprofile-use=${_wh_clang_prof}"
+                -Wno-profile-instr-out-of-date
+                -Wno-profile-instr-unprofiled
+                -Wno-backend-plugin)
+            list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                "-fprofile-use=${_wh_clang_prof}")
+        else()
+            list(APPEND WIREHAIR_PGO_COMPILE_OPTIONS
+                "-fprofile-use=${WH_PGO_DIR}"
+                -fprofile-correction
+                -fprofile-partial-training
+                -Wno-missing-profile)
+            list(APPEND WIREHAIR_OPT_LINK_OPTIONS
+                "-fprofile-use=${WH_PGO_DIR}"
+                -fprofile-correction
+                -Wno-missing-profile)
+        endif()
     elseif(NOT WH_PGO_UC STREQUAL "OFF")
         message(FATAL_ERROR "Unknown WH_PGO_MODE='${WH_PGO_MODE}' (expected OFF, GENERATE, or USE)")
+    endif()
+    if(WIREHAIR_PGO_COMPILE_OPTIONS)
+        list(APPEND WIREHAIR_OPT_COMPILE_OPTIONS ${WIREHAIR_PGO_COMPILE_OPTIONS})
     endif()
 endif()
 
