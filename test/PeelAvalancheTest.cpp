@@ -12,6 +12,7 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -179,6 +180,7 @@ struct TestContext
     const std::vector<uint8_t>* ExtraPacket = nullptr;
     uint64_t ExpectedOrderHash = 0;
     size_t ObservedStackBytes = 0;
+    size_t RequestedStackBytes = kSmallStackBytes;
     int Result = 1;
 };
 
@@ -301,12 +303,12 @@ bool RecordCurrentStackSize(TestContext& context)
     // pthread_attr_setstacksize() still enforces the requested bound on the
     // platforms covered above; some other pthread implementations do not
     // expose a portable current-thread stack query.
-    context.ObservedStackBytes = kSmallStackBytes;
+    context.ObservedStackBytes = context.RequestedStackBytes;
 #endif
-    if (context.ObservedStackBytes > kSmallStackBytes)
+    if (context.ObservedStackBytes > context.RequestedStackBytes)
     {
         std::fprintf(stderr, "pthread stack too large: %zu > %zu\n",
-            context.ObservedStackBytes, kSmallStackBytes);
+            context.ObservedStackBytes, context.RequestedStackBytes);
         return false;
     }
     return true;
@@ -330,9 +332,21 @@ int RunOnSmallStack(TestContext& context)
         std::fprintf(stderr, "pthread_attr_init failed\n");
         return 1;
     }
-    if (pthread_attr_setstacksize(&attributes, kSmallStackBytes) != 0) {
+    // On Linux with 64 KiB pages the pthread minimum can be 128 KiB.
+    // Keep the adversarial test at the smallest legal size above our target.
+#if defined(_SC_THREAD_STACK_MIN)
+    const long minimum = sysconf(_SC_THREAD_STACK_MIN);
+    if (minimum > 0) {
+        context.RequestedStackBytes = std::max(
+            context.RequestedStackBytes, static_cast<size_t>(minimum));
+    }
+#elif defined(PTHREAD_STACK_MIN)
+    context.RequestedStackBytes = std::max(
+        context.RequestedStackBytes, static_cast<size_t>(PTHREAD_STACK_MIN));
+#endif
+    if (pthread_attr_setstacksize(&attributes, context.RequestedStackBytes) != 0) {
         std::fprintf(stderr, "pthread_attr_setstacksize(%zu) failed\n",
-            kSmallStackBytes);
+            context.RequestedStackBytes);
         pthread_attr_destroy(&attributes);
         return 1;
     }
