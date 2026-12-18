@@ -712,6 +712,7 @@ def check_arm64_disassembly_rules(
     *,
     check_q_spills: bool = True,
     allow_pmull64: bool = False,
+    allow_sha3: bool = False,
 ) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
@@ -723,6 +724,8 @@ def check_arm64_disassembly_rules(
         ):
             errors.append(f"{label}: invalid/undefined ARM64 instruction '{m}'")
             break
+        if allow_sha3 and ml.split(".")[0] in ("eor3", "rax1", "xar", "bcax"):
+            continue  # SVE operands are independently rejected below.
         if FORBIDDEN_ARM_NEON_MNEMONIC.match(ml):
             errors.append(f"{label}: forbidden non-ARMv8.0-A instruction '{m}'")
             break
@@ -844,7 +847,8 @@ def check_arm64_disassembly_rules(
 
 
 def audit_arm64_neon_obj(
-    obj_path: Path, *, check_q_spills: bool = True, allow_pmull64: bool = False
+    obj_path: Path, *, check_q_spills: bool = True, allow_pmull64: bool = False,
+    allow_sha3: bool = False,
 ) -> List[str]:
     errors: List[str] = []
     if not obj_path.exists():
@@ -859,7 +863,8 @@ def audit_arm64_neon_obj(
     mnemonics, asm, _ = disassemble_obj(obj_path, use_llvm=True)
     errors.extend(
         check_arm64_disassembly_rules(
-            str(obj_path), mnemonics, asm, check_q_spills=check_q_spills, allow_pmull64=allow_pmull64
+            str(obj_path), mnemonics, asm, check_q_spills=check_q_spills,
+            allow_pmull64=allow_pmull64, allow_sha3=allow_sha3,
         )
     )
     return errors
@@ -1141,6 +1146,14 @@ def run_parser_selftest() -> None:
     pm_eor3_m, pm_eor3_a, _ = parse_disassembly_text("_f:\n   0:\tce020820\teor3.16b\tv0, v1, v2, v3\n")
     expect(bool(check_arm64_disassembly_rules("neon_pmull_eor3", pm_eor3_m, pm_eor3_a, allow_pmull64=True)),
            "neon_pmull failed to reject SHA3 eor3")
+    expect(not check_arm64_disassembly_rules("sha3", pm_eor3_m, pm_eor3_a,
+                                              allow_pmull64=True, allow_sha3=True),
+           "isolated SHA3 leaf rejected eor3")
+    for dis in ("eor3 z0.d, z0.d, z1.d, z2.d", "sha512h q0, q1, v2.2d",
+                "str q0, [sp, #16]", "cas w0, w1, [x2]"):
+        expect(bool(check_arm64_disassembly_rules(
+            "sha3", [dis.split()[0]], dis, allow_pmull64=True, allow_sha3=True)),
+            "isolated SHA3 leaf accepted " + dis)
 
     # P2-05: Windows GNU ARM64 repurposed x29 pointer cursor must not false-positive, whereas real x29=sp frame spill must fail!
     mingw_x29_ptr = (
@@ -1900,6 +1913,9 @@ def audit_objects(
     objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump")
     for obj in v3_objs:
         name = obj.name
+        if name == "wh3_kernels_neon_sha3.cpp.o":
+            errors.extend(audit_arm64_neon_obj(obj, allow_pmull64=True, allow_sha3=True))
+            continue
         if "neon_pmull" in name:
             errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True, allow_pmull64=True))
             continue

@@ -913,6 +913,7 @@ if (BUILD_TESTS)
         target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
     endif()
     target_compile_definitions(test_wh3 PRIVATE
+        "WH3_TEST_COMPILED_NEON_SHA3=$<BOOL:${WIREHAIR_V3_HAS_COMPILED_NEON_SHA3}>"
         "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}"
         "WH3_REFERENCE_VECTORS_PATH=\"${PROJECT_SOURCE_DIR}/test/vectors/wirehair_v3_reference_vectors.json\"")
     target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
