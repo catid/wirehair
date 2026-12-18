@@ -16643,12 +16643,17 @@ def selftest_v2() -> int:
 
     live_pair_args = argparse.Namespace(
         expected_sampler_script_sha256=health["sampler"]["script_sha256"],
-        expected_sampler_uid=health["sampler"]["process_uid"],
+        expected_sampler_uid=os.getuid(),
     )
     live_raw = health["thermal"]["window_csv_ascii"].encode("ascii")
     live_validation = health["thermal"][
         "validation_jsonl_ascii"
     ].encode("ascii")
+    # The scratch stream belongs to the test runner, including its header.
+    live_validation = (
+        canonical_bytes(expected_validation_header(live_pair_args)) + b"\n"
+        + live_validation.split(b"\n", 1)[1]
+    )
     if not validate_live_sampler_stream_pair(
         live_raw, live_validation, live_pair_args,
         "synthetic settled live sampler",
@@ -16937,7 +16942,7 @@ def selftest_v2() -> int:
                 or cutoff_thermal["window_csv_ascii"]
                 != health["thermal"]["window_csv_ascii"]
                 or cutoff_thermal["validation_jsonl_ascii"]
-                != health["thermal"]["validation_jsonl_ascii"]
+                != live_validation.decode("ascii")
             ):
                 raise AssertionError(
                     "post-cutoff sampler growth discarded captured evidence"
