@@ -225,6 +225,7 @@ HOT_AVX512_ZMM_FUNC_TAGS = (
     "sample_pc_support",
     "symbolic_f_and_h",
     "reverse_tag_prop",
+    "pivot_backsub_to_dst",
 )
 
 # Pencil/Krylov/Strip function tags audited for BUG-05 vpclmulqdq <= 2 budget (C-BUG-04):
@@ -479,6 +480,7 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
             if m_hdr and "\t" not in raw:
                 cur_fn = m_hdr.group(1).strip()
                 fn_mnemonics.setdefault(cur_fn, [])
+                operands_lines.append(f".fn_boundary {cur_fn}")
             continue
         if "\t" not in raw:
             continue
@@ -546,7 +548,12 @@ def check_arm64_disassembly_rules(
 
     for idx_ln, rln in enumerate(asm_lines):
         lln = rln.lower()
-        if ARM_FP_PROLOGUE_SAVE_RE.match(lln):
+        if lln.startswith(".fn_boundary "):
+            flush_region(idx_ln)
+            reg_start = None
+            reg_has_sp = False
+            reg_has_non_sp = False
+        elif ARM_FP_PROLOGUE_SAVE_RE.match(lln):
             flush_region(idx_ln)
             reg_start = idx_ln
             reg_has_sp = False
@@ -566,6 +573,10 @@ def check_arm64_disassembly_rules(
         if not toks:
             continue
         raw_m = toks[0]
+        if raw_m == ".fn_boundary":
+            fp_from_sp = False
+            fp_non_sp_write = False
+            continue
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
 
@@ -955,6 +966,19 @@ def run_parser_selftest() -> None:
     expect(bool(check_arm64_disassembly_rules("real_fp_fn", rfp_m, rfp_a, check_q_spills=True)),
            "missed real x29=sp frame-pointer Q-stack spill")
 
+    cross_fn_fp = (
+        "0000000000000000 <fn_one>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t8b0801bd\tadd\tx29, x13, x8\n"
+        "   8:\td65f03c0\tret\n"
+        "000000000000000c <fn_two>:\n"
+        "   c:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+        "  10:\td65f03c0\tret\n"
+    )
+    cfp_m, cfp_a, _ = parse_disassembly_text(cross_fn_fp)
+    expect(bool(check_arm64_disassembly_rules("cross_fn_fp", cfp_m, cfp_a, check_q_spills=True)),
+           "x29 provenance leaked across ARM64 function boundary")
+
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (
         "0000000000000000 <avx512_gfni_solve_krylov_chains>:\n"
@@ -1128,7 +1152,7 @@ def run_parser_selftest() -> None:
         _, cc_errs = audit_compile_commands(Path(td_rsp))
         expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
 
-    # Verify frozen 53+20 symbol sets reject synchronized rename in wirehair.map:
+    # Verify frozen 53+24 symbol sets reject synchronized rename in wirehair.map:
     with tempfile.TemporaryDirectory() as td_map:
         bad_map = Path(td_map) / "wirehair.map"
         v2_lines = "\n".join(f"    {s};" for s in sorted(FROZEN_WIREHAIR_2_0_EXPORTS))

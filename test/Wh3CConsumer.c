@@ -171,11 +171,70 @@ int main(void)
         return 1;
     }
 #if defined(__aarch64__) && defined(__linux__)
-    if ((getauxval(16UL) & (1UL << 5u)) != 0UL) {
+    /* Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4). */
+    if ((getauxval(16UL) & (1UL << 4u)) != 0UL) {
         if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "NEON_PMULL") != 0 ||
             strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0) {
             fprintf(stderr, "ARM64 HWCAP_PMULL host failed to activate NEON_PMULL\n");
             return 1;
+        }
+        {
+            WirehairV3Descriptor d_pm;
+            WirehairV3PlanOptions pop_pm;
+            WirehairV3EncoderOptions eop_pm;
+            WirehairV3DecoderOptions dop_pm;
+            WirehairV3PlanRequirements pr_pm;
+            WirehairV3Requirements er_pm, dr_pm;
+            WirehairV3EncoderPlan* pl_pm = NULL;
+            WirehairV3Encoder* en_pm = NULL;
+            WirehairV3Decoder* de_pm = NULL;
+            void *pa_pm = NULL, *ea_pm = NULL, *da_pm = NULL;
+            void *pa_raw = NULL, *ea_raw = NULL, *da_raw = NULL;
+            unsigned char msg_pm[48 * 64], rec_pm[48 * 64], pkt_pm[64];
+            uint32_t i_pm;
+            for (i_pm = 0u; i_pm < (uint32_t)sizeof(msg_pm); ++i_pm) {
+                msg_pm[i_pm] = (unsigned char)((i_pm * 73u + 19u) & 0xFFu);
+            }
+            memset(&pop_pm, 0, sizeof(pop_pm));
+            pop_pm.struct_bytes = (uint32_t)sizeof(pop_pm);
+            pop_pm.options_version = WIREHAIR_V3_API_VERSION;
+            pop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
+            memset(&eop_pm, 0, sizeof(eop_pm));
+            eop_pm.struct_bytes = (uint32_t)sizeof(eop_pm);
+            eop_pm.options_version = WIREHAIR_V3_API_VERSION;
+            eop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
+            memset(&dop_pm, 0, sizeof(dop_pm));
+            dop_pm.struct_bytes = (uint32_t)sizeof(dop_pm);
+            dop_pm.options_version = WIREHAIR_V3_API_VERSION;
+            dop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
+            if (wirehair_v3_descriptor_init(&d_pm, 0ULL, sizeof(msg_pm), 64u, 7u) != WirehairV3_Success ||
+                wirehair_v3_plan_requirements(0ULL, 48u, 7u, &pop_pm, &pr_pm) != WirehairV3_Success ||
+                (pa_pm = alloc_aligned64((size_t)pr_pm.arena_bytes, &pa_raw)) == NULL ||
+                wirehair_v3_plan_init(0ULL, 48u, 7u, &pop_pm, pa_pm, (size_t)pr_pm.arena_bytes, &pl_pm) != WirehairV3_Success ||
+                wirehair_v3_encoder_requirements_with_plan(pl_pm, &d_pm, &eop_pm, &er_pm) != WirehairV3_Success ||
+                wirehair_v3_decoder_requirements(&d_pm, &dop_pm, &dr_pm) != WirehairV3_Success ||
+                (ea_pm = alloc_aligned64((size_t)er_pm.arena_bytes, &ea_raw)) == NULL ||
+                (da_pm = alloc_aligned64((size_t)dr_pm.arena_bytes, &da_raw)) == NULL ||
+                wirehair_v3_encoder_init_with_plan(pl_pm, &d_pm, msg_pm, &eop_pm, ea_pm, (size_t)er_pm.arena_bytes, &en_pm) != WirehairV3_Success ||
+                wirehair_v3_decoder_init(&d_pm, &dop_pm, da_pm, (size_t)dr_pm.arena_bytes, &de_pm) != WirehairV3_Success) {
+                fprintf(stderr, "explicit NEON_PMULL handle setup failed\n");
+                return 1;
+            }
+            for (i_pm = 16u; i_pm < 64u; ++i_pm) {
+                WirehairV3Result rc_pm;
+                if (wirehair_v3_encoder_emit_packet(en_pm, i_pm, pkt_pm, 64u, NULL) != WirehairV3_Success) return 1;
+                rc_pm = wirehair_v3_decoder_push_packet(de_pm, i_pm, pkt_pm, 64u);
+                if (rc_pm == WirehairV3_Success) break;
+                if (rc_pm != WirehairV3_NeedMore) return 1;
+            }
+            if (wirehair_v3_decoder_recover(de_pm, rec_pm, sizeof(rec_pm), NULL) != WirehairV3_Success ||
+                memcmp(rec_pm, msg_pm, sizeof(msg_pm)) != 0) {
+                fprintf(stderr, "explicit NEON_PMULL roundtrip mismatch\n");
+                return 1;
+            }
+            free(da_raw);
+            free(ea_raw);
+            free(pa_raw);
         }
     } else {
         if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON") != 0 ||

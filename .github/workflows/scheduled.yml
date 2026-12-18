@@ -37,12 +37,13 @@ jobs:
         run: >-
           cmake --build build/ci-v2-property-soak --parallel 2
           --target wirehair_v2_profile_fuzz wirehair_v2_stateful_fuzz
-          wirehair_v2_borrowed_facade_fuzz
+          wirehair_v2_borrowed_facade_fuzz wirehair_v3_stateful_fuzz
       - name: Prepare preserved-input directories
         run: >-
           mkdir -p build/ci-v2-property-soak/fuzz-artifacts/profile
           build/ci-v2-property-soak/fuzz-artifacts/stateful
           build/ci-v2-property-soak/fuzz-artifacts/borrowed-facade
+          build/ci-v2-property-soak/fuzz-artifacts/v3-stateful
       - name: Run profile/property target for 30 minutes
         timeout-minutes: 32
         run: >-
@@ -67,6 +68,14 @@ jobs:
           -rss_limit_mb=1024
           -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/borrowed-facade/
           codec/fuzz/corpus/stateful
+      - name: Run V3 stateful target for 15 minutes
+        timeout-minutes: 17
+        run: >-
+          build/ci-v2-property-soak/codec/wirehair_v3_stateful_fuzz
+          -seed=1464358449 -max_total_time=900 -max_len=65536 -timeout=5
+          -rss_limit_mb=1024
+          -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/v3-stateful/
+          codec/fuzz/corpus/v3_stateful
       - name: Upload preserved inputs and sanitizer diagnostics
         if: always()
         uses: actions/upload-artifact@v4

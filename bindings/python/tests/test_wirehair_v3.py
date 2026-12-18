@@ -275,6 +275,11 @@ class TestWirehairV3(unittest.TestCase):
             with self.assertRaises(wh3.WirehairError) as cm:
                 slot.commit(0, block_bytes + 1)
             self.assertEqual(cm.exception.result, wh3.Result.INVALID_SIZE)
+            # P1-11: Valid-range wrong packet length (block_bytes - 1 on non-final block)
+            # must also raise INVALID_SIZE without consuming the reservation!
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot.commit(0, block_bytes - 1)
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_SIZE)
             with self.assertRaises(TypeError):
                 slot.commit(True, n0)  # type: ignore[arg-type]
 
@@ -467,9 +472,88 @@ class TestWirehairV3(unittest.TestCase):
             for t in threads2:
                 t.join()
 
+    def test_reserved_slot_weakref_exporter_reacquisition_race(self) -> None:
+        # P0-R2-01 & P1-R2-06: Reproduce exporter weak-ref reacquisition while release()
+        # blocks waiting for decoder exclusivity, verifying deterministic BufferError,
+        # unfreed storage lease while derived view lives, and 0-byte revocation upon release.
+        import weakref
+
+        desc = wh3.Descriptor(8 * 128, 128)
+        dec = wh3.Decoder(desc, max_extra_repairs=2)
+        slot = dec.reserve_slot()
+        slot.payload[:8] = b"RACEGUARD"[:8]
+        exporter_wref = weakref.ref(slot.payload.obj)
+        self.assertIsNotNone(exporter_wref())
+
+        # Hold decoder exclusivity on a helper thread so `slot.release()` blocks waiting on `_cond`.
+        excl_acquired = threading.Event()
+        release_excl = threading.Event()
+        reacquired_holders: list[memoryview] = []
+        rel_result: list[object] = []
+
+        def hold_decoder_excl() -> None:
+            dec._enter_exclusive()
+            try:
+                excl_acquired.set()
+                release_excl.wait(timeout=5.0)
+            finally:
+                dec._exit_exclusive()
+
+        def call_slot_release() -> None:
+            try:
+                slot.release()
+                rel_result.append("ok")
+            except BaseException as exc:
+                rel_result.append(exc)
+
+        t_hold = threading.Thread(target=hold_decoder_excl)
+        t_hold.start()
+        self.assertTrue(excl_acquired.wait(timeout=5.0))
+
+        t_rel = threading.Thread(target=call_slot_release)
+        t_rel.start()
+        # Give t_rel time to block inside `_try_enter_exclusive_for_release()`, then
+        # reacquire a live memoryview export via weakref BEFORE releasing exclusivity!
+        for _ in range(200):
+            if not t_rel.is_alive():
+                break
+            threading.Event().wait(0.0005)
+        exp_obj = exporter_wref()
+        self.assertIsNotNone(exp_obj)
+        reacquired_holders.append(memoryview(exp_obj)[0:8])
+
+        release_excl.set()
+        t_hold.join(timeout=5.0)
+        t_rel.join(timeout=5.0)
+
+        self.assertEqual(len(rel_result), 1)
+        self.assertIsInstance(rel_result[0], BufferError)
+        self.assertEqual(dec._storage_leases, 1)
+        self.assertEqual(bytes(reacquired_holders[0]), b"RACEGUAR")
+
+        # Also test try_decode() while ReservedSlot view is open (P1-R2-06: 0 C-slot race).
+        self.assertFalse(dec.try_decode())
+
+        # Now close decoder while reacquired view is still open: native free must wait!
+        dec.close()
+        self.assertFalse(dec._freed)
+        with self.assertRaises(BufferError):
+            slot.release()
+        self.assertFalse(dec._freed)
+
+        # Release the reacquired view and retry slot.release(): now lease retires and frees!
+        reacquired_holders.pop().release()
+        slot.release()
+        self.assertTrue(dec._freed)
+        still_obj = exporter_wref()
+        if still_obj is not None:
+            self.assertEqual(len(still_obj), 0)
+
     def test_fork_safety_with_active_mt_pools(self) -> None:
-        # P1-10: Pooled handles inherited across os.fork() must degrade cleanly
-        # to single-threaded execution and close without deadlocking in pthread_join.
+        # P1-R2-05: Inherited EncoderPlan / Encoder / Decoder / ReservedSlot handles across
+        # os.fork() MUST fail closed with RuntimeError BEFORE acquiring Python locks (even when
+        # forked while another parent thread holds exclusive mutation locks!), while GC cleanup
+        # and newly created handles in the child execute without deadlock.
         if not hasattr(os, "fork"):
             self.skipTest("os.fork not available on this platform")
 
@@ -477,39 +561,86 @@ class TestWirehairV3(unittest.TestCase):
         s = 512
         msg = make_payload(k * s, 2026)
         desc = wh3.Descriptor(len(msg), s, seed=9)
-        enc = wh3.Encoder(desc, msg, workers=4)
+        plan = wh3.EncoderPlan(k, seed=9, workers=2)
+        enc = wh3.Encoder(desc, msg, workers=4, plan=plan)
         dec = wh3.Decoder(desc, workers=4)
-        # Warm up background pthreads in parent before forking.
-        _ = enc.emit_repair_batch(range(k, k + 8))
-        for pid in range(1, k):
-            dec.push_packet(pid, enc.emit_packet(pid))
+        slot = dec.reserve_slot()
+        rep_expected = enc.emit_repair(k)
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=DeprecationWarning)
-            pid_child = os.fork()
-        if pid_child == 0:
-            rc_code = 1
+        # Simulate active mutation lock held by a non-forking parent thread across os.fork()!
+        lock_held = threading.Event()
+        unlock_parent = threading.Event()
+
+        def hold_parent_mutation_locks() -> None:
+            enc._enter_exclusive()
+            dec._enter_exclusive()
             try:
-                rep = enc.emit_repair(k)
-                ok = dec.push_packet(k, rep)
-                if ok and dec.recover() == msg:
-                    enc.close()
-                    dec.close()
-                    with wh3.Encoder(desc, msg, workers=2) as child_enc:
-                        if child_enc.emit_repair(k) == rep:
-                            rc_code = 0
-            except BaseException:
-                rc_code = 2
-            os._exit(rc_code)
+                lock_held.set()
+                unlock_parent.wait(timeout=10.0)
+            finally:
+                dec._exit_exclusive()
+                enc._exit_exclusive()
+
+        t_locker = threading.Thread(target=hold_parent_mutation_locks)
+        t_locker.start()
+        self.assertTrue(lock_held.wait(timeout=5.0))
 
         try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=DeprecationWarning)
+                pid_child = os.fork()
+            if pid_child == 0:
+                rc_code = 1
+                try:
+                    # Every inherited handle must fail closed BEFORE touching locked Condition/RLock!
+                    for bad_call in (
+                        lambda: plan.new_encoder(desc, msg),
+                        lambda: plan.close(),
+                        lambda: enc.emit_repair(k),
+                        lambda: enc.close(),
+                        lambda: dec.try_decode(),
+                        lambda: dec.close(),
+                        lambda: slot.payload,
+                        lambda: slot.release(),
+                    ):
+                        raised = False
+                        try:
+                            bad_call()
+                        except RuntimeError:
+                            raised = True
+                        if not raised:
+                            os._exit(3)
+
+                    # Dropping inherited wrappers and running GC must NOT deadlock in __del__/finalizer!
+                    del slot, dec, enc, plan
+                    gc.collect()
+
+                    # Fresh MT handles in the child process must work and close cleanly!
+                    with (
+                        wh3.EncoderPlan(k, seed=9, workers=2) as c_plan,
+                        c_plan.new_encoder(desc, msg, workers=2) as c_enc,
+                        wh3.Decoder(desc, workers=2) as c_dec,
+                    ):
+                        if c_enc.emit_repair(k) == rep_expected:
+                            for pid in range(1, k):
+                                c_dec.push_packet(pid, c_enc.emit_packet(pid))
+                            if c_dec.push_packet(k, rep_expected) and c_dec.recover() == msg:
+                                rc_code = 0
+                except BaseException:
+                    rc_code = 2
+                os._exit(rc_code)
+
             waited_pid, status = os.waitpid(pid_child, 0)
             self.assertEqual(waited_pid, pid_child)
             self.assertTrue(os.WIFEXITED(status), f"child abnormal status={status}")
             self.assertEqual(os.WEXITSTATUS(status), 0)
         finally:
+            unlock_parent.set()
+            t_locker.join(timeout=5.0)
+            slot.release()
             enc.close()
             dec.close()
+            plan.close()
 
     def test_error_paths(self) -> None:
         with self.assertRaises(wh3.WirehairError) as cm:

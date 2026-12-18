@@ -95,6 +95,7 @@ class PortabilityRunnerTests(unittest.TestCase):
                 encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "malformed"):
                 run_portability.load_public_exports(path)
+        self.assertEqual(77, len(run_portability.load_public_exports()))
 
     def test_parser_exposes_native_and_cross_lanes_with_xcode_pin(self):
         cross = run_portability.parse_args([

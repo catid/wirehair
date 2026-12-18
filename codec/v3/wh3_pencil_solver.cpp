@@ -3376,7 +3376,7 @@ WirehairV3Result compile_pc_system(const Wh3PcParams& pm,
             pen_b[c] = t.b;
         }
         // WH3-OPT-1: Branchless 4-bit nibble LUT (512 B on stack) for `pen ^= TT_piv * Y_panels`
-        // when `rank_r >= 64 && free_f >= 16` (eliminates ~67,000 coin-flip ctz branches at 262K!).
+        // when `rank_r >= 32 && free_f >= 16` (eliminates ~67,000 coin-flip ctz branches at 262K!).
         const uint32_t f_blk = sys->f_blk;
         if (sys->rank_r >= 32u && sys->free_f >= 16u) {
             Wh3Tag96 lut_lo[16];
@@ -5870,8 +5870,7 @@ WirehairV3Result pc_encoder_encode_impl(Wh3EncoderBase* enc) noexcept {
             const size_t q_blk      = (sys->q_blk > 1u) ? sys->q_blk : 1u;
             const size_t r_blk      = (sys->r_blk > 1u) ? sys->r_blk : 1u;
             const size_t w_64_b     = r_blk * 512u;
-            const size_t w_tail_chk = q_blk * 128u;
-            const size_t w_buf_b    = wh3_align_up_64((w_64_b > w_tail_chk) ? w_64_b : w_tail_chk);
+            const size_t w_buf_b    = wh3_align_up_64(w_64_b);
             const size_t e_buf_b    = wh3_align_up_64(q_blk * 512u);
             const size_t bkt_b      = wh3_align_up_64(static_cast<size_t>(sys->m3_blk) * 512u);
             const size_t pen_1      = wh3_align_up_64((2u * static_cast<size_t>(pm.h) + 2u) * 64u);
@@ -5959,8 +5958,7 @@ WirehairV3Result pc_encoder_encode_impl(Wh3EncoderBase* enc) noexcept {
     const size_t q_blk      = (sys->q_blk > 1u) ? sys->q_blk : 1u;
     const size_t r_blk      = (sys->r_blk > 1u) ? sys->r_blk : 1u;
     const size_t w_64_b     = r_blk * 512u;
-    const size_t w_tail_chk = q_blk * 128u;
-    const size_t w_buf_b    = wh3_align_up_64((w_64_b > w_tail_chk) ? w_64_b : w_tail_chk);
+    const size_t w_buf_b    = wh3_align_up_64(w_64_b);
     const size_t e_buf_b    = wh3_align_up_64(q_blk * 512u);
     const size_t bkt_b      = wh3_align_up_64(static_cast<size_t>(sys->m3_blk) * 512u);
     const size_t pen_1      = wh3_align_up_64((2u * static_cast<size_t>(pm.h) + 2u) * 64u);
@@ -7299,7 +7297,7 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
                 mv.pack_lo64_hi  = lo_hi;
                 mv.pack_hi1_bits = hi1_bits;
             } else if (use_pack14) {
-                // PackedEmit5_14 (9 B/pkt): stack holds `lo64[0..1919]` on 1T!
+                // PackedEmit5_14 (9 B/pkt): 1T kHiMissAndAb stack slab holds 2,304 (h<=32) / 2,048 (h=48) lo64 words (kStackMiss14LoCap=1,536 budget floor)!
                 uint64_t* lo_stack = opt_stack_miss_raw64;
                 const uint32_t lo_cap = (lo_stack != nullptr) ? static_cast<uint32_t>(stack_miss_bytes / sizeof(uint64_t)) : 0u;
                 const uint32_t lo_cnt = (cached_miss < lo_cap) ? cached_miss : lo_cap;

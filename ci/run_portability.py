@@ -218,6 +218,7 @@ def common_cmake_arguments(build_dir, *, shared):
         "-DMARCH_NATIVE=OFF",
         "-DWH_LTO=OFF",
         "-DWH_PGO_MODE=OFF",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         "-DCMAKE_BUILD_TYPE=Release",
     ]
 
@@ -398,16 +399,26 @@ def run_native_arm64(args):
 
 
 def load_public_exports(path=EXPORT_MAP):
-    text = Path(path).read_text(encoding="ascii")
+    text = re.sub(r"#[^\n]*", "", Path(path).read_text(encoding="ascii"))
     match = re.fullmatch(
-        r"\s*[A-Za-z_][A-Za-z0-9_.]*\s*\{\s*global:\s*"
+        r"\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\{\s*global:\s*"
         r"((?:wirehair_[A-Za-z0-9_]+\s*;\s*)+)"
-        r"local:\s*\*\s*;\s*\}\s*;\s*",
+        r"local:\s*\*\s*;\s*\}\s*;"
+        r"(?:\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\{\s*global:\s*"
+        r"((?:wirehair_[A-Za-z0-9_]+\s*;\s*)+)"
+        r"\}\s*([A-Za-z_][A-Za-z0-9_.]*)\s*;)?\s*",
         text,
     )
     if not match:
         raise RuntimeError("malformed public export map: " + str(path))
-    symbols = re.findall(r"(wirehair_[A-Za-z0-9_]+)\s*;", match.group(1))
+    if match.group(3) is not None and (
+        match.group(5) != match.group(1) or match.group(3) == match.group(1)
+    ):
+        raise RuntimeError("malformed chained version stanza in " + str(path))
+    symbols = re.findall(
+        r"(wirehair_[A-Za-z0-9_]+)\s*;",
+        match.group(2) + (match.group(4) or ""),
+    )
     if len(symbols) != len(set(symbols)):
         raise RuntimeError("duplicate public symbol in " + str(path))
     return frozenset(symbols)

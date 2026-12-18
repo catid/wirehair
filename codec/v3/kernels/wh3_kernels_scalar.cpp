@@ -25,7 +25,7 @@
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC)
 #include <intrin.h>
 #endif
-#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(WH3_FREESTANDING_AUDIT)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1))
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif (defined(__linux__) || defined(__ANDROID__)) && defined(__has_include)
@@ -1979,11 +1979,6 @@ bool detect_arm64_pmull_uncached() noexcept {
     int val = 0;
     size_t len = sizeof(val);
     if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &len, nullptr, 0) == 0 && len == sizeof(val)) {
-        return val != 0;
-    }
-    val = 0;
-    len = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_AES", &val, &len, nullptr, 0) == 0 && len == sizeof(val)) {
         return val != 0;
     }
     return false;

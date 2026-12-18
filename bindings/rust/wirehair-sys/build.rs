@@ -132,6 +132,39 @@ uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
     ok
 }
 
+fn verify_arm64_baseline_no_leak(root: &Path, is_msvc: bool, baseline_flags: &[String]) -> bool {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let src_path = out_dir.join("wh3_arm64_base_noleak_probe.cpp");
+    let obj_path = out_dir.join("wh3_arm64_base_noleak_probe.o");
+    let probe_src = r#"
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2)
+#error "ARMv8.0-A baseline leaked optional Crypto/PMULL/SHA/SVE feature macro"
+#endif
+int wh3_rust_arm64_base_ok = 0;
+"#;
+    if std::fs::write(&src_path, probe_src).is_err() {
+        return false;
+    }
+    let mut b = base_cpp_build(root, is_msvc);
+    for f in baseline_flags {
+        b.flag(f);
+    }
+    apply_opt_pgo(&mut b, is_msvc, false);
+    let comp = b.get_compiler();
+    let ok = comp
+        .to_command()
+        .arg("-c")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&obj_path);
+    ok
+}
+
 fn all_flags_supported(root: &Path, is_msvc: bool, required: &[&str]) -> bool {
     let probe = base_cpp_build(root, is_msvc);
     required
@@ -421,6 +454,11 @@ fn main() {
         }
         if probe.is_flag_supported("-mno-outline-atomics").unwrap_or(false) {
             flags.push("-mno-outline-atomics".to_string());
+        }
+        if !verify_arm64_baseline_no_leak(&root, is_msvc, &flags) {
+            panic!(
+                "Effective AArch64 baseline compiler flags leaked __ARM_FEATURE_CRYPTO/AES/PMULL/SHA3/SVE (check CXXFLAGS / target-cpu overrides)"
+            );
         }
         flags
     } else {

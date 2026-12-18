@@ -396,9 +396,9 @@ def find_shared_library(prefix, platform=None):
     if platform.startswith("win"):
         names = ("wirehair.dll", "libwirehair.dll")
     elif platform == "darwin":
-        names = ("libwirehair.dylib", "libwirehair.2.dylib")
+        names = ("libwirehair.dylib", "libwirehair.3.dylib")
     else:
-        names = ("libwirehair.so", "libwirehair.so.2")
+        names = ("libwirehair.so", "libwirehair.so.3")
 
     for directory in (prefix / "bin", prefix / "lib", prefix / "lib64"):
         for name in names:

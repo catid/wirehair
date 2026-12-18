@@ -953,8 +953,10 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         const uint64_t inv2 = make_inv42(m2);
         const uint32_t pop_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pop);
         if (pm.n <= 200u) {
-            // True uniform without-replacement 3D tag triples for pm.n <= 200 (K <= 136, m <= 21, pop <= 9,261):
-            // Direct 1,160 B stack membership bitmap (0 hash probes, 0 arena memset, bit-identical draws).
+            // True uniform without-replacement 3D tag triples for pm.n <= 200:
+            // K <= 128 (N <= 192, m = 21, pop = 9,261 <= 9,280) uses a 1,160 B (145-word) stack bitmap
+            // (0 hash probes, 0 arena memset); K = 129..132 (N = 197..200, m = 29, pop = 24,389) falls
+            // through to the 512-entry open-addressed hash table, preserving bit-identical draw order.
             if (pop <= 145u * 64u) {
                 uint64_t bmap[145]{};
                 for (uint32_t i = 0u; i < pm.n; ++i) {
