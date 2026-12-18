@@ -2002,10 +2002,11 @@ WH3_AVX512_NOINLINE bool avx512_execute_pencil_64_panels_impl(const Wh3PencilSch
             avx512_solve_krylov_chains(sched, y_buf);
 
             avx512_transpose_8x64_copy_pad(y_buf, y_buf, m, m_blk);
-            avx512_panel_matvec_impl(x_tmp, y_buf, panels->W_core_gfni, f_blk, m_blk, false, w_lut);
+            uint8_t* x_t_dst = (x_transposed_out != nullptr && sq_bij && f_blk <= h_blk) ? x_transposed_out : x_tmp;
+            avx512_panel_matvec_impl(x_t_dst, y_buf, panels->W_core_gfni, f_blk, m_blk, false, w_lut);
             if (!(m == h && f == h)) {
-                avx512_panel_matvec_impl(r_cur, x_tmp, panels->orig_A_gfni, h_blk, f_blk, false, a_lut);
-                avx512_panel_matvec_impl(y_buf, x_tmp, panels->orig_B_gfni, h_blk, f_blk, false, b_lut);
+                avx512_panel_matvec_impl(r_cur, x_t_dst, panels->orig_A_gfni, h_blk, f_blk, false, a_lut);
+                avx512_panel_matvec_impl(y_buf, x_t_dst, panels->orig_B_gfni, h_blk, f_blk, false, b_lut);
                 avx512_transpose_8x64_blocks(r_cur, h_blk);
                 avx512_transpose_8x64_blocks(y_buf, h_blk);
                 __m512i err_or = vzero;
@@ -2017,11 +2018,15 @@ WH3_AVX512_NOINLINE bool avx512_execute_pencil_64_panels_impl(const Wh3PencilSch
                 }
                 if (_mm512_test_epi64_mask(err_or, err_or) != 0u) return false;
             }
-            if (x_transposed_out != nullptr) std::memcpy(x_transposed_out, x_tmp, static_cast<size_t>(f_blk) * 512u);
-            avx512_transpose_8x64_to_rows(out_x_f_x64, x_tmp, f, f_blk);
+            if (x_transposed_out != nullptr && x_t_dst != x_transposed_out) {
+                std::memcpy(x_transposed_out, x_t_dst, static_cast<size_t>(f_blk) * 512u);
+            }
+            if (out_x_f_x64 != nullptr) {
+                avx512_transpose_8x64_to_rows(out_x_f_x64, x_t_dst, f, f_blk);
+            }
             return true;
         }
-        std::memset(out_x_f_x64, 0, static_cast<size_t>(f) * 64u);
+        if (out_x_f_x64 != nullptr) std::memset(out_x_f_x64, 0, static_cast<size_t>(f) * 64u);
         if (x_transposed_out != nullptr) std::memset(x_transposed_out, 0, static_cast<size_t>(f_blk) * 512u);
         __m512i err_or = vzero;
         for (uint32_t r = 0u; r < h; ++r) err_or = _mm512_or_si512(err_or, _mm512_loadu_si512(rhs_h_x64 + static_cast<size_t>(r) * 64u));
@@ -2296,10 +2301,7 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                 const uint8_t*  __restrict__ p4_hi = plan.piv4_hi4;
                 run_fast_piv4([&](uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
                     const uint32_t h = *p4_hi++;
-                    c0 = p4_lo[0];
-                    c1 = p4_lo[1];
-                    c2 = p4_lo[2];
-                    c3 = p4_lo[3];
+                    c0 = p4_lo[0]; c1 = p4_lo[1]; c2 = p4_lo[2]; c3 = p4_lo[3];
                     p4_lo += 4u;
                     if (h != 0u) [[unlikely]] {
                         c0 |= (h & 1u) << 16u;
@@ -2768,9 +2770,13 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         _mm512_storeu_si512(rh_buf + static_cast<size_t>(r) * 64u, _mm512_xor_si512(ra, avx512_gf64_xt_vec(rb, vpoly)));
     }
 
-    uint8_t* x_out_buf = (reidx && !w_overlaps_x)
-        ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
     uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
+    const bool defer_x = reidx && w_overlaps_x && (x_t_keep != nullptr) &&
+                         (plan->pencil_panels != nullptr) && (plan->pencil_panels->valid != 0u) &&
+                         (plan->pencil->num_rec == 0u) && (plan->pencil->core_dim > 0u);
+    uint8_t* x_out_buf = defer_x
+        ? nullptr
+        : ((reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf);
     if (!avx512_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                               plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
                                               shared_stage, x_t_keep, plan->pencil_lut32)) {
@@ -2788,7 +2794,11 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         if (!direct_w && plan->rank_r > 0u) {
             std::memcpy(d_piv_base, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
         }
-        if (w_overlaps_x && plan->free_f > 0u) {
+        if (defer_x) {
+            avx512_transpose_8x64_to_rows(
+                d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                x_t_keep, plan->free_f, plan->f_blk);
+        } else if (w_overlaps_x && plan->free_f > 0u) {
             std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
                         if_buf, static_cast<size_t>(plan->free_f) * 64u);
         }

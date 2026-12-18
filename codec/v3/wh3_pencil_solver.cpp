@@ -927,11 +927,21 @@ void pack_pencil_gfni_panels(const Wh3PencilSchedule& sched,
                              uint32_t isa_id,
                              Wh3PencilGfniPanels* out) noexcept {
     if (out == nullptr) return;
-    // Zero only the 1,168 B core header + panels (never waste 3.6 KiB memset on unused chain_mul_gfni[7][64]!)
-    std::memset(out, 0, offsetof(Wh3PencilGfniPanels, chain_mul_gfni));
     if (sched.valid == 0u || sched.f_cols == 0u || sched.h_rows > Wh3PencilSchedule::kMaxH) {
         out->valid = 0u;
         return;
+    }
+    const bool sq_bij_fast =
+        (static_cast<uint32_t>(sched.core_dim) + sched.num_rec == sched.h_rows) &&
+        (sched.f_cols == sched.h_rows);
+    if (!sq_bij_fast) {
+        std::memset(out, 0, offsetof(Wh3PencilGfniPanels, chain_mul_gfni));
+    } else {
+        out->valid          = 0u;
+        out->num_chain_maps = 0u;
+        out->pad[0]         = 0u;
+        out->pad[1]         = 0u;
+        out->pad[2]         = 0u;
     }
     const uint32_t h     = sched.h_rows;
     const uint32_t f     = sched.f_cols;
@@ -1658,6 +1668,7 @@ struct CompiledSystemT {
     uint8_t*             R_lut32;
     uint8_t*             Y_lut32;
     uint8_t*             pencil_lut32;
+    ColIdx*              sys_supp;
 
     constexpr bool has_piv4_tape() const noexcept {
         if constexpr (sizeof(ColIdx) == 4u) {
@@ -3932,6 +3943,7 @@ void compact_decoder_sys_after_c2s(CompiledSystemT<ColIdx>* sys, Wh3BumpArena* a
     rebase(sys->R_lut32);
     rebase(sys->Y_lut32);
     rebase(sys->pencil_lut32);
+    rebase(sys->sys_supp);
 
     sys->C              = nullptr;
     sys->piv_cols       = nullptr;
@@ -3939,6 +3951,114 @@ void compact_decoder_sys_after_c2s(CompiledSystemT<ColIdx>* sys, Wh3BumpArena* a
     sys->panels_beg_off = sys->compact_dst_off;
     sys->panels_end_off = sys->compact_dst_off + panels_bytes;
     arena->rewind(sys->panels_end_off);
+}
+
+// OPT-01: Zero-SipHash O(K) systematic row support cache for K <= 1,024 (+0 B arena growth!).
+// Reconstructs c2s-remapped systematic supports [0..K-1] directly from the already-compacted
+// pivot/residual tapes inside existing post-compile `plan_ws` slack.
+template <typename ColIdx>
+void populate_encoder_sys_supp_cache(const Wh3PcParams& pm,
+                                     CompiledSystemT<ColIdx>* sys,
+                                     Wh3BumpArena* arena,
+                                     size_t min_post_reserve) noexcept {
+    if constexpr (sizeof(ColIdx) != 2u) {
+        (void)pm; (void)sys; (void)arena; (void)min_post_reserve;
+        return;
+    } else {
+    if (sys == nullptr || sys->sys_supp != nullptr) return;
+    const uint32_t K = sys->pkt_count;
+    if (K == 0u || K > 1024u || K != pm.k) return;
+    const uint32_t deg = pm.rule.max_supp_deg;
+    if (deg != 5u && deg != 6u) return;
+
+    // If Step 9 left `sys->rx_supp` uncompacted (already c2s-remapped in place), alias it at +0 B!
+    if (sys->piv5_cols == nullptr && !sys->has_piv4_tape() && sys->rx_supp != nullptr) {
+        sys->sys_supp = sys->rx_supp;
+        return;
+    }
+    if (sys->reindexed_d_stripe == 0u) return;
+
+    const size_t elems  = static_cast<size_t>(K) * deg;
+    const size_t need_b = wh3_align_up_64(elems * sizeof(ColIdx));
+    const size_t sys_end64 = wh3_align_up_64(sys->sys_end_off);
+    if (sys_end64 > arena->cap || arena->cap - sys_end64 < need_b + min_post_reserve) {
+        return;
+    }
+    arena->rewind(sys_end64);
+    ColIdx* dst = arena->alloc<ColIdx>(elems);
+    if (dst == nullptr) return;
+
+    const ColIdx* perm = sys->pkt_row_perm;
+    const uint32_t p0  = sys->p0;
+    const uint32_t q   = sys->q;
+    if (deg == 6u && sys->piv5_cols != nullptr && sys->res6_cols != nullptr) {
+        const ColIdx* p5 = sys->piv5_cols;
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t raw_r = static_cast<uint32_t>(sys->O[step]);
+            if (raw_r < K) {
+                const uint32_t orig_r = (perm != nullptr) ? static_cast<uint32_t>(perm[raw_r]) : raw_r;
+                ColIdx* row_dst       = dst + static_cast<size_t>(orig_r) * 6u;
+                row_dst[0] = p5[0];
+                row_dst[1] = p5[1];
+                row_dst[2] = p5[2];
+                row_dst[3] = p5[3];
+                row_dst[4] = p5[4];
+                row_dst[5] = static_cast<ColIdx>(step);
+                p5 += 5u;
+            }
+        }
+        const ColIdx* r6 = sys->res6_cols;
+        for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+            const uint32_t raw_r = static_cast<uint32_t>(sys->O[p0 + m_idx]);
+            if (raw_r < K) {
+                const uint32_t orig_r = (perm != nullptr) ? static_cast<uint32_t>(perm[raw_r]) : raw_r;
+                ColIdx* row_dst       = dst + static_cast<size_t>(orig_r) * 6u;
+                row_dst[0] = r6[0];
+                row_dst[1] = r6[1];
+                row_dst[2] = r6[2];
+                row_dst[3] = r6[3];
+                row_dst[4] = r6[4];
+                row_dst[5] = r6[5];
+                r6 += 6u;
+            }
+        }
+        sys->sys_supp    = dst;
+        sys->sys_end_off = arena->mark();
+    } else if (deg == 5u && sys->piv4_cols != nullptr && sys->res5_cols != nullptr) {
+        const ColIdx* p4 = sys->piv4_cols;
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t raw_r = static_cast<uint32_t>(sys->O[step]);
+            if (raw_r < K) {
+                const uint32_t orig_r = (perm != nullptr) ? static_cast<uint32_t>(perm[raw_r]) : raw_r;
+                ColIdx* row_dst       = dst + static_cast<size_t>(orig_r) * 5u;
+                row_dst[0] = p4[0];
+                row_dst[1] = p4[1];
+                row_dst[2] = p4[2];
+                row_dst[3] = p4[3];
+                row_dst[4] = static_cast<ColIdx>(step);
+                p4 += 4u;
+            }
+        }
+        const ColIdx* r5 = sys->res5_cols;
+        for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+            const uint32_t raw_r = static_cast<uint32_t>(sys->O[p0 + m_idx]);
+            if (raw_r < K) {
+                const uint32_t orig_r = (perm != nullptr) ? static_cast<uint32_t>(perm[raw_r]) : raw_r;
+                ColIdx* row_dst       = dst + static_cast<size_t>(orig_r) * 5u;
+                row_dst[0] = r5[0];
+                row_dst[1] = r5[1];
+                row_dst[2] = r5[2];
+                row_dst[3] = r5[3];
+                row_dst[4] = r5[4];
+                r5 += 5u;
+            }
+        }
+        sys->sys_supp    = dst;
+        sys->sys_end_off = arena->mark();
+    } else {
+        arena->rewind(sys_end64);
+    }
+    }
 }
 
 // ============================================================================
@@ -4677,7 +4797,7 @@ bool compute_solver_budget(const Wh3PcParams& pm,
 inline constexpr uint32_t kStackMiss13LoCap48  = 1920u; // h=48: 15,360 B lo64 + 1,024 B hi1 + 6,144 B ab = 22,528 B (< 24,576 B .su!)
 inline constexpr uint32_t kStackMiss13LoCap32  = 2176u; // h<=32: 17,408 B lo64 + 1,024 B hi1 + 4,096 B ab = 22,528 B (< 24,576 B .su!)
 inline constexpr uint32_t kStackMiss13HiWords  = 128u;  // 128 * 64 = 8,192 bits >= K
-inline constexpr uint32_t kStackMiss14LoCap    = 1536u; // 12,288 B lo64 on 1T stack
+inline constexpr uint32_t kStackMiss14LoCap    = 2048u; // 16,384 B lo64 floor on 1T kHiMissAndAb stack (2,304 words h<=32, 2,048 words h=48)
 inline constexpr uint32_t kStackMissU16Elems1T = 6144u; // 12,288 B flat u16 on 1T stack
 
 inline void pack_emit5_13(uint16_t c0, uint16_t c1, uint16_t c2, uint16_t c3, uint16_t c4,
@@ -5075,6 +5195,46 @@ WH3_NOINLINE void emit_from_precomputed_cols_1t_wide(const Wh3EncoderBase* enc,
                                (static_cast<uint64_t>(count) * enc->block_bytes >= (4ULL << 20));
     const size_t d_stride    = static_cast<size_t>(pm.n) * 64u;
     const uint32_t u64_bytes = enc->num_u64_lanes * 8u;
+    if constexpr (sizeof(ColIdx) == 4u) {
+    if (stream_nt_1t &&
+        (d_stride >= (1ULL << 20)) &&
+        (static_cast<uint64_t>(enc->num_strips_64) * d_stride > (24ULL << 20)) &&
+        (d_stride <= (24ULL << 20))) {
+        constexpr uint32_t kL3Tile = 512u;
+        for (uint32_t s = 0u; s < enc->num_strips_64; ++s) {
+            const size_t off        = static_cast<size_t>(s) * 64u;
+            const size_t rem        = static_cast<size_t>(u64_bytes) - off;
+            const size_t sl         = (rem < 64u) ? rem : 64u;
+            const uint8_t* d_stripe = enc->d_table_64 + static_cast<size_t>(s) * d_stride;
+            uint32_t ocnt = 0u;
+            for (uint32_t p0 = 0u; p0 < count; p0 += ocnt) {
+                ocnt = (count - p0 < kL3Tile) ? (count - p0) : kL3Tile;
+                const bool is_final_nt = (s + 1u == enc->num_strips_64) && (p0 + ocnt >= count);
+                const uint32_t deg_arg = (sl == 64u)
+                    ? (is_final_nt
+                        ? (deg | WH3_EMIT_FLAG_STREAM_NT)
+                        : (deg | WH3_EMIT_FLAG_STREAM_NT | WH3_EMIT_FLAG_STREAM_NT_NOFENCE))
+                    : deg;
+                const ColIdx* tile_cols = pre_cols + static_cast<size_t>(p0) * deg;
+                if constexpr (sizeof(ColIdx) == 2u) {
+                    kt.emit_sparse_64_u16(
+                        d_stripe, reinterpret_cast<const uint16_t*>(tile_cols),
+                        nullptr, ocnt, deg_arg, repairs_out + p0, nullptr, 0u, off, sl);
+                } else {
+                    kt.emit_sparse_64_u32(
+                        d_stripe, reinterpret_cast<const uint32_t*>(tile_cols),
+                        nullptr, ocnt, deg_arg, repairs_out + p0, nullptr, 0u, off, sl);
+                }
+            }
+        }
+        if (enc->tail_bytes > 0u) {
+            emit_tail_lane_impl<ColIdx>(
+                enc->d_tail, pre_cols, nullptr, count, deg,
+                repairs_out, nullptr, 0u, u64_bytes, enc->tail_bytes);
+        }
+        return;
+    }
+    }
     bool rev_strips          = (enc->num_strips_64 > 1u) && (((rel_id0 / outer_cap) & 1u) == 0u);
 
     uint32_t ocnt = 0u;
@@ -5345,7 +5505,7 @@ bool emit_missing_blocks_for_lane(const Wh3PcParams& pm,
                          ((block_bytes & 63u) == 0u) &&
                          (total_out_b > (32ULL << 20)) &&
                          ((block_bytes >= 32768u && miss_out_b >= (16ULL << 20)) ||
-                          (d_str_b_est >= (8ULL << 20) && miss_out_b >= (64ULL << 20)));
+                          (d_str_b_est >= (4ULL << 20) && miss_out_b >= (32ULL << 20)));
     const uint32_t deg_flags = want_nt ? (deg | WH3_EMIT_FLAG_STREAM_NT) : deg;
     const bool direct_idx_isa =
         (kt.isa_id == static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI)) || want_nt;
@@ -5530,32 +5690,55 @@ bool emit_missing_blocks_for_lane(const Wh3PcParams& pm,
         }
     }
 
-    // Fast branchless 32-bit predicated missing-ID scan:
-    uint32_t sub_n       = 0u;
-    uint32_t cached_base = 0u;
-    const uint32_t full_hwords = k >> 5u;
-    for (uint32_t hw = 0u; hw < full_hwords; ++hw) {
-        const uint64_t w64 = sys_received_bits[hw >> 1u];
-        const uint32_t m32 = ~static_cast<uint32_t>(w64 >> ((hw & 1u) * 32u));
-        if (m32 == 0u) continue;
-        const uint32_t base_id = hw * 32u;
-        for (uint32_t b = 0u; b < 32u; ++b) {
-            chunk_dst[sub_n] = base_id + b;
-            sub_n += (m32 >> b) & 1u;
-        }
-        if (sub_n >= kEmitChunk) {
-            if (cached_base + kEmitChunk > cached_miss) {
-                (void)keys; (void)c2s;
-                return false;
+    // Fast ctz64/blsr missing-ID scan (O(missing) bit extractions instead of 64 serial iterations/word!):
+    if constexpr (sizeof(ColIdx) == 4u) {
+        if (mv.miss_ids_u16 != nullptr) {
+            if (mv.mode == MissCacheMode::kFlatCols && mv.u32_flat != nullptr && direct_idx_isa && !is_tail) {
+                uint32_t tile_ids32[256];
+                constexpr uint32_t kWideTile16 = 256u;
+                for (uint32_t base_m = 0u; base_m < cached_miss; base_m += kWideTile16) {
+                    const uint32_t cnt = (cached_miss - base_m < kWideTile16) ? (cached_miss - base_m) : kWideTile16;
+                    for (uint32_t i = 0u; i < cnt; ++i) tile_ids32[i] = mv.miss_ids_u16[base_m + i];
+                    kt.emit_sparse_64_u32(
+                        d_stripe, mv.u32_flat + static_cast<size_t>(base_m) * deg,
+                        tile_ids32, cnt, deg_flags, nullptr, output_blocks, block_bytes, off, sl_or_tail);
+                }
+                return true;
             }
-            flush_cached_span(cached_base, chunk_dst, kEmitChunk);
-            const uint32_t rem = sub_n - kEmitChunk;
-            for (uint32_t i = 0u; i < rem; ++i) chunk_dst[i] = chunk_dst[kEmitChunk + i];
-            cached_base += kEmitChunk;
-            sub_n = rem;
+            for (uint32_t base_m = 0u; base_m < cached_miss; base_m += kEmitChunk) {
+                const uint32_t cnt = (cached_miss - base_m < kEmitChunk) ? (cached_miss - base_m) : kEmitChunk;
+                for (uint32_t i = 0u; i < cnt; ++i) chunk_dst[i] = mv.miss_ids_u16[base_m + i];
+                if (mv.mode == MissCacheMode::kFlatCols && mv.u32_flat != nullptr) {
+                    flush_emit_at(reinterpret_cast<const ColIdx*>(mv.u32_flat + static_cast<size_t>(base_m) * deg), chunk_dst, cnt);
+                } else {
+                    flush_cached_span(base_m, chunk_dst, cnt);
+                }
+            }
+            return true;
         }
     }
-    for (uint32_t sys_id = full_hwords * 32u; sys_id < k; ++sys_id) {
+    uint32_t sub_n       = 0u;
+    uint32_t cached_base = 0u;
+    const uint32_t full_words = k >> 6u;
+    for (uint32_t w = 0u; w < full_words; ++w) {
+        uint64_t miss_mask = ~sys_received_bits[w];
+        if (miss_mask == 0ULL) continue;
+        const uint32_t base_id = w * 64u;
+        while (miss_mask != 0ULL) {
+            chunk_dst[sub_n++] = base_id + wh3_ctz64(miss_mask);
+            miss_mask &= (miss_mask - 1ULL);
+            if (sub_n == kEmitChunk) {
+                if (cached_base + kEmitChunk > cached_miss) {
+                    (void)keys; (void)c2s;
+                    return false;
+                }
+                flush_cached_span(cached_base, chunk_dst, kEmitChunk);
+                cached_base += kEmitChunk;
+                sub_n = 0u;
+            }
+        }
+    }
+    for (uint32_t sys_id = full_words * 64u; sys_id < k; ++sys_id) {
         if (((sys_received_bits[sys_id >> 6u] >> (sys_id & 63u)) & 1ULL) == 0ULL) {
             chunk_dst[sub_n++] = sys_id;
             if (sub_n == kEmitChunk) {
@@ -5800,10 +5983,14 @@ WirehairV3Result pc_encoder_compile_plan_impl(Wh3EncoderBase* enc) noexcept {
     if (rc != WirehairV3_Success) {
         return (rc == WirehairV3_NeedMore) ? WirehairV3_BadSeed : rc;
     }
+    const size_t ptrs_bytes = wh3_align_up_64(static_cast<size_t>(enc->K) * sizeof(const uint8_t*));
+    if (enc->K <= 1024u && enc->source_policy == WirehairV3Source_PreparedFast) {
+        populate_encoder_sys_supp_cache<ColIdx>(
+            enc->pm, sys, &arena, ptrs_bytes + sizeof(RepairSuppPrefixHdr) + 256u);
+    }
     enc->compiled_plan = sys;
     // C-BUG-02 + P2-OPT-04: Permanently construct `RepairSuppPrefixHdr` (`64 B`) at `enc->plan_ws + sys_end64`!
     const size_t sys_end64  = wh3_align_up_64(sys->sys_end_off);
-    const size_t ptrs_bytes = wh3_align_up_64(static_cast<size_t>(enc->K) * sizeof(const uint8_t*));
     const size_t plan_cap64 = enc->plan_ws_bytes & ~size_t{63u};
     if (plan_cap64 > ptrs_bytes && sys_end64 + sizeof(RepairSuppPrefixHdr) <= plan_cap64 - ptrs_bytes) {
         auto* hdr  = ::new (enc->plan_ws + sys_end64) RepairSuppPrefixHdr{};
@@ -6132,8 +6319,14 @@ WirehairV3Result pc_encoder_emit_single_impl(const Wh3EncoderBase* enc,
 
     ColIdx cols[6]{};
     bool have_cached_cols = false;
-    // P-08: Consult immutable `ext_plan->prefix_supp` or published standalone `RepairSuppPrefixHdr` first!
-    if (packet_id >= enc->K) {
+    // OPT-01 + P-08: Consult cached systematic row support (`K <= 1,024`) or repair prefix cache first!
+    if (packet_id < enc->K) {
+        if (sys->sys_supp != nullptr) {
+            const ColIdx* scols = sys->sys_supp + static_cast<size_t>(packet_id) * deg;
+            for (uint32_t j = 0u; j < deg; ++j) cols[j] = scols[j];
+            have_cached_cols = true;
+        }
+    } else {
         const uint32_t rel = packet_id - enc->K;
         if (enc->ext_plan != nullptr && enc->ext_plan->prefix_supp != nullptr &&
             rel < enc->ext_plan->prefix_supp_count) {
@@ -6672,6 +6865,7 @@ struct ParallelMissU32Ctx {
     uint32_t*             out_u32_flat;
     PackedEmit5*          out_packed;
     uint32_t*             out_ids32;
+    uint16_t*             out_ids16;
     uint32_t              num_tasks;
     uint8_t*              task_ok;
 };
@@ -6834,6 +7028,10 @@ WH3_NOINLINE void parallel_miss_u32_worker(void* raw_ctx, uint32_t task_idx) noe
         }
         if (ctx->out_ids32 != nullptr) {
             std::memcpy(ctx->out_ids32 + out_pos, id_chunk, static_cast<size_t>(n_ids) * sizeof(uint32_t));
+        } else if (ctx->out_ids16 != nullptr) {
+            for (uint32_t i = 0u; i < n_ids; ++i) {
+                ctx->out_ids16[out_pos + i] = static_cast<uint16_t>(id_chunk[i]);
+            }
         }
         for (uint32_t j = 0u; j < n_ids; ++j) {
             const uint32_t pos = out_pos + j;
@@ -7297,7 +7495,7 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
                 mv.pack_lo64_hi  = lo_hi;
                 mv.pack_hi1_bits = hi1_bits;
             } else if (use_pack14) {
-                // PackedEmit5_14 (9 B/pkt): 1T kHiMissAndAb stack slab holds 2,304 (h<=32) / 2,048 (h=48) lo64 words (kStackMiss14LoCap=1,536 budget floor)!
+                // PackedEmit5_14 (9 B/pkt): 1T kHiMissAndAb stack slab holds 2,304 (h<=32) / 2,048 (h=48) lo64 words (kStackMiss14LoCap=2,048 budget floor)!
                 uint64_t* lo_stack = opt_stack_miss_raw64;
                 const uint32_t lo_cap = (lo_stack != nullptr) ? static_cast<uint32_t>(stack_miss_bytes / sizeof(uint64_t)) : 0u;
                 const uint32_t lo_cnt = (cached_miss < lo_cap) ? cached_miss : lo_cap;
@@ -7483,29 +7681,54 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
             const size_t flat32_b = wh3_align_up_64(static_cast<size_t>(cached_miss) * 5u * sizeof(uint32_t));
             const size_t pk_b     = wh3_align_up_64(static_cast<size_t>(cached_miss) * sizeof(PackedEmit5));
             const size_t ids32_b  = wh3_align_up_64(static_cast<size_t>(cached_miss) * sizeof(uint32_t));
+            const size_t ids16_b  = wh3_align_up_64(static_cast<size_t>(cached_miss) * sizeof(uint16_t));
+            const bool ids32_on_stack =
+                (opt_stack_miss_raw64 != nullptr) &&
+                (stack_miss_bytes >= static_cast<size_t>(cached_miss) * sizeof(uint32_t));
+            const bool ids16_on_stack =
+                (dec->K <= 65535u) &&
+                (opt_stack_miss_raw64 != nullptr) &&
+                (stack_miss_bytes >= static_cast<size_t>(cached_miss) * sizeof(uint16_t));
 
             uint32_t*    out_u32_flat = nullptr;
             PackedEmit5* out_packed   = nullptr;
             uint32_t*    out_ids32    = nullptr;
+            uint16_t*    out_ids16    = nullptr;
 
-            if (avail_for_miss >= flat32_b + ids32_b) {
+            if (avail_for_miss >= flat32_b + (ids32_on_stack ? 0u : ids32_b)) {
                 uint8_t* raw_c = alloc_top_bytes(flat32_b);
-                uint8_t* raw_i = alloc_top_bytes(ids32_b);
+                uint8_t* raw_i = ids32_on_stack
+                    ? reinterpret_cast<uint8_t*>(opt_stack_miss_raw64)
+                    : alloc_top_bytes(ids32_b);
                 if (raw_c == nullptr || raw_i == nullptr) return WirehairV3_BufferTooSmall;
                 out_u32_flat    = start_trivial_array<uint32_t>(raw_c, static_cast<size_t>(cached_miss) * 5u);
                 out_ids32       = start_trivial_array<uint32_t>(raw_i, cached_miss);
                 mv.mode         = MissCacheMode::kFlatCols;
                 mv.u32_flat     = out_u32_flat;
                 mv.miss_ids_u32 = out_ids32;
-            } else if (avail_for_miss >= pk_b + ids32_b) {
+
+            } else if (avail_for_miss >= pk_b + (ids32_on_stack ? 0u : ids32_b)) {
                 uint8_t* raw_c = alloc_top_bytes(pk_b);
-                uint8_t* raw_i = alloc_top_bytes(ids32_b);
+                uint8_t* raw_i = ids32_on_stack
+                    ? reinterpret_cast<uint8_t*>(opt_stack_miss_raw64)
+                    : alloc_top_bytes(ids32_b);
                 if (raw_c == nullptr || raw_i == nullptr) return WirehairV3_BufferTooSmall;
                 out_packed      = start_trivial_array<PackedEmit5>(raw_c, cached_miss);
                 out_ids32       = start_trivial_array<uint32_t>(raw_i, cached_miss);
                 mv.mode         = MissCacheMode::kPacked19U32;
                 mv.pack_u32     = out_packed;
                 mv.miss_ids_u32 = out_ids32;
+            } else if (dec->K <= 65535u && avail_for_miss >= pk_b + (ids16_on_stack ? 0u : ids16_b)) {
+                uint8_t* raw_c = alloc_top_bytes(pk_b);
+                uint8_t* raw_i = ids16_on_stack
+                    ? reinterpret_cast<uint8_t*>(opt_stack_miss_raw64)
+                    : alloc_top_bytes(ids16_b);
+                if (raw_c == nullptr || raw_i == nullptr) return WirehairV3_BufferTooSmall;
+                out_packed      = start_trivial_array<PackedEmit5>(raw_c, cached_miss);
+                out_ids16       = start_trivial_array<uint16_t>(raw_i, cached_miss);
+                mv.mode         = MissCacheMode::kPacked19U32;
+                mv.pack_u32     = out_packed;
+                mv.miss_ids_u16 = out_ids16;
             } else {
                 uint8_t* raw_c = alloc_top_bytes(pk_b);
                 if (raw_c == nullptr) return WirehairV3_BufferTooSmall;
@@ -7548,7 +7771,7 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
                         ParallelMissU32Ctx pctx{
                             &pm, &dec->keys, &kt, dec->sys_received_bits, c2s32, blk_off, part_blk,
                             dec->K, num_blks, cached_miss,
-                            out_u32_flat, out_packed, out_ids32, nt, task_ok
+                            out_u32_flat, out_packed, out_ids32, out_ids16, nt, task_ok
                         };
                         dec->exec.parallel_for(dec->exec.exec_ctx, nt, &parallel_miss_u32_worker, &pctx);
                         for (uint32_t t = 0u; t < nt; ++t) {
@@ -7569,6 +7792,10 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
                     }
                     if (out_ids32 != nullptr) {
                         std::memcpy(out_ids32 + m_written, id_chunk, static_cast<size_t>(n_ids) * sizeof(uint32_t));
+                    } else if (out_ids16 != nullptr) {
+                        for (uint32_t i = 0u; i < n_ids; ++i) {
+                            out_ids16[m_written + i] = static_cast<uint16_t>(id_chunk[i]);
+                        }
                     }
                     for (uint32_t j = 0u; j < n_ids; ++j) {
                         const uint32_t pos = m_written + j;
@@ -8181,6 +8408,9 @@ WirehairV3Result pc_plan_compile_impl(Wh3EncoderPlanBase* plan,
             }
             arena.rewind(sys_end64);
         }
+    }
+    if (plan->K <= 1024u) {
+        populate_encoder_sys_supp_cache<ColIdx>(plan->pm, sys, &arena, 64u);
     }
     return WirehairV3_Success;
 }
