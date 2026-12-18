@@ -144,8 +144,18 @@ fn verify_arm64_baseline_no_leak(
     let src_path = out_dir.join("wh3_arm64_base_noleak_probe.cpp");
     let obj_path = out_dir.join("wh3_arm64_base_noleak_probe.o");
     let probe_src = r#"
-#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) ||     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2) || defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) ||     defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) ||     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-#error "ARMv8.0-A baseline leaked optional post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 feature macro"
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) || \
+    defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) || \
+    defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || \
+    defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SVE2) || \
+    defined(__ARM_FEATURE_SME) || defined(__ARM_FEATURE_SME2) || \
+    defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_RCPC) || \
+    defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) || \
+    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC) || \
+    defined(__ARM_FEATURE_FP16_FML) || defined(__ARM_FEATURE_QRDMX) || \
+    defined(__ARM_FEATURE_JCVT) || defined(__ARM_FEATURE_COMPLEX) || defined(__ARM_FEATURE_FRINT) || \
+    defined(__ARM_FEATURE_MOPS)
+#error "ARMv8.0-A baseline leaked optional post-v8.0/Crypto/SVE/SME/LSE/CRC32/RCPC/DotProd/FP16 feature macro"
 #endif
 int wh3_rust_arm64_base_ok = 0;
 "#;
@@ -164,15 +174,22 @@ int wh3_rust_arm64_base_ok = 0;
     }
     apply_opt_pgo(&mut b, is_msvc, is_core_tu);
     let comp = b.get_compiler();
-    let ok = comp
+    let ok = match comp
         .to_command()
         .arg("-c")
         .arg(&src_path)
         .arg("-o")
         .arg(&obj_path)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    {
+        Ok(o) => {
+            if !o.status.success() {
+                eprintln!("{}", String::from_utf8_lossy(&o.stderr));
+            }
+            o.status.success()
+        }
+        Err(_) => false,
+    };
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&obj_path);
     ok

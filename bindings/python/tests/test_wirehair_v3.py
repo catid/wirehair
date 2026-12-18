@@ -511,20 +511,19 @@ class TestWirehairV3(unittest.TestCase):
         t_hold.start()
         self.assertTrue(excl_acquired.wait(timeout=5.0))
 
-        orig_try_enter = dec._try_enter_exclusive_for_release
-        entered_wait = threading.Event()
+        orig_wait = dec._cond.wait
+        in_cond_wait = threading.Event()
 
-        def hooked_try_enter():
-            entered_wait.set()
-            return orig_try_enter()
+        def hooked_cond_wait(timeout=None):
+            in_cond_wait.set()
+            return orig_wait(timeout=timeout)
 
-        dec._try_enter_exclusive_for_release = hooked_try_enter  # type: ignore[method-assign]
+        dec._cond.wait = hooked_cond_wait  # type: ignore[method-assign]
         t_rel = threading.Thread(target=call_slot_release)
         t_rel.start()
-        self.assertTrue(entered_wait.wait(timeout=5.0))
-        # Wait until t_rel acquires/releases slot_lock and blocks on dec._cond!
+        self.assertTrue(in_cond_wait.wait(timeout=5.0))
         with dec._cond:
-            pass
+            dec._cond.wait = orig_wait  # type: ignore[method-assign]
         exp_obj = exporter_wref()
         self.assertIsNotNone(exp_obj)
         reacquired_holders.append(memoryview(exp_obj)[0:8])
@@ -630,8 +629,11 @@ class TestWirehairV3(unittest.TestCase):
                         raised = False
                         try:
                             bad_call()
-                        except RuntimeError:
-                            raised = True
+                        except wh3.WirehairError:
+                            os._exit(5)
+                        except RuntimeError as exc:
+                            if "fork" in str(exc) or "PID" in str(exc):
+                                raised = True
                         if not raised:
                             os._exit(3)
 
@@ -785,25 +787,79 @@ class TestWirehairV3(unittest.TestCase):
             arr = mv.obj
             mv.release()
 
-            for resize_attempt in (
-                lambda: arr.clear(),
-                lambda: arr.__delitem__(slice(None)),
-                lambda: arr.pop(),
-                lambda: arr.extend(b"X"),
-            ):
-                with self.assertRaises(BufferError):
-                    resize_attempt()
+            def check_all_resizes_blocked(target_arr) -> None:
+                for resize_attempt in (
+                    lambda: target_arr.clear(),
+                    lambda: target_arr.__delitem__(slice(None)),
+                    lambda: target_arr.pop(),
+                    lambda: target_arr.append(1),
+                    lambda: target_arr.insert(0, 1),
+                    lambda: target_arr.extend(b"X"),
+                    lambda: target_arr.__iadd__(b"X"),
+                    lambda: target_arr.__imul__(2),
+                    lambda: target_arr.__setitem__(slice(None), b"short"),
+                    lambda: target_arr.__setitem__(slice(None), [1, 2]),
+                    lambda: target_arr.__init__(4),
+                ):
+                    with self.assertRaises(BufferError):
+                        resize_attempt()
+
+            check_all_resizes_blocked(arr)
             self.assertEqual(len(arr), s)
 
-            # Active ctypes.from_buffer export must block commit() while keeping slot0 retryable!
+            # Non-integer float data_bytes must fail with TypeError (operator.index, not coercive int)!
+            with self.assertRaises(TypeError):
+                slot0.commit(0, float(s))  # type: ignore[arg-type]
+
+            # Active ctypes.from_buffer export must block BOTH commit() and release() while keeping slot0 retryable!
             c_view = (ctypes.c_uint8 * 16).from_buffer(arr)
             with self.assertRaises(BufferError):
                 slot0.commit(0, s)
-            del c_view
-            gc.collect()
+            with self.assertRaises(BufferError):
+                slot0.release()
+            check_all_resizes_blocked(arr)
+            self.assertEqual(len(arr), s)
 
-            self.assertFalse(slot0.commit(0, s))
-            self.assertEqual(len(arr), 0)
+            # P1-R4-03 concurrency test: hammer resize methods on background threads during failed & successful revocation!
+            stop_hammer = threading.Event()
+            hammer_unexpected: list[BaseException] = []
+
+            def resize_hammer() -> None:
+                while not stop_hammer.is_set():
+                    for fn in (
+                        lambda: arr.clear(),
+                        lambda: arr.extend(b"Z"),
+                        lambda: arr.__iadd__(b"Z"),
+                        lambda: arr.__setitem__(slice(None), b""),
+                    ):
+                        try:
+                            fn()
+                            hammer_unexpected.append(AssertionError("resize succeeded!"))
+                            return
+                        except BufferError:
+                            pass
+                        except BaseException as exc:
+                            hammer_unexpected.append(exc)
+                            return
+
+            hammers = [threading.Thread(target=resize_hammer) for _ in range(3)]
+            for th in hammers:
+                th.start()
+            try:
+                for _ in range(40):
+                    with self.assertRaises(BufferError):
+                        slot0.commit(0, s)
+                    self.assertEqual(len(arr), s)
+                del c_view
+                gc.collect()
+                self.assertFalse(slot0.commit(0, s))
+                self.assertEqual(len(arr), 0)
+                check_all_resizes_blocked(arr)
+            finally:
+                stop_hammer.set()
+                for th in hammers:
+                    th.join(timeout=5.0)
+            self.assertEqual(hammer_unexpected, [])
 
             for pid in range(1, k):
                 done = dec.push_packet(pid, enc.emit_packet(pid))

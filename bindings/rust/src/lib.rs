@@ -985,19 +985,19 @@ impl PlanOptions {
         self
     }
 
-    /// Set worker thread count for plan compilation (`1..=63`).
+    /// Set worker thread count for plan compilation (`0..=63`; `0` or `1` runs single-threaded).
     pub fn with_workers(mut self, workers: u32) -> Self {
         self.workers = workers;
         self
     }
 
-    /// Alias for [`PlanOptions::with_workers`] (`1..=63`).
+    /// Alias for [`PlanOptions::with_workers`] (`0..=63`; `0` or `1` runs single-threaded).
     pub fn with_max_threads(mut self, max_threads: u32) -> Self {
         self.workers = max_threads;
         self
     }
 
-    /// Configured maximum worker thread count (`1..=63`).
+    /// Configured maximum worker thread count (`0..=63`; `0` or `1` runs single-threaded).
     pub const fn max_threads(&self) -> u32 {
         self.workers
     }

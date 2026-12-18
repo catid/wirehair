@@ -508,10 +508,13 @@ bool FuzzV3StatefulCase(
                     return Fail(failure, "wrong-length push_packet was not rejected");
                 }
             } else {
-                // Flip 1 byte: taints algebraic consistency iff accepted into the pool (`Success` or `NeedMore`)
+                // P1-R4-02: Capture `was_solved` pre-push; taint iff `!was_solved` and the corrupt
+                // packet entered the pool (`Success`, `NeedMore`, or auto-decode preval `InvalidInput`)!
                 pkt[0] ^= 0x80u;
+                const bool was_solved = solved;
                 const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dec, pid, pkt.data(), out_len);
-                if (rc == WirehairV3_Success || rc == WirehairV3_NeedMore) {
+                if (!was_solved &&
+                    (rc == WirehairV3_Success || rc == WirehairV3_NeedMore || rc == WirehairV3_InvalidInput)) {
                     tainted_by_corrupt_packet = true;
                 }
                 if (rc == WirehairV3_Success) solved = true;

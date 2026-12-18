@@ -19,7 +19,77 @@ fi
 
 CXX="${CXX:-c++}"
 AR="${AR:-ar}"
-TARGET_TRIPLE="$("$CXX" -dumpmachine 2>/dev/null || uname -m)"
+
+# P1-R4-05 & P2: Parse quote-preserving CXXFLAGS without eval BEFORE target detection!
+EXTRA_CXXFLAGS=()
+if [[ -n "${CXXFLAGS:-}" ]]; then
+    _raw="$CXXFLAGS"
+    _len=${#_raw}
+    _tok=""
+    _in_tok=0
+    _sq=0
+    _dq=0
+    _esc=0
+    for (( _i=0; _i<_len; _i++ )); do
+        _ch="${_raw:_i:1}"
+        if (( _esc )); then
+            _tok+="$_ch"
+            _in_tok=1
+            _esc=0
+        elif (( _sq )); then
+            if [[ "$_ch" == "'" ]]; then
+                _sq=0
+            else
+                _tok+="$_ch"
+            fi
+            _in_tok=1
+        elif (( _dq )); then
+            if [[ "$_ch" == '"' ]]; then
+                _dq=0
+            elif [[ "$_ch" == '\' ]]; then
+                _esc=1
+            else
+                _tok+="$_ch"
+            fi
+            _in_tok=1
+        else
+            case "$_ch" in
+                [[:space:]])
+                    if (( _in_tok )); then
+                        EXTRA_CXXFLAGS+=("$_tok")
+                        _tok=""
+                        _in_tok=0
+                    fi
+                    ;;
+                "'")
+                    _sq=1
+                    _in_tok=1
+                    ;;
+                '"')
+                    _dq=1
+                    _in_tok=1
+                    ;;
+                '\')
+                    _esc=1
+                    _in_tok=1
+                    ;;
+                *)
+                    _tok+="$_ch"
+                    _in_tok=1
+                    ;;
+            esac
+        fi
+    done
+    if (( _sq || _dq || _esc )); then
+        echo "error: unterminated quote or escape in CXXFLAGS" >&2
+        exit 1
+    fi
+    if (( _in_tok )); then
+        EXTRA_CXXFLAGS+=("$_tok")
+    fi
+fi
+
+TARGET_TRIPLE="$("$CXX" "${EXTRA_CXXFLAGS[@]}" -dumpmachine 2>/dev/null || "$CXX" -dumpmachine 2>/dev/null || uname -m)"
 case "$TARGET_TRIPLE" in
     aarch64*|arm64*) ARCH="aarch64" ;;
     x86_64*|amd64*)  ARCH="x86_64" ;;
@@ -32,11 +102,6 @@ OBJ_DIR="$OUT_DIR/obj"
 rm -rf "$OBJ_DIR"
 mkdir -p "$OUT_DIR/include/wirehair" "$OBJ_DIR"
 cp -f "$SRC_ROOT/include/wirehair/wirehair_v3.h" "$OUT_DIR/include/wirehair/wirehair_v3.h"
-
-EXTRA_CXXFLAGS=()
-if [[ -n "${CXXFLAGS:-}" ]]; then
-    read -r -a EXTRA_CXXFLAGS <<< "$CXXFLAGS"
-fi
 
 COMMON_FLAGS=(
     -std=c++20 -O3 -fPIC
@@ -54,18 +119,36 @@ supports_flags() {
 }
 
 verifies_arm64_baseline_no_leak() {
-    "$CXX" "${COMMON_FLAGS[@]}" "$@" -x c++ -fsyntax-only - >/dev/null 2>&1 << 'EOF'
-#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) ||     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2) || defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) ||     defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) ||     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-#error "ARMv8.0-A baseline flags leaked optional post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 feature macro"
+    local err_log="$OBJ_DIR/arm64_noleak_probe.err"
+    if "$CXX" "${COMMON_FLAGS[@]}" "$@" -x c++ -fsyntax-only - >/dev/null 2>"$err_log" << 'EOF'
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) || \
+    defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) || \
+    defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || \
+    defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SVE2) || \
+    defined(__ARM_FEATURE_SME) || defined(__ARM_FEATURE_SME2) || \
+    defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_RCPC) || \
+    defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) || \
+    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC) || \
+    defined(__ARM_FEATURE_FP16_FML) || defined(__ARM_FEATURE_QRDMX) || \
+    defined(__ARM_FEATURE_JCVT) || defined(__ARM_FEATURE_COMPLEX) || defined(__ARM_FEATURE_FRINT) || \
+    defined(__ARM_FEATURE_MOPS)
+#error "ARMv8.0-A baseline flags leaked optional post-v8.0/Crypto/SVE/SME/LSE/CRC32/RCPC/DotProd/FP16 feature macro"
 #endif
 int wh3_go_arm64_base_ok = 0;
 EOF
+    then
+        rm -f "$err_log"
+        return 0
+    fi
+    cat "$err_log" >&2 || true
+    rm -f "$err_log"
+    return 1
 }
 
 supports_arm64_pmull() {
     local probe_obj="$OBJ_DIR/pmull_probe.o"
     local ok=1
-    if "$CXX" -std=c++20 -x c++ "$@" -c -o "$probe_obj" - >/dev/null 2>&1 << 'EOF'
+    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ "$@" -c -o "$probe_obj" - >/dev/null 2>&1 << 'EOF'
 #include <arm_neon.h>
 #include <cstdint>
 uint64_t wh3_pmull_probe(uint64_t a, uint64_t b) noexcept {
@@ -84,6 +167,7 @@ EOF
 
 BASELINE_FLAGS=()
 ARM_CORE_ONLY_FLAGS=()
+PMULL_BASE=()
 CORE_DEFS=()
 LEAF_JOBS=()
 
@@ -99,7 +183,7 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" || "$ARCH" == i*86 ]]; then
     done
 
     IS_LP64=0
-    if "$CXX" -std=c++20 -x c++ -fsyntax-only - <<< 'static_assert(sizeof(void*) == 8, "");' >/dev/null 2>&1; then
+    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only - <<< 'static_assert(sizeof(void*) == 8, "");' >/dev/null 2>&1; then
         IS_LP64=1
     fi
     if [[ "$IS_LP64" == "1" && ( "$ARCH" == "x86_64" || "$ARCH" == "amd64" ) ]]; then
@@ -148,10 +232,18 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     if supports_flags -mgeneral-regs-only; then
         ARM_CORE_ONLY_FLAGS+=(-mgeneral-regs-only)
     fi
+    if supports_flags -mcpu=generic; then
+        PMULL_BASE+=(-mcpu=generic)
+    fi
+    if supports_flags -mno-outline-atomics; then
+        PMULL_BASE+=(-mno-outline-atomics)
+    fi
     CORE_DEFS+=(-DWH3_COMPILED_NEON=1)
     LEAF_JOBS+=("neon|kernels/wh3_kernels_neon.cpp|")
-    for pm_flag in -march=armv8-a+simd+aes+nosve+nosha3+nolse                    -march=armv8-a+simd+aes+nosve+nosha3                    -march=armv8-a+simd+crypto; do
-        if supports_flags "$pm_flag" && supports_arm64_pmull "$pm_flag"; then
+    for pm_flag in -march=armv8-a+simd+aes+nosve+nosha3+nolse \
+                   -march=armv8-a+simd+aes+nosve+nosha3 \
+                   -march=armv8-a+simd+crypto; do
+        if supports_flags "${PMULL_BASE[@]}" "$pm_flag" && supports_arm64_pmull "${PMULL_BASE[@]}" "$pm_flag"; then
             CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
             LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|$pm_flag")
             break
@@ -185,8 +277,6 @@ for entry in "${LEAF_JOBS[@]}"; do
     IFS='|' read -r name rel flags <<< "$entry"
     read -r -a leaf_arr <<< "$flags"
     if [[ "$name" == "neon_pmull" ]]; then
-        PMULL_BASE=()
-        if supports_flags -mcpu=generic; then PMULL_BASE+=(-mcpu=generic); fi
         compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${PMULL_BASE[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
     else
         compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${BASELINE_FLAGS[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"

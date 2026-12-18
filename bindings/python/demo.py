@@ -6,9 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-# P1-R2-09: If invoked directly as `python3 bindings/python/demo.py` after `pip install`,
-# Python places `bindings/python/` at `sys.path[0]`. Strip it when no in-tree native shared
-# library exists there so `import wirehair_v3` loads the installed wheel rather than the raw source tree.
+# P1-R2-09: Unconditionally strip `bindings/python/` from `sys.path` when running `demo.py`
+# directly so `import wirehair_v3` always validates the installed package rather than the source checkout.
 _DEMO_DIR = Path(__file__).resolve().parent
 sys.path[:] = [
     p for p in sys.path if Path(p or ".").resolve() != _DEMO_DIR
