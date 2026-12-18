@@ -154,6 +154,21 @@ static bool TestOutOfPlaceCase(
             operation, source.Data[i], static_cast<uint8_t>(factor));
     }
 
+    if (operation == Operation::Multiply) {
+        // Exercise accumulate separately with a nonzero initial destination.
+        AlignedBuffer acc(bytes, destination_offset, factor + 123u);
+        std::vector<uint8_t> expected = acc.Storage;
+        const size_t index = static_cast<size_t>(acc.Data - acc.Storage.data());
+        for (unsigned i = 0; i < bytes; ++i) {
+            expected[index + i] ^= expected_destination[destination_index + i];
+        }
+        gf256_muladd_mem(acc.Data, static_cast<uint8_t>(factor), source.Data,
+                         static_cast<int>(bytes));
+        if (!CheckStorage(acc.Storage, expected, operation, factor, bytes,
+                          source_offset, destination_offset, "multiply-add")) {
+            return false;
+        }
+    }
     Apply(
         operation, destination.Data, source.Data,
         static_cast<uint8_t>(factor), static_cast<int>(bytes));
