@@ -2005,17 +2005,41 @@ bool detect_arm64_pmull_uncached() noexcept {
 #endif
 }
 
-inline bool host_has_arm64_pmull() noexcept {
+#if defined(WH3_COMPILED_NEON_SHA3)
+bool detect_arm64_sha3_uncached() noexcept {
+#if defined(WH3_HAS_SYS_AUXV)
+    constexpr unsigned long kHwcapSha3 = 1UL << 17u;
+    return (getauxval(AT_HWCAP) & kHwcapSha3) != 0UL;
+#elif defined(__APPLE__) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
+    int val = 0;
+    size_t len = sizeof(val);
+    return sysctlbyname("hw.optional.armv8_2_sha3", &val, &len, nullptr, 0) == 0 &&
+           len == sizeof(val) && val != 0;
+#else
+    return false;
+#endif
+}
+#endif
+
+// A single, self-contained capability word publishes no dependent data.
+inline uint32_t arm64_caps() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     uint32_t b = __atomic_load_n(&g_arm64_caps, __ATOMIC_RELAXED);
     if ((b & 1u) == 0u) {
         b = 1u | (detect_arm64_pmull_uncached() ? 2u : 0u);
+#if defined(WH3_COMPILED_NEON_SHA3)
+        if ((b & 2u) && detect_arm64_sha3_uncached()) b |= 4u;
+#endif
         __atomic_store_n(&g_arm64_caps, b, __ATOMIC_RELAXED);
     }
-    return (b & 2u) != 0u;
+    return b;
 #else
-    return detect_arm64_pmull_uncached();
+    return detect_arm64_pmull_uncached() ? 3u : 1u;
 #endif
+}
+
+inline bool host_has_arm64_pmull() noexcept {
+    return (arm64_caps() & 2u) != 0u;
 }
 #endif
 
@@ -2152,7 +2176,11 @@ const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return get_wh3_kernels_avx512();
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return get_wh3_kernels_avx512_gfni();
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return get_wh3_kernels_neon();
-        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):  return get_wh3_kernels_neon_pmull();
+        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):
+#if defined(WH3_COMPILED_NEON_SHA3)
+            if (arm64_caps() & 4u) return get_wh3_kernels_neon_sha3();
+#endif
+            return get_wh3_kernels_neon_pmull();
         default:                                               return nullptr;
     }
 }
@@ -2166,7 +2194,11 @@ const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return get_wh3_test_hooks_avx512();
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return get_wh3_test_hooks_avx512_gfni();
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return get_wh3_test_hooks_neon();
-        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):  return get_wh3_test_hooks_neon_pmull();
+        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):
+#if defined(WH3_COMPILED_NEON_SHA3)
+            if (arm64_caps() & 4u) return get_wh3_test_hooks_neon_sha3();
+#endif
+            return get_wh3_test_hooks_neon_pmull();
         default:                                               return nullptr;
     }
 }

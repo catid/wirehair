@@ -472,6 +472,7 @@ const Wh3KernelTable* get_wh3_kernels_avx512() noexcept;
 const Wh3KernelTable* get_wh3_kernels_avx512_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept;
+const Wh3KernelTable* get_wh3_kernels_neon_sha3() noexcept;
 
 const Wh3IsaTestHooks* get_wh3_test_hooks_scalar() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept;
@@ -481,6 +482,7 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon_sha3() noexcept;
 
 // Per-ISA Direct-Form GF(2^64) (0x1B) lazy-reduction emitter for tiny-K reusable plans (P-02):
 // Computes `dst[8*l .. 8*l+7] = sum_{j=0}^{k-1} (w_coeffs[j] * src_ptrs[j][8*l .. 8*l+7])`
