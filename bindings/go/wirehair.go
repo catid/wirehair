@@ -75,6 +75,9 @@ func checkResult(rc C.WirehairV3Result) error {
 
 // ResultString returns the canonical name string for any WirehairV3Result value.
 func ResultString(code int32) string {
+	if code < C.WirehairV3_Success || code > C.WirehairV3_NotReady {
+		return "WirehairV3_Unknown"
+	}
 	s := C.wirehair_v3_result_string(C.WirehairV3Result(code))
 	if s == nil {
 		return "WirehairV3_Unknown"
@@ -287,8 +290,6 @@ func EncoderRequirements(desc Descriptor, opts EncoderOptions) (Requirements, er
 	return fromRawRequirements(req), nil
 }
 
-// Encoder is a Wirehair V3 encoder handle backed by a 64-byte-aligned C arena.
-// Always call Close when finished to release C arena and worker pool resources.
 // PlanOptions configures reusable per-(profileID, K, seed) EncoderPlan compilation.
 type PlanOptions struct {
 	ISAOverride       ISAOverride
@@ -368,13 +369,33 @@ func (h *planArenaHolder) release() {
 	}
 }
 
-// Plan is an immutable precompiled per-(profileID, K, seed) Wirehair V3 encoder plan.
-// Safe for concurrent reuse across goroutines and arbitrary packet sizes S in [7 B .. 64 MiB].
-type Plan struct {
+type planState struct {
 	mu     sync.RWMutex
 	raw    *C.WirehairV3EncoderPlan
 	holder *planArenaHolder
 	req    PlanRequirements
+}
+
+func (st *planState) close() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	runtime.SetFinalizer(st, nil)
+	st.raw = nil
+	if st.holder != nil {
+		h := st.holder
+		st.holder = nil
+		h.release()
+	}
+}
+
+// Plan is an immutable precompiled per-(profileID, K, seed) Wirehair V3 encoder plan.
+// Safe for concurrent reuse across goroutines (and safe even if copied by value) across
+// arbitrary packet sizes S in [7 B .. 64 MiB].
+type Plan struct {
+	st *planState
 }
 
 // NewPlan compiles an immutable encoder plan for (blockCount, seed) under ProfileDefault.
@@ -430,42 +451,40 @@ func NewPlanWithProfile(profileID uint64, blockCount, seed uint32, opts PlanOpti
 	}
 	holder := &planArenaHolder{arena: arena}
 	holder.refs.Store(1)
-	p := &Plan{
+	st := &planState{
 		raw:    rawPlan,
 		holder: holder,
 		req:    req,
 	}
-	runtime.SetFinalizer(p, (*Plan).Close)
-	return p, nil
+	runtime.SetFinalizer(st, (*planState).close)
+	return &Plan{st: st}, nil
 }
 
 // Close releases the Plan's reference to its C arena (deferred safely if any Encoder using it is still open).
 func (p *Plan) Close() error {
-	if p == nil {
+	if p == nil || p.st == nil {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	runtime.SetFinalizer(p, nil)
-	p.raw = nil
-	if p.holder != nil {
-		h := p.holder
-		p.holder = nil
-		h.release()
-	}
+	p.st.close()
 	return nil
 }
 
-func (p *Plan) Requirements() PlanRequirements { return p.req }
+func (p *Plan) Requirements() PlanRequirements {
+	if p == nil || p.st == nil {
+		return PlanRequirements{}
+	}
+	return p.st.req
+}
 
 // EncoderRequirementsWithPlan queries arena requirements for an encoder backed by plan.
 func EncoderRequirementsWithPlan(plan *Plan, desc Descriptor, opts EncoderOptions) (Requirements, error) {
-	if plan == nil {
+	if plan == nil || plan.st == nil {
 		return Requirements{}, ErrInvalidInput
 	}
-	plan.mu.RLock()
-	defer plan.mu.RUnlock()
-	if plan.raw == nil {
+	st := plan.st
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if st.raw == nil {
 		return Requirements{}, ErrInvalidInput
 	}
 	rawOpts, err := makeRawEncoderOptions(opts, nil)
@@ -473,8 +492,8 @@ func EncoderRequirementsWithPlan(plan *Plan, desc Descriptor, opts EncoderOption
 		return Requirements{}, err
 	}
 	var req C.WirehairV3Requirements
-	rc := C.wirehair_v3_encoder_requirements_with_plan(plan.raw, &desc.raw, &rawOpts, &req)
-	runtime.KeepAlive(plan)
+	rc := C.wirehair_v3_encoder_requirements_with_plan(st.raw, &desc.raw, &rawOpts, &req)
+	runtime.KeepAlive(st)
 	if err := checkResult(rc); err != nil {
 		return Requirements{}, err
 	}
@@ -483,7 +502,7 @@ func EncoderRequirementsWithPlan(plan *Plan, desc Descriptor, opts EncoderOption
 
 // NewEncoderWithPlan initializes a fast plan-backed Encoder (using Direct-Form W for K <= 32 when SourceOwnedCopy or UseBorrowedImmutable is set).
 func NewEncoderWithPlan(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
-	if plan == nil || desc.BlockCount() == 0 {
+	if plan == nil || plan.st == nil || desc.BlockCount() == 0 {
 		return nil, ErrInvalidInput
 	}
 	if len(message) == 0 || uint64(len(message)) != desc.MessageBytes() {
@@ -493,15 +512,16 @@ func NewEncoderWithPlan(plan *Plan, desc Descriptor, message []byte, opts Encode
 		return nil, ErrInvalidInput
 	}
 
-	plan.mu.RLock()
-	if plan.raw == nil || plan.holder == nil {
-		plan.mu.RUnlock()
+	st := plan.st
+	st.mu.RLock()
+	if st.raw == nil || st.holder == nil {
+		st.mu.RUnlock()
 		return nil, ErrInvalidInput
 	}
-	rawPlan := plan.raw
-	holder := plan.holder
+	rawPlan := st.raw
+	holder := st.holder
 	holder.refs.Add(1)
-	plan.mu.RUnlock()
+	st.mu.RUnlock()
 
 	var pool *C.Wh3GoPool
 	if opts.Workers > 1 {
@@ -543,7 +563,7 @@ func NewEncoderWithPlan(plan *Plan, desc Descriptor, message []byte, opts Encode
 	var msgPtr unsafe.Pointer
 	var borrowedBuf unsafe.Pointer
 	if opts.effectivePolicy() == SourceBorrowedImmutable {
-		borrowedBuf = C.malloc(C.size_t(len(message)))
+		borrowedBuf = C.wh3_go_malloc(C.size_t(len(message)))
 		if borrowedBuf == nil {
 			C.wh3_go_aligned_free(arena)
 			if pool != nil {
@@ -599,6 +619,8 @@ func (p *Plan) NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) 
 	return NewEncoderWithPlan(p, desc, message, opts)
 }
 
+// Encoder is a Wirehair V3 encoder handle backed by a 64-byte-aligned C arena.
+// Always call Close when finished to release C arena and worker pool resources.
 type Encoder struct {
 	mu          sync.RWMutex
 	raw         *C.WirehairV3Encoder
@@ -659,7 +681,7 @@ func NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) (*Encoder,
 	var borrowedBuf unsafe.Pointer
 	if opts.effectivePolicy() == SourceBorrowedImmutable {
 		// Copy into C-owned memory so C's enc->borrowed_msg never holds a Go pointer past the cgo call.
-		borrowedBuf = C.malloc(C.size_t(len(message)))
+		borrowedBuf = C.wh3_go_malloc(C.size_t(len(message)))
 		if borrowedBuf == nil {
 			C.wh3_go_aligned_free(arena)
 			if pool != nil {
@@ -704,6 +726,23 @@ func NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) (*Encoder,
 	}
 	runtime.SetFinalizer(e, (*Encoder).Close)
 	return e, nil
+}
+
+func (e *Encoder) arenaContainsGoRange(lo, hi uintptr) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.arena == nil || e.req.ArenaBytes == 0 {
+		return false
+	}
+	return C.wh3_go_arena_contains_range(
+		e.arena,
+		C.size_t(e.req.ArenaBytes),
+		C.uintptr_t(lo),
+		C.uintptr_t(hi),
+	) != 0
 }
 
 // Close releases all native arena, borrowed copy, and thread-pool resources.

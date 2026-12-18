@@ -10,6 +10,7 @@ else()
 endif()
 
 set(_wh3_x86_baseline_flags "")
+set(_wh3_arm64_core_flags "")
 set(_wh3_arm64_baseline_flags "")
 set(_wh3_arm64_pmull_flags "")
 
@@ -41,37 +42,68 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x8
         endif()
     endforeach()
 elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    # Unconditional baseline ARMv8.0-A AdvSIMD isolation (overrides `-mcpu=apple-m1`,
+    include(CheckCXXSourceCompiles)
+    # P1-16: Fail-closed baseline ARMv8.0-A AdvSIMD isolation (overrides `-mcpu=apple-m1`,
     # `-mcpu=neoverse-v2`, or `MARCH_NATIVE` so `eor3`/SVE/Crypto/LSE `cas*` never leak).
     check_cxx_compiler_flag("-mcpu=generic" _wh3_f_arm_mcpu_generic)
     if(_wh3_f_arm_mcpu_generic)
         list(APPEND _wh3_arm64_baseline_flags "-mcpu=generic")
     endif()
+    check_cxx_compiler_flag("-mgeneral-regs-only" _wh3_f_arm_general_regs_only)
+    set(_wh3_arm64_baseline_verified OFF)
+    set(_wh3_arm64_baseline_probe_flags "")
+    if(_wh3_f_arm_mcpu_generic)
+        list(APPEND _wh3_arm64_baseline_probe_flags "-mcpu=generic")
+    endif()
     check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse" _wh3_f_armv8_nolse)
     if(_wh3_f_armv8_nolse)
         list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse")
+        list(APPEND _wh3_arm64_baseline_probe_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse")
+        set(_wh3_arm64_baseline_verified ON)
     else()
         check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nosha3+nocrypto" _wh3_f_armv8_strict)
         if(_wh3_f_armv8_strict)
             list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto")
-        else()
+            list(APPEND _wh3_arm64_baseline_probe_flags "-march=armv8-a+simd+nosve+nosha3+nocrypto")
+            set(_wh3_arm64_baseline_verified ON)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             check_cxx_compiler_flag("-march=armv8-a+simd" _wh3_f_armv8_simd)
             if(_wh3_f_armv8_simd)
                 list(APPEND _wh3_arm64_baseline_flags "-march=armv8-a+simd")
+                list(APPEND _wh3_arm64_baseline_probe_flags "-march=armv8-a+simd")
             endif()
-            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                list(APPEND _wh3_arm64_baseline_flags
-                    "SHELL:-Xclang -target-feature -Xclang -sha3"
-                    "SHELL:-Xclang -target-feature -Xclang -crypto"
-                    "SHELL:-Xclang -target-feature -Xclang -sve"
-                    "SHELL:-Xclang -target-feature -Xclang -lse")
+            list(APPEND _wh3_arm64_baseline_flags
+                "SHELL:-Xclang -target-feature -Xclang -sha3"
+                "SHELL:-Xclang -target-feature -Xclang -crypto"
+                "SHELL:-Xclang -target-feature -Xclang -sve"
+                "SHELL:-Xclang -target-feature -Xclang -lse")
+            list(APPEND _wh3_arm64_baseline_probe_flags
+                -Xclang -target-feature -Xclang -sha3
+                -Xclang -target-feature -Xclang -crypto
+                -Xclang -target-feature -Xclang -sve
+                -Xclang -target-feature -Xclang -lse)
+            set(_wh3_saved_req_opts "${CMAKE_REQUIRED_FLAGS}")
+            string(JOIN " " _wh3_base_join ${_wh3_arm64_baseline_probe_flags})
+            set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts} ${_wh3_base_join}")
+            check_cxx_source_compiles(
+                "#include <arm_neon.h>
+int main(){ poly8x8_t a=vdup_n_p8(1); return vgetq_lane_u16(vreinterpretq_u16_p16(vmull_p8(a,a)),0); }
+"
+                _wh3_clang_nocrypto_ok)
+            set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts}")
+            if(_wh3_clang_nocrypto_ok)
+                set(_wh3_arm64_baseline_verified ON)
             endif()
         endif()
     endif()
-    # Isolated 8th TU (P-03): runtime-gated ARMv8 PMULL64 (+aes/+crypto, still banning SVE/SHA3/LSE).
-    if(_wh3_f_arm_mcpu_generic)
-        list(APPEND _wh3_arm64_pmull_flags "-mcpu=generic")
+    if(NOT _wh3_arm64_baseline_verified)
+        message(FATAL_ERROR
+            "Wirehair V3 requires verified ARMv8.0-A +nocrypto baseline compiler flags on ${CMAKE_CXX_COMPILER_ID}")
     endif()
+
+    # P1-17: Isolated 8th TU (P-03) — require BOTH an explicit +aes/+crypto arch flag AND a
+    # passing `vmull_p64` + `vmull_high_p64` intrinsic compile probe (never `-mcpu=generic` alone!).
+    set(_wh3_found_pm_flag "")
     foreach(_pm_flag
             "-march=armv8-a+simd+aes+nosve+nosha3+nolse"
             "-march=armv8-a+simd+aes+nosve+nosha3"
@@ -81,10 +113,36 @@ elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
         string(MAKE_C_IDENTIFIER "wh3_pm${_pm_flag}" _pm_var)
         check_cxx_compiler_flag("${_pm_flag}" ${_pm_var})
         if(${_pm_var})
-            list(APPEND _wh3_arm64_pmull_flags "${_pm_flag}")
+            set(_wh3_found_pm_flag "${_pm_flag}")
             break()
         endif()
     endforeach()
+    if(NOT "${_wh3_found_pm_flag}" STREQUAL "")
+        set(_wh3_cand_pmull "")
+        if(_wh3_f_arm_mcpu_generic)
+            list(APPEND _wh3_cand_pmull "-mcpu=generic")
+        endif()
+        list(APPEND _wh3_cand_pmull "${_wh3_found_pm_flag}")
+        set(_wh3_saved_req_opts "${CMAKE_REQUIRED_FLAGS}")
+        string(JOIN " " _wh3_pm_join ${_wh3_cand_pmull})
+        set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts} ${_wh3_pm_join}")
+        check_cxx_source_compiles(
+            "#include <arm_neon.h>
+int main(){ poly64x2_t a=vdupq_n_p64(3); poly128_t r=vmull_p64(vgetq_lane_p64(a,0),vgetq_lane_p64(a,1)); poly128_t h=vmull_high_p64(a,a); return (int)vgetq_lane_u64(veorq_u64(vreinterpretq_u64_p128(r),vreinterpretq_u64_p128(h)),0); }
+"
+            _wh3_arm64_pmull_intrinsics_ok)
+        set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts}")
+        if(_wh3_arm64_pmull_intrinsics_ok)
+            set(_wh3_arm64_pmull_flags ${_wh3_cand_pmull})
+        endif()
+    endif()
+elseif(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles(
+        "#include <arm_neon.h>
+int main(){ poly64x2_t a=vdupq_n_p64(3); poly128_t r=vmull_p64(vgetq_lane_p64(a,0),vgetq_lane_p64(a,1)); poly128_t h=vmull_high_p64(a,a); return (int)vgetq_lane_u64(veorq_u64(vreinterpretq_u64_p128(r),vreinterpretq_u64_p128(h)),0); }
+"
+        _wh3_msvc_arm64_pmull_ok)
 endif()
 
 function(wirehair_v3_configure_object target export_def pic_flag)
@@ -146,6 +204,9 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
     endif()
     if(_wh3_arm64_baseline_flags)
         target_compile_options(${_core_tgt} PRIVATE ${_wh3_arm64_baseline_flags})
+        if(_wh3_f_arm_general_regs_only)
+            target_compile_options(${_core_tgt} PRIVATE -mgeneral-regs-only)
+        endif()
     endif()
 
     set(_obj_exprs "$<TARGET_OBJECTS:${_core_tgt}>")
@@ -200,21 +261,23 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_AVX512_GFNI=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
         endif()
-    elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
         set(_t "wirehair_v3_isa_neon${suffix}")
         add_library(${_t} OBJECT kernels/wh3_kernels_neon.cpp)
         wirehair_v3_configure_object(${_t} "${export_def}" ${pic_flag})
-        if(_wh3_arm64_baseline_flags)
+        if(NOT MSVC AND _wh3_arm64_baseline_flags)
             target_compile_options(${_t} PRIVATE ${_wh3_arm64_baseline_flags})
         endif()
         target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON=1)
         list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_t}>")
 
-        if(_wh3_arm64_pmull_flags)
+        if((NOT MSVC AND _wh3_arm64_pmull_flags) OR (MSVC AND _wh3_msvc_arm64_pmull_ok))
             set(_tp "wirehair_v3_isa_neon_pmull${suffix}")
             add_library(${_tp} OBJECT kernels/wh3_kernels_neon_pmull.cpp)
             wirehair_v3_configure_object(${_tp} "${export_def}" ${pic_flag})
-            target_compile_options(${_tp} PRIVATE ${_wh3_arm64_pmull_flags})
+            if(NOT MSVC)
+                target_compile_options(${_tp} PRIVATE ${_wh3_arm64_pmull_flags})
+            endif()
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON_PMULL=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_tp}>")
         endif()

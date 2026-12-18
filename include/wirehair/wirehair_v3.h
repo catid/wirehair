@@ -406,13 +406,24 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_init_with_plan(
 
 /* Refresh strip-major intermediate generator blocks D from the attached
    BorrowedImmutable source buffer without recompiling the binary graph.
-   Called automatically during wirehair_v3_encoder_init().  Returns
+   Called automatically during wirehair_v3_encoder_init(_with_plan)().
+   Synchronization: mutates encoder state and requires exclusive access
+   (must not run concurrently with emit_* or detach_input).  Returns
    WirehairV3_NotReady if the encoder has detached its source pointer
    (OwnedCopy, PreparedFast, or after wirehair_v3_encoder_detach_input()). */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_encode_block(
     WirehairV3Encoder* encoder);
 
-/* End any borrowed-source lifetime obligation without heap allocation (+0 B RAM). */
+/* End any BorrowedImmutable source-buffer lifetime obligation (+0 B heap allocation).
+   Synchronization & cost:
+   - Mutates encoder state and requires exclusive access (must not run concurrently
+     with emit_* or encode_block; while attached, the borrowed message buffer must
+     remain live and immutable across all emit_* calls).
+   - Already-detached encoders (OwnedCopy, PreparedFast, or repeat detach_input)
+     return WirehairV3_Success immediately in O(1).
+   - Attached BorrowedImmutable encoders with K <= 32 (Direct-Form W) copy
+     message_bytes into pre-reserved arena storage (O(message_bytes)); K > 32
+     encoders already hold materialized D_table strips and detach in O(1). */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_detach_input(
     WirehairV3Encoder* encoder);
 

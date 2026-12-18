@@ -96,6 +96,42 @@ fn probe_supported_flags(root: &Path, is_msvc: bool, candidates: &[&str]) -> Vec
     out
 }
 
+fn probe_pmull_intrinsic(root: &Path, is_msvc: bool, flags: &[&str]) -> bool {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let src_path = out_dir.join("wh3_pmull_probe.cpp");
+    let obj_path = out_dir.join("wh3_pmull_probe.o");
+    let probe_src = r#"
+#include <arm_neon.h>
+#include <cstdint>
+uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
+    poly64x2_t v = vdupq_n_p64(static_cast<poly64_t>(a));
+    poly128_t p = vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b));
+    poly128_t h = vmull_high_p64(v, v);
+    return vgetq_lane_u64(veorq_u64(vreinterpretq_u64_p128(p), vreinterpretq_u64_p128(h)), 0);
+}
+"#;
+    if std::fs::write(&src_path, probe_src).is_err() {
+        return false;
+    }
+    let b = base_cpp_build(root, is_msvc);
+    let comp = b.get_compiler();
+    let mut cmd = comp.to_command();
+    for &f in flags {
+        cmd.arg(f);
+    }
+    let ok = cmd
+        .arg("-c")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&obj_path);
+    ok
+}
+
 fn all_flags_supported(root: &Path, is_msvc: bool, required: &[&str]) -> bool {
     let probe = base_cpp_build(root, is_msvc);
     required
@@ -142,7 +178,7 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
         "GENERATE" => {
             std::fs::create_dir_all(&pgo_dir)
                 .unwrap_or_else(|e| panic!("Failed to create WH_PGO_DIR '{}': {}", pgo_dir, e));
-            b.flag(&format!("-fprofile-generate={}", pgo_dir));
+            b.flag(format!("-fprofile-generate={}", pgo_dir));
         }
         "USE" => {
             if is_clang {
@@ -160,7 +196,7 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
                 if emit_rerun {
                     println!("cargo:rerun-if-changed={}", prof_path.display());
                 }
-                b.flag(&format!("-fprofile-use={}", prof_path.display()));
+                b.flag(format!("-fprofile-use={}", prof_path.display()));
                 b.flag("-Wno-profile-instr-out-of-date");
                 b.flag("-Wno-profile-instr-unprofiled");
                 b.flag("-Wno-backend-plugin");
@@ -198,7 +234,7 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
                         println!("cargo:rerun-if-changed={}", g.display());
                     }
                 }
-                b.flag(&format!("-fprofile-use={}", pgo_dir));
+                b.flag(format!("-fprofile-use={}", pgo_dir));
                 b.flag("-fprofile-correction");
                 b.flag("-fprofile-partial-training");
                 b.flag("-Wno-missing-profile");
@@ -255,7 +291,7 @@ fn emit_pgo_link_flags(is_msvc: bool, target_arch: &str, target_os: &str) {
         return;
     }
     let mode = env::var("WH_PGO_MODE").unwrap_or_else(|_| "OFF".to_string());
-    if mode.trim().to_ascii_uppercase() != "GENERATE" {
+    if !mode.trim().eq_ignore_ascii_case("GENERATE") {
         return;
     }
     let _ = require_nonempty_pgo_dir();
@@ -307,6 +343,7 @@ fn main() {
         "codec/v3/kernels/wh3_kernels_avx512.cpp",
         "codec/v3/kernels/wh3_kernels_avx512_gfni.cpp",
         "codec/v3/kernels/wh3_kernels_neon.cpp",
+        "codec/v3/kernels/wh3_kernels_neon_pmull.cpp",
     ];
     for rel in watch_files {
         let p = root.join(rel);
@@ -355,6 +392,7 @@ fn main() {
     let arm64_baseline_flags: Vec<String> = if !is_msvc && target_arch == "aarch64" {
         let mut flags = Vec::new();
         let probe = base_cpp_build(&root, is_msvc);
+        let is_clang = probe.get_compiler().is_like_clang();
         if probe.is_flag_supported("-mcpu=generic").unwrap_or(false) {
             flags.push("-mcpu=generic".to_string());
         }
@@ -368,16 +406,21 @@ fn main() {
             .unwrap_or(false)
         {
             flags.push("-march=armv8-a+simd+nosve+nosha3+nocrypto".to_string());
-        } else if probe.is_flag_supported("-march=armv8-a+simd").unwrap_or(false) {
+        } else if is_clang && probe.is_flag_supported("-march=armv8-a+simd").unwrap_or(false) {
             flags.push("-march=armv8-a+simd".to_string());
-            if probe.get_compiler().is_like_clang() {
-                for feat in ["-sha3", "-crypto", "-sve", "-lse"] {
-                    flags.push("-Xclang".to_string());
-                    flags.push("-target-feature".to_string());
-                    flags.push("-Xclang".to_string());
-                    flags.push(feat.to_string());
-                }
+            for feat in ["-sha3", "-crypto", "-sve", "-lse"] {
+                flags.push("-Xclang".to_string());
+                flags.push("-target-feature".to_string());
+                flags.push("-Xclang".to_string());
+                flags.push(feat.to_string());
             }
+        } else {
+            panic!(
+                "Refusing to build AArch64 baseline without verified +nocrypto/+nosve/+nosha3 isolation"
+            );
+        }
+        if probe.is_flag_supported("-mno-outline-atomics").unwrap_or(false) {
+            flags.push("-mno-outline-atomics".to_string());
         }
         flags
     } else {
@@ -462,7 +505,7 @@ fn main() {
             &["-march=armv8-a+simd+crypto"],
         ];
         for &pf in pmull_flag_sets {
-            if all_flags_supported(&root, is_msvc, pf) {
+            if all_flags_supported(&root, is_msvc, pf) && probe_pmull_intrinsic(&root, is_msvc, pf) {
                 active_leaves.push(SimdLeaf {
                     lib_name: "wirehair_v3_isa_neon_pmull",
                     macro_name: "WH3_COMPILED_NEON_PMULL",
@@ -486,6 +529,9 @@ fn main() {
     }
     for f in &arm64_baseline_flags {
         core.flag(f);
+    }
+    if !arm64_baseline_flags.is_empty() && !is_msvc {
+        core.flag_if_supported("-mgeneral-regs-only");
     }
     for leaf in &active_leaves {
         core.define(leaf.macro_name, "1");

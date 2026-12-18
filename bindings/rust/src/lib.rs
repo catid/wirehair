@@ -157,7 +157,11 @@ impl std::error::Error for Error {}
 
 /// Return the static result name string for any raw `WirehairV3Result` code.
 pub fn result_string(code: sys::WirehairV3Result) -> &'static str {
-    // SAFETY: wirehair_v3_result_string always returns a valid static NUL-terminated ASCII string.
+    if !(sys::WirehairV3_Success..=sys::WirehairV3_NotReady).contains(&code) {
+        return "WirehairV3_Unknown";
+    }
+    // SAFETY: `code` is validated to be a defined `WirehairV3Result` enumerator (`0..=12`),
+    // and `wirehair_v3_result_string` returns a static NUL-terminated ASCII literal.
     let ptr = unsafe { sys::wirehair_v3_result_string(code) };
     if ptr.is_null() {
         return "WirehairV3_Unknown";
@@ -171,9 +175,9 @@ pub fn result_string(code: sys::WirehairV3Result) -> &'static str {
 /// Internal Wirehair V3 index width regime selected automatically from `K`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Regime {
-    /// 16-bit column index regime (`K <= 60,000`).
+    /// 16-bit column index regime (`K <= 58,368` for `max_extra_repairs <= 1,024`).
     Pc16,
-    /// 32-bit column index regime (`K > 60,000`, up to `262,144`).
+    /// 32-bit column index regime (`K > 58,368`, up to `262,144`, or when `K + s + max_extra_repairs > 65,533`).
     Pc32,
 }
 
@@ -609,50 +613,76 @@ impl ThreadPool {
             bg_count,
         });
 
-        let mut handles = Vec::with_capacity(bg_count);
-        for _ in 0..bg_count {
-            let st = Arc::clone(&state);
-            let h = thread::spawn(move || {
-                let mut seen_epoch = 0u64;
-                loop {
-                    let (task_count, task_fn, task_ctx) = {
-                        let mut guard = st.shared.lock().unwrap_or_else(|e| e.into_inner());
-                        while !guard.stop && guard.epoch == seen_epoch {
-                            guard = st.cv_work.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if guard.stop {
-                            break;
-                        }
-                        seen_epoch = guard.epoch;
-                        (guard.task_count, guard.task_fn, guard.task_ctx)
-                    };
-
-                    if let Some(func) = task_fn {
-                        let ctx_ptr = task_ctx as *mut c_void;
-                        loop {
-                            let idx = st.next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= task_count {
-                                break;
-                            }
-                            // SAFETY: C++ Wirehair task_fn is safe to invoke concurrently across
-                            // distinct task indices while the dispatcher awaits completion.
-                            unsafe { func(ctx_ptr, idx) };
-                        }
-                    }
-
-                    let mut guard = st.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.done_workers += 1;
-                    if guard.done_workers == st.bg_count {
-                        st.cv_done.notify_one();
-                    }
-                }
-            });
-            handles.push(h);
+        struct SpawnGuard {
+            state: Arc<PoolState>,
+            workers: Vec<thread::JoinHandle<()>>,
         }
 
+        impl Drop for SpawnGuard {
+            fn drop(&mut self) {
+                if !self.workers.is_empty() {
+                    {
+                        let mut guard = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.stop = true;
+                    }
+                    self.state.cv_work.notify_all();
+                    for h in self.workers.drain(..) {
+                        let _ = h.join();
+                    }
+                }
+            }
+        }
+
+        let mut spawn_guard = SpawnGuard {
+            state: Arc::clone(&state),
+            workers: Vec::with_capacity(bg_count),
+        };
+        for idx in 0..bg_count {
+            let st = Arc::clone(&state);
+            let h = thread::Builder::new()
+                .name(format!("wh3-worker-{idx}"))
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let (task_count, task_fn, task_ctx) = {
+                            let mut guard = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                            while !guard.stop && guard.epoch == seen_epoch {
+                                guard = st.cv_work.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.stop {
+                                break;
+                            }
+                            seen_epoch = guard.epoch;
+                            (guard.task_count, guard.task_fn, guard.task_ctx)
+                        };
+
+                        if let Some(func) = task_fn {
+                            let ctx_ptr = task_ctx as *mut c_void;
+                            loop {
+                                let i = st.next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= task_count {
+                                    break;
+                                }
+                                // SAFETY: C++ Wirehair task_fn is safe across distinct task indices.
+                                unsafe { func(ctx_ptr, i) };
+                            }
+                        }
+
+                        let mut guard = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.done_workers += 1;
+                        if guard.done_workers == st.bg_count {
+                            st.cv_done.notify_one();
+                        }
+                    }
+                })
+                .map_err(|_| Error::InvalidInput)?;
+            spawn_guard.workers.push(h);
+        }
+
+        let workers_vec = std::mem::take(&mut spawn_guard.workers);
         Ok(Some(Arc::new(Self {
             state,
-            workers: handles,
+            workers: workers_vec,
             max_workers: workers,
         })))
     }
@@ -921,13 +951,6 @@ fn emit_repair_batch_flat_raw(
     Error::from_raw(rc)
 }
 
-/// Owned, self-contained Wirehair V3 encoder (`'static`).
-///
-/// Created with [`SourcePolicy::PreparedFast`] (default) or [`SourcePolicy::OwnedCopy`],
-/// or promoted from a [`BorrowedEncoder`] via [`BorrowedEncoder::into_detached`].
-///
-/// `Encoder` is both `Send` and `Sync`: emitting systematic/repair packets concurrently
-/// through `&Encoder` is synchronized and safe across threads.
 /// Configuration options for [`EncoderPlan::new`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct PlanOptions {
@@ -1140,6 +1163,12 @@ impl EncoderPlan {
 }
 
 /// Owned, self-contained Wirehair V3 encoder (`'static`).
+///
+/// Created with [`SourcePolicy::PreparedFast`] (default) or [`SourcePolicy::OwnedCopy`],
+/// or promoted from a [`BorrowedEncoder`] via [`BorrowedEncoder::into_detached`].
+///
+/// `Encoder` is both `Send` and `Sync`: emitting systematic/repair packets concurrently
+/// through `&Encoder` is synchronized and safe across threads.
 pub struct Encoder {
     raw: NonNull<sys::WirehairV3Encoder>,
     desc: Descriptor,
@@ -1466,9 +1495,14 @@ impl<'a> BorrowedEncoder<'a> {
         })
     }
 
-    /// Zero-copy plan-backed borrowed encoder (`0 B` `D`-table & `0 B` payload copy for `K <= 32`!).
+    /// Zero-copy plan-backed borrowed encoder (`0 B` `D`-table & `0 B` payload copy for `K <= 32`
+    /// when `message_bytes` is a multiple of `block_bytes`; a single padded trailing block is
+    /// copied when `final_block_bytes < block_bytes`).
     ///
     /// Both `plan` and `message` are tied at compile time to lifetime `'a`.
+    /// Because this handle borrows `&'a EncoderPlan`, [`Self::into_detached`] will consume the
+    /// handle and return [`Error::InvalidInput`]; use [`Self::with_arc_plan`] if you need to
+    /// promote to an owned `'static` [`Encoder`].
     pub fn with_plan(
         plan: &'a EncoderPlan,
         desc: Descriptor,
@@ -1605,6 +1639,10 @@ impl<'a> BorrowedEncoder<'a> {
 
     /// Detach the borrowed source slice (`wirehair_v3_encoder_detach_input`) and promote this
     /// handle into an owned `'static` [`Encoder`] with zero extra allocation.
+    ///
+    /// Returns [`Error::InvalidInput`] (consuming `self`) if this handle was created with
+    /// [`Self::with_plan`] instead of [`Self::with_arc_plan`], because a borrowed `&'a EncoderPlan`
+    /// cannot be promoted to `'static`.
     pub fn into_detached(self) -> Result<Encoder> {
         if self.uses_borrowed_plan {
             // Cannot promote a `&'a EncoderPlan` reference to `'static`; use `with_arc_plan` instead.
@@ -2050,7 +2088,7 @@ mod tests {
         assert_eq!(enc_req.arena_alignment, ARENA_ALIGNMENT as u32);
         assert_eq!(
             enc_req.regime,
-            if k <= 60_000 { Regime::Pc16 } else { Regime::Pc32 }
+            if k <= 58_368 { Regime::Pc16 } else { Regime::Pc32 }
         );
 
         let enc = Encoder::new(desc, &msg, enc_opts).expect("encoder init");
@@ -2400,6 +2438,88 @@ mod tests {
                 }
                 assert_eq!(dec.recover().expect("recover"), msg);
             }
+        }
+    }
+
+    #[test]
+    fn hardening_regime_cutover_shuffled_1025_batch_and_promotion_guards() {
+        // P1-08: out-of-range discriminants must not cross C++ enum FFI.
+        assert_eq!(result_string(-1), "WirehairV3_Unknown");
+        assert_eq!(result_string(9999), "WirehairV3_Unknown");
+        assert_eq!(Error::Unknown(-1).as_str(), "WirehairV3_Unknown");
+
+        // P0-09: exact Pc16 <= 58,368 -> Pc32 >= 58,369 regime cutover across plan/enc/dec (E=16 & E=1024).
+        for &(k, want) in &[
+            (58_368u32, Regime::Pc16),
+            (58_369u32, Regime::Pc32),
+            (60_000u32, Regime::Pc32),
+            (60_001u32, Regime::Pc32),
+        ] {
+            let desc = Descriptor::new((k as u64) * 64, 64, 1).expect("desc");
+            let pr = EncoderPlan::requirements(k, 1, PlanOptions::default()).expect("plan req");
+            let er = Encoder::requirements(desc, EncoderOptions::default()).expect("enc req");
+            let dr16 = Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(16)).expect("dec16");
+            let dr1024 = Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(1024)).expect("dec1024");
+            assert_eq!(pr.regime, want, "plan regime K={k}");
+            assert_eq!(er.regime, want, "enc regime K={k}");
+            assert_eq!(dr16.regime, want, "dec(E=16) regime K={k}");
+            assert_eq!(dr1024.regime, want, "dec(E=1024) regime K={k}");
+        }
+
+        // P0-02: large prefix_repair_cache requirements query (1 << 28, workers=16) succeeds without overflow.
+        let big_req = EncoderPlan::requirements(
+            16,
+            0,
+            PlanOptions::default().with_workers(16).with_prefix_repair_cache(1u32 << 28),
+        )
+        .expect("large prefix requirements");
+        assert!(big_req.arena_bytes > (1u64 << 31));
+
+        // P1-06: valid disjoint shuffled > 1,024-slice batch must succeed and match emit_repair!
+        let k = 16u32;
+        let s = 64usize;
+        let msg = make_payload((k as usize) * s, 0xCAFE);
+        let desc = Descriptor::new(msg.len() as u64, s as u32, 0).expect("desc");
+        let enc = Encoder::new(desc, &msg, EncoderOptions::default()).expect("enc");
+        let count = 1025usize;
+        let ids: Vec<u32> = (0..count as u32).map(|i| k + i).collect();
+        let mut backing = vec![0u8; count * s];
+        let mut slices: Vec<&mut [u8]> = backing.chunks_exact_mut(s).collect();
+        slices.swap(0, 500);
+        slices.swap(1, 1024);
+        slices.swap(257, 777);
+        enc.emit_repair_batch(&ids, &mut slices).expect("shuffled 1025 batch");
+        for (i, &rid) in ids.iter().enumerate() {
+            assert_eq!(slices[i], enc.emit_repair(rid).unwrap().as_slice());
+        }
+
+        // P2-10 & P2-12: BorrowedEncoder::with_plan rejects into_detached(), and 1-byte final + cross-ISA plan works!
+        let plan = Arc::new(
+            EncoderPlan::new(16, 0, PlanOptions::default().with_isa_override(IsaOverride::Scalar))
+                .expect("scalar plan"),
+        );
+        let msg_1b = make_payload(15 * 63 + 1, 0x1234);
+        let desc_1b = Descriptor::new(msg_1b.len() as u64, 63, 0).expect("desc 1b");
+        assert_eq!(desc_1b.final_block_bytes(), 1);
+        let bor_ref = BorrowedEncoder::with_plan(&plan, desc_1b, &msg_1b, EncoderOptions::default()).expect("bor");
+        assert_eq!(bor_ref.into_detached().err(), Some(Error::InvalidInput));
+
+        let det_cross = {
+            let mut tmp = msg_1b.clone();
+            let bor_arc = BorrowedEncoder::with_arc_plan(
+                Arc::clone(&plan),
+                desc_1b,
+                &tmp,
+                EncoderOptions::default().with_isa_override(IsaOverride::Auto),
+            )
+            .expect("bor arc");
+            let det = bor_arc.into_detached().expect("detach 1b");
+            tmp.fill(0xAA);
+            det
+        };
+        let ref_auto = Encoder::new(desc_1b, &msg_1b, EncoderOptions::default()).expect("ref auto");
+        for pid in [0u32, 15, 16, 17, 99] {
+            assert_eq!(det_cross.emit_packet(pid).unwrap(), ref_auto.emit_packet(pid).unwrap());
         }
     }
 }

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import platform
-import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +56,50 @@ def supports_flags(cxx: str, flags: list[str]) -> bool:
     return res.returncode == 0
 
 
+def compiles_snippet(cxx: str, flags: list[str], code: str) -> bool:
+    cmd = [cxx, "-std=c++20", "-x", "c++", "-c", *flags, "-", "-o", os.devnull]
+    res = subprocess.run(
+        cmd,
+        input=code,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def detect_target_arch_and_ptr_bits(cxx: str) -> tuple[str, int]:
+    arch = platform.machine().lower()
+    try:
+        res = subprocess.run(
+            [cxx, "-dumpmachine"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            triple = res.stdout.strip().lower()
+            cpu = triple.split("-", 1)[0]
+            if cpu in ("aarch64", "arm64") or triple.startswith(("aarch64-", "arm64-")):
+                arch = "aarch64"
+            elif cpu in ("x86_64", "amd64"):
+                arch = "x86_64"
+            elif cpu in ("i386", "i486", "i586", "i686", "x86"):
+                arch = "x86"
+            else:
+                arch = cpu
+    except OSError:
+        pass
+
+    is_64 = compiles_snippet(
+        cxx,
+        [],
+        "static_assert(sizeof(void*) == 8, \"not 64-bit\"); int x;\n",
+    )
+    return arch, (64 if is_64 else 32)
+
+
 class WirehairV3BuildExt(build_ext):
     def build_extension(self, ext: Extension) -> None:
         if ext.name != "wirehair_v3._libwirehair_v3":
@@ -73,7 +116,7 @@ class WirehairV3BuildExt(build_ext):
         obj_dir.mkdir(parents=True, exist_ok=True)
 
         cxx = os.environ.get("CXX", "c++")
-        arch = platform.machine().lower()
+        arch, ptr_bits = detect_target_arch_and_ptr_bits(cxx)
 
         common_flags = [
             "-std=c++20",
@@ -98,7 +141,7 @@ class WirehairV3BuildExt(build_ext):
         core_defs: list[str] = []
         leaf_specs: list[tuple[str, Path, list[str]]] = []
 
-        if arch in ("x86_64", "amd64", "i386", "i686", "x86"):
+        if arch in ("x86_64", "amd64", "i386", "i486", "i586", "i686", "x86"):
             for fl in (
                 "-mno-sse3",
                 "-mno-ssse3",
@@ -124,7 +167,7 @@ class WirehairV3BuildExt(build_ext):
                 if supports_flags(cxx, [fl]):
                     baseline_flags.append(fl)
 
-            if arch in ("x86_64", "amd64") and struct.calcsize("P") == 8:
+            if arch in ("x86_64", "amd64") and ptr_bits == 64:
                 candidates = [
                     (
                         "ssse3",
@@ -182,34 +225,90 @@ class WirehairV3BuildExt(build_ext):
         elif arch in ("aarch64", "arm64"):
             if supports_flags(cxx, ["-mcpu=generic"]):
                 baseline_flags.append("-mcpu=generic")
-            for march in (
-                "-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse",
-                "-march=armv8-a+simd+nosve+nosha3+nocrypto",
-                "-march=armv8-a+simd",
-            ):
-                if supports_flags(cxx, [march]):
-                    baseline_flags.append(march)
-                    if march == "-march=armv8-a+simd":
-                        ver = subprocess.run(
-                            [cxx, "--version"],
-                            text=True,
-                            capture_output=True,
-                            check=False,
-                        )
-                        if "clang" in (ver.stdout + ver.stderr).lower():
-                            for feat in ("-sha3", "-crypto", "-sve", "-lse"):
-                                baseline_flags.extend(["-Xclang", "-target-feature", "-Xclang", feat])
+            # P1-16: Fail closed unless we establish an explicit ARMv8.0-A baseline
+            # disabling Crypto/PMULL, SVE, and SHA3 on baseline/core TUs.
+            arm_baseline_candidates: list[list[str]] = [
+                ["-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse"],
+                ["-march=armv8-a+simd+nosve+nosha3+nocrypto"],
+                ["-march=armv8-a+simd+nocrypto"],
+                [
+                    "-march=armv8-a+simd",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-sha3",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-crypto",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-sve",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-lse",
+                ],
+                [
+                    "-march=armv8-a+simd",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-crypto",
+                    "-Xclang",
+                    "-target-feature",
+                    "-Xclang",
+                    "-sve",
+                ],
+            ]
+            no_leak_probe = (
+                "#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || "
+                "defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SHA3)\n"
+                "#error ARMv8.0-A baseline leaked optional crypto/SVE/SHA3 feature\n"
+                "#endif\n"
+                "int wh3_arm_base_ok;\n"
+            )
+            matched_arm_base = False
+            for cand in arm_baseline_candidates:
+                if supports_flags(cxx, cand) and compiles_snippet(
+                    cxx, [*baseline_flags, *cand], no_leak_probe
+                ):
+                    baseline_flags.extend(cand)
+                    matched_arm_base = True
                     break
+            if not matched_arm_base:
+                raise RuntimeError(
+                    f"Compiler {cxx!r} on ARM64 does not support a verified +nocrypto/-crypto "
+                    "ARMv8.0-A baseline flag set required for Wirehair V3 ISA isolation."
+                )
+
             core_defs.append("-DWH3_COMPILED_NEON=1")
             leaf_specs.append(("neon", v3_dir / "kernels/wh3_kernels_neon.cpp", []))
+
+            pmull_probe = (
+                "#include <arm_neon.h>\n"
+                "poly128_t wh3_probe(poly64_t a, poly64_t b, poly64x2_t c, poly64x2_t d) {\n"
+                "    return vmull_p64(a, b) ^ vmull_high_p64(c, d);\n"
+                "}\n"
+            )
+            mcpu_only = ["-mcpu=generic"] if "-mcpu=generic" in baseline_flags else []
             for pmull_march in (
                 "-march=armv8-a+simd+aes+nosve+nosha3+nolse",
                 "-march=armv8-a+simd+aes+nosve+nosha3",
                 "-march=armv8-a+simd+crypto",
             ):
-                if supports_flags(cxx, [pmull_march]):
+                if supports_flags(cxx, [pmull_march]) and compiles_snippet(
+                    cxx, [*mcpu_only, pmull_march], pmull_probe
+                ):
                     core_defs.append("-DWH3_COMPILED_NEON_PMULL=1")
-                    leaf_specs.append(("neon_pmull", v3_dir / "kernels/wh3_kernels_neon_pmull.cpp", [pmull_march]))
+                    leaf_specs.append(
+                        (
+                            "neon_pmull",
+                            v3_dir / "kernels/wh3_kernels_neon_pmull.cpp",
+                            [pmull_march],
+                        )
+                    )
                     break
 
         compile_jobs: list[tuple[list[str], Path]] = []
@@ -220,15 +319,24 @@ class WirehairV3BuildExt(build_ext):
             ("wh3_kernels_scalar", v3_dir / "kernels/wh3_kernels_scalar.cpp", core_defs),
             ("wh3_py_helper", pkg_root / "native_src/wh3_py_helper.cpp", []),
         ]
+        arm_gpr_only = (
+            ["-mgeneral-regs-only"]
+            if (arch in ("aarch64", "arm64") and supports_flags(cxx, ["-mgeneral-regs-only"]))
+            else []
+        )
         for stem, src, extra_defs in core_sources:
             obj = obj_dir / f"{stem}.o"
-            cmd = [cxx, *common_flags, *baseline_flags, *extra_defs, "-c", str(src), "-o", str(obj)]
+            core_extra = arm_gpr_only if stem != "wh3_py_helper" else []
+            cmd = [cxx, *common_flags, *baseline_flags, *core_extra, *extra_defs, "-c", str(src), "-o", str(obj)]
             compile_jobs.append((cmd, obj))
 
         for name, src, leaf_flags in leaf_specs:
             obj = obj_dir / f"wh3_isa_{name}.o"
-            bflags = (["-mcpu=generic"] if (name == "neon_pmull" and "-mcpu=generic" in baseline_flags) else
-                      ([] if name == "neon_pmull" else baseline_flags))
+            bflags = (
+                ["-mcpu=generic"]
+                if (name == "neon_pmull" and "-mcpu=generic" in baseline_flags)
+                else ([] if name == "neon_pmull" else baseline_flags)
+            )
             cmd = [cxx, *common_flags, *bflags, *leaf_flags, "-c", str(src), "-o", str(obj)]
             compile_jobs.append((cmd, obj))
 

@@ -1620,10 +1620,11 @@ WH3_AVX2_NOINLINE bool avx2_execute_pencil_64_panels_impl(const Wh3PencilSchedul
     const uint32_t h_blk = panels->h_blk, m_blk = panels->m_blk, f_blk = panels->f_blk;
     const __m256i vz = _mm256_setzero_si256();
     const __m256i v1b = _mm256_set1_epi64x(0x1B);
+    const bool sq_bij    = (m + num_rec == h && f == h);
     const uint8_t* l_lut = (pencil_lut32 != nullptr) ? (pencil_lut32 + 0u) : nullptr;
     const uint8_t* w_lut = (pencil_lut32 != nullptr) ? (pencil_lut32 + 1152u) : nullptr;
-    const uint8_t* a_lut = (pencil_lut32 != nullptr) ? (pencil_lut32 + 2304u) : nullptr;
-    const uint8_t* b_lut = (pencil_lut32 != nullptr) ? (pencil_lut32 + 3456u) : nullptr;
+    const uint8_t* a_lut = (pencil_lut32 != nullptr && !sq_bij) ? (pencil_lut32 + 2304u) : nullptr;
+    const uint8_t* b_lut = (pencil_lut32 != nullptr && !sq_bij) ? (pencil_lut32 + 3456u) : nullptr;
 
     uint8_t* r_cur = scratch64;
     uint8_t* y_buf = scratch64 + static_cast<size_t>(h_blk) * 512u;
@@ -1785,8 +1786,8 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     uint8_t* b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * plan.m) * 64u) : nullptr;
     const uint8_t* tag_coords_3 = plan.tag_coords_3;
 
-    if (plan.piv4_cols != nullptr && strip_len == 64u && reidx) {
-        const ColIdx* p4 = plan.piv4_cols;
+    if (plan.has_piv4_tape() && strip_len == 64u && reidx) {
+        Wh3Piv4Cursor<ColIdx> p4(plan);
         const uint32_t* runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
         const ColIdx* O = plan.O;
@@ -1801,11 +1802,12 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                 for (; step < end_step; ++step) {
                     const uint8_t* sp = input_ptrs[O[step]];
                     const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
-                    const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[0]) * 64u),
-                                                    strip64_loadu(d_stripe + static_cast<size_t>(p4[1]) * 64u));
-                    const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[2]) * 64u),
-                                                    strip64_loadu(d_stripe + static_cast<size_t>(p4[3]) * 64u));
-                    p4 += 4u;
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
+                    const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0) * 64u),
+                                                    strip64_loadu(d_stripe + static_cast<size_t>(c1) * 64u));
+                    const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c2) * 64u),
+                                                    strip64_loadu(d_stripe + static_cast<size_t>(c3) * 64u));
                     const Strip64 acc = strip64_xor(strip64_xor(t01, t23), vin);
                     strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
                     uint8_t* p0_b = b0 + static_cast<size_t>(tc_ptr[0]) * 64u;
@@ -1845,11 +1847,12 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
             for (; step < end_step; ++step) {
                 const uint8_t* sp = input_ptrs[O[step]];
                 const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
-                const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[0]) * 64u),
-                                                strip64_loadu(d_stripe + static_cast<size_t>(p4[1]) * 64u));
-                const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[2]) * 64u),
-                                                strip64_loadu(d_stripe + static_cast<size_t>(p4[3]) * 64u));
-                p4 += 4u;
+                uint32_t c0, c1, c2, c3;
+                p4.next4(c0, c1, c2, c3);
+                const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0) * 64u),
+                                                strip64_loadu(d_stripe + static_cast<size_t>(c1) * 64u));
+                const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c2) * 64u),
+                                                strip64_loadu(d_stripe + static_cast<size_t>(c3) * 64u));
                 strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, strip64_xor(strip64_xor(t01, t23), vin));
             }
             if (step < p0) {
@@ -1868,8 +1871,8 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         return;
     }
 
-    if (plan.piv4_cols != nullptr) {
-        const ColIdx* p4 = plan.piv4_cols;
+    if (plan.has_piv4_tape()) {
+        Wh3Piv4Cursor<ColIdx> p4(plan);
         const uint32_t* runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
         const ColIdx* O = plan.O;
@@ -1881,11 +1884,12 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
             for (; step < end_step; ++step) {
                 const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan.C[step]);
                 const Strip64 vin = load_rhs_64(input_ptrs, pkt_count, static_cast<uint32_t>(O[step]), off, strip_len);
-                const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[0]) * 64u),
-                                                strip64_loadu(d_stripe + static_cast<size_t>(p4[1]) * 64u));
-                const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p4[2]) * 64u),
-                                                strip64_loadu(d_stripe + static_cast<size_t>(p4[3]) * 64u));
-                p4 += 4u;
+                uint32_t c0, c1, c2, c3;
+                p4.next4(c0, c1, c2, c3);
+                const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0) * 64u),
+                                                strip64_loadu(d_stripe + static_cast<size_t>(c1) * 64u));
+                const Strip64 t23 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c2) * 64u),
+                                                strip64_loadu(d_stripe + static_cast<size_t>(c3) * 64u));
                 const Strip64 acc = strip64_xor(strip64_xor(t01, t23), vin);
                 strip64_storeu(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
                 if (buckets_opt != nullptr) {

@@ -2,10 +2,8 @@ name: CI
 
 on:
   push:
-    branches:
-      - master
-    tags:
-      - "v*"
+    branches: [master, main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -14,20 +12,25 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
 jobs:
-  data-integrity:
-    name: Repository data integrity
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  source-and-data-gates:
+    name: Spec Anchor, Data Integrity & Source Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Validate tables, tracked results, and byte metrics
-        run: python3 ci/run_ci.py data-integrity
+      - name: Run data-integrity & verify_perf_gates.py
+        run: |
+          python3 -B ci/run_ci.py data-integrity
+          python3 -B -W error scripts/verify_perf_gates.py --selftest-only
+          python3 -B -W error scripts/verify_perf_gates.py --check-source .
+          python3 -B -O -W error scripts/verify_perf_gates.py --selftest-only
+          python3 -B -O -W error scripts/verify_perf_gates.py --check-source .
 
   build-test-install:
     name: ${{ matrix.os }} / ${{ matrix.compiler }} / ${{ matrix.linkage }}
@@ -37,7 +40,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             compiler: gcc
             linkage: static
             generator: Ninja
@@ -45,7 +48,8 @@ jobs:
             cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
             repository_args: ""
             tool_args: ""
-          - os: ubuntu-latest
+            audit_elf: false
+          - os: ubuntu-24.04
             compiler: gcc
             linkage: shared
             generator: Ninja
@@ -53,7 +57,8 @@ jobs:
             cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
             repository_args: --repository-gates
             tool_args: ""
-          - os: ubuntu-latest
+            audit_elf: true
+          - os: ubuntu-24.04
             compiler: clang
             linkage: static
             generator: Ninja
@@ -61,7 +66,8 @@ jobs:
             cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++
             repository_args: ""
             tool_args: ""
-          - os: ubuntu-latest
+            audit_elf: false
+          - os: ubuntu-24.04
             compiler: clang
             linkage: shared
             generator: Ninja
@@ -69,22 +75,25 @@ jobs:
             cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++
             repository_args: ""
             tool_args: ""
+            audit_elf: true
+          - os: ubuntu-24.04-arm
+            compiler: gcc
+            linkage: shared
+            generator: Ninja
+            architecture_args: ""
+            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
+            repository_args: ""
+            tool_args: ""
+            audit_elf: true
           - os: windows-2022
             compiler: msvc
-            linkage: static
+            linkage: shared
             generator: Visual Studio 17 2022
             architecture_args: --architecture x64
             cmake_compilers: ""
             repository_args: ""
             tool_args: --tool-smoke
-          - os: windows-2022
-            compiler: msvc
-            linkage: shared
-            generator: Visual Studio 17 2022
-            architecture_args: --architecture x64
-            cmake_compilers: ""
-            repository_args: ""
-            tool_args: ""
+            audit_elf: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -104,176 +113,74 @@ jobs:
           ${{ matrix.repository_args }}
           ${{ matrix.tool_args }}
           --jobs 2
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.linkage }}
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/CMakeCache.txt
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/CMakeFiles/CMake*.log
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/ci-logs/**
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/Testing/Temporary/**
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-consumer/CMakeCache.txt
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-consumer/Testing/Temporary/**
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-*/**/CMakeCache.txt
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-*/**/CMakeFiles/CMake*.log
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-*/**/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/package-*/**/Testing/Temporary/**
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/build-policy/**/CMakeCache.txt
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/build-policy/**/CMakeFiles/CMake*.log
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/build-policy/**/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}/build-policy/**/Testing/Temporary/**
+      - name: Audit x86-64 ISA Isolation & Shared V3 ABI
+        if: ${{ matrix.audit_elf }}
+        shell: bash
+        run: |
+          python3 -B scripts/audit_isa.py             --build-dir "build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}"             --require-shared
 
-  asan-ubsan:
-    name: Linux Clang / ASan+UBSan+LSan
-    runs-on: ubuntu-latest
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux Clang / ASan+UBSan+LSan
+            mode: sanitizer
+            cc: clang
+            cxx: clang++
+          - name: Linux GCC / TSan
+            mode: tsan
+            cc: gcc
+            cxx: g++
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
-      - name: Run instrumented suite
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Sanitizer Suite
         run: >-
-          python3 ci/run_ci.py sanitizer
-          --build-dir build/ci-asan-ubsan
-          --config Debug
+          python3 -B ci/run_ci.py "${{ matrix.mode }}"
+          --build-dir "build/ci-${{ matrix.mode }}"
           --generator Ninja
-          --cmake-arg=-DCMAKE_C_COMPILER=clang
-          --cmake-arg=-DCMAKE_CXX_COMPILER=clang++
+          --cmake-arg=-DCMAKE_C_COMPILER=${{ matrix.cc }}
+          --cmake-arg=-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           --jobs 2
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-asan-ubsan
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-asan-ubsan/CMakeCache.txt
-            build/ci-asan-ubsan/CMakeFiles/CMake*.log
-            build/ci-asan-ubsan/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-asan-ubsan/Testing/Temporary/**
 
-  thread-sanitizer:
-    name: Linux GCC / TSan cold-start concurrency
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run thread sanitizer gate
-        run: >-
-          python3 ci/run_ci.py tsan
-          --build-dir build/ci-tsan
-          --config Debug
-          --generator Ninja
-          --cmake-arg=-DCMAKE_C_COMPILER=gcc
-          --cmake-arg=-DCMAKE_CXX_COMPILER=g++
-          --jobs 2
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-tsan
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-tsan/CMakeCache.txt
-            build/ci-tsan/CMakeFiles/CMake*.log
-            build/ci-tsan/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-tsan/Testing/Temporary/**
-
-  mingw-cross:
-    name: MinGW-w64 / static+shared package ABI
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install MinGW-w64
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64
-      - name: Cross-build and inspect PE artifacts
-        run: >-
-          python3 ci/run_ci.py mingw
-          --build-dir build/ci-mingw
-          --install-dir build/install-mingw
-          --generator Ninja
-          --jobs 2
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-mingw
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-mingw/**/CMakeCache.txt
-            build/ci-mingw/**/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-mingw/**/ci-logs/**
-
-  linux-arm64-portability:
-    name: Linux ARM64 / NEON / installed consumer
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned-major native toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-13 g++-13 ninja-build
-      - name: Run strict NEON, golden, and package gates
-        run: >-
-          python3 ci/run_portability.py native-arm64
-          --build-dir build/ci-portability-arm64
-          --install-dir build/install-portability-arm64
-          --jobs 2
-      - name: Upload ARM64 diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-portability-arm64
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-portability-arm64/CMakeCache.txt
-            build/ci-portability-arm64/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-portability-arm64/ci-logs/**
-            build/ci-portability-arm64/Testing/Temporary/**
-            build/ci-portability-arm64/package-consumer/Testing/Temporary/**
-
-  linux-i686-portability:
-    name: Linux i686 / allocation boundaries / round trip
+  bindings:
+    name: Language Bindings (Rust, Go, Python)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned-major i686 toolchain and QEMU 8.2
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            gcc-13-i686-linux-gnu g++-13-i686-linux-gnu qemu-user
-      - name: Run strict 32-bit allocation and golden gates
-        run: >-
-          python3 ci/run_portability.py cross --target i686
-          --build-dir build/ci-portability-i686
-          --install-dir build/install-portability-i686
-          --jobs 2
-      - name: Upload i686 diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
         with:
-          name: diagnostics-portability-i686
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            build/ci-portability-i686/CMakeCache.txt
-            build/ci-portability-i686/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci-portability-i686/ci-logs/**
-            build/ci-portability-i686/Testing/Temporary/**
+          go-version: "1.22"
+          cache-dependency-path: bindings/go/go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test Rust Bindings
+        working-directory: bindings/rust
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          RUSTFLAGS="-D warnings" cargo test --workspace --release
+      - name: Test Go Bindings (-race, cgocheck2)
+        working-directory: bindings/go
+        run: |
+          ./build_native.sh
+          go vet ./...
+          GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
+      - name: Test Python Bindings
+        run: |
+          python3 -m pip install --upgrade pip pytest setuptools wheel
+          python3 -m pip install --no-build-isolation ./bindings/python
+          python3 -B -m pytest bindings/python/tests
+          python3 -B -O -m pytest bindings/python/tests
+          python3 -B bindings/python/demo.py

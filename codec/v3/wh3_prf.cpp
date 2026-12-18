@@ -953,40 +953,63 @@ bool build_precode_and_tags_impl(const Wh3PcParams& pm,
         const uint64_t inv2 = make_inv42(m2);
         const uint32_t pop_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pop);
         if (pm.n <= 200u) {
-            // True uniform without-replacement 3D tag triples for pm.n <= 200 (pm.n <= 200, K <= 136):
-            // L1D-hot <= 2 KiB open-addressing table.
-            const uint32_t hcap = (pm.n <= 128u) ? 256u : 512u;
-            const uint32_t hmask = hcap - 1u;
-            uint32_t* htab = start_trivial_array<uint32_t>(scratch, hcap);
-            std::memset(htab, 0xFF, static_cast<size_t>(hcap) * sizeof(uint32_t));
-            for (uint32_t i = 0u; i < pm.n; ++i) {
-                uint32_t j = 0u;
-                for (;;) {
-                    j = rng.next_uniform_pre(pop, pop_thresh);
-                    uint32_t slot = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(j * 0x9E3779B1u) * hcap) >> 32u) & hmask;
-                    bool dup = false;
+            // True uniform without-replacement 3D tag triples for pm.n <= 200 (K <= 136, m <= 21, pop <= 9,261):
+            // Direct 1,160 B stack membership bitmap (0 hash probes, 0 arena memset, bit-identical draws).
+            if (pop <= 145u * 64u) {
+                uint64_t bmap[145]{};
+                for (uint32_t i = 0u; i < pm.n; ++i) {
+                    uint32_t j = 0u;
                     for (;;) {
-                        const uint32_t cur = htab[slot];
-                        if (cur == 0xFFFFFFFFu) {
-                            htab[slot] = j;
+                        j = rng.next_uniform_pre(pop, pop_thresh);
+                        const uint64_t bit = uint64_t{1u} << (j & 63u);
+                        uint64_t& w = bmap[j >> 6u];
+                        if ((w & bit) == 0ULL) {
+                            w |= bit;
                             break;
                         }
-                        if (cur == j) {
-                            dup = true;
-                            break;
-                        }
-                        slot = (slot + 1u) & hmask;
                     }
-                    if (!dup) break;
+                    const uint32_t x   = div_inv42(j, inv2);
+                    const uint32_t rem = j - x * m2;
+                    const uint32_t y   = div_inv42(rem, invm);
+                    const uint32_t z   = rem - y * m;
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(x);
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(y);
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);
                 }
-                const uint32_t x   = div_inv42(j, inv2);
-                const uint32_t rem = j - x * m2;
-                const uint32_t y   = div_inv42(rem, invm);
-                const uint32_t z   = rem - y * m;
-                tag_coords_3[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(x);
-                tag_coords_3[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(y);
-                tag_coords_3[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);
+            } else {
+                const uint32_t hcap = (pm.n <= 128u) ? 256u : 512u;
+                const uint32_t hmask = hcap - 1u;
+                uint32_t* htab = start_trivial_array<uint32_t>(scratch, hcap);
+                std::memset(htab, 0xFF, static_cast<size_t>(hcap) * sizeof(uint32_t));
+                for (uint32_t i = 0u; i < pm.n; ++i) {
+                    uint32_t j = 0u;
+                    for (;;) {
+                        j = rng.next_uniform_pre(pop, pop_thresh);
+                        uint32_t slot = static_cast<uint32_t>(
+                            (static_cast<uint64_t>(j * 0x9E3779B1u) * hcap) >> 32u) & hmask;
+                        bool dup = false;
+                        for (;;) {
+                            const uint32_t cur = htab[slot];
+                            if (cur == 0xFFFFFFFFu) {
+                                htab[slot] = j;
+                                break;
+                            }
+                            if (cur == j) {
+                                dup = true;
+                                break;
+                            }
+                            slot = (slot + 1u) & hmask;
+                        }
+                        if (!dup) break;
+                    }
+                    const uint32_t x   = div_inv42(j, inv2);
+                    const uint32_t rem = j - x * m2;
+                    const uint32_t y   = div_inv42(rem, invm);
+                    const uint32_t z   = rem - y * m;
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(x);
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(y);
+                    tag_coords_3[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);
+                }
             }
         } else {
             // Exact O(1)-per-column Generalized Feistel bijection on Z_m^3 (pm.n > 200, 0 B scratch):

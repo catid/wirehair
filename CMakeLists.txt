@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(wirehair VERSION 2.0.0 LANGUAGES C CXX)
+project(wirehair VERSION 3.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
