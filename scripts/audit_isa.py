@@ -181,28 +181,219 @@ ARM_FP16_OPERAND_RE = re.compile(r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])
 FORBIDDEN_ARM_SVE_REG_RE = re.compile(
     r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za(?:\d+)?|zt0|ffr)\b"
 )
-# P2A-P1-28 + P2-05: separate unconditional [sp] Q-spills from frame-pointer-provenance [x29|fp] Q-spills!
+# P2A-P1-28 + P2-05 + P1-R6-01 + P2-R6-02: exact 128-bit Q-register spill detection
+# (full 128-bit q-reg load/store and full-width 16B st1..4/ld1..4 vector transfers; excludes 64-bit
+# .8b/.4h/.2s/.1d transfers, single-lane [idx] transfers, and scalar ld1r replicate loads).
 ARM_Q_SP_SPILL_RE = re.compile(
     r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
-    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[sp\b"
+    r"(?:st|ld)[1-4]\.(?:16b|8h|4s|2d|1q)\s+\{\s*v[0-9]+[^}]*\}(?!\s*\[)|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+\.(?:16b|8h|4s|2d|1q)\b[^}]*\}(?!\s*\[)).*\[sp\b"
 )
 ARM_Q_FP_SPILL_RE = re.compile(
     r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
-    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:x29|fp)\b"
+    r"(?:st|ld)[1-4]\.(?:16b|8h|4s|2d|1q)\s+\{\s*v[0-9]+[^}]*\}(?!\s*\[)|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+\.(?:16b|8h|4s|2d|1q)\b[^}]*\}(?!\s*\[)).*\[(?:x29|fp)\b"
 )
-ARM_FP_FROM_SP_RE = re.compile(r"^(?:mov|add|sub)\s+(?:x29|fp)\s*,\s*sp\b")
+ARM_Q_BASE_REG_RE = re.compile(
+    r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
+    r"(?:st|ld)[1-4]\.(?:16b|8h|4s|2d|1q)\s+\{\s*v[0-9]+[^}]*\}(?!\s*\[)|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+\.(?:16b|8h|4s|2d|1q)\b[^}]*\}(?!\s*\[)).*\[\s*([a-z0-9]+)\b"
+)
+ARM_FP_FROM_SP_RE = re.compile(r"^(?:mov|adds?|subs?)\s+(?:x29|fp)\s*,\s*sp\b")
 ARM_FP_PROLOGUE_SAVE_RE = re.compile(r"^(?:stp|str|stur)\s+.*\b(?:x29|fp)\b.*\[sp\b")
 ARM_FP_EPILOGUE_RESTORE_RE = re.compile(
     r"^ldp\s+(?:(?:x29|fp)\s*,\s*(?:x30|lr)|(?:x30|lr)\s*,\s*(?:x29|fp))\s*,\s*\[sp\b"
 )
 ARM_FP_SELF_ADJ_RE = re.compile(
-    r"^(?:adds?|subs?)\s+(?:x29|fp)\s*,\s*(?:x29|fp)\s*,\s*#"
+    r"^(?:"
+    r"(?:adds?|subs?)\s+(?:x29|fp)\s*,\s*(?:x29|fp)\s*,\s*(?:#|xzr\b)|"
+    r"adds?\s+(?:x29|fp)\s*,\s*xzr\s*,\s*(?:x29|fp)\b|"
+    r"mov\s+(?:x29|fp)\s*,\s*(?:x29|fp)\b|"
+    r"(?:orr|eor)\s+(?:x29|fp)\s*,\s*(?:xzr\s*,\s*(?:x29|fp)|(?:x29|fp)\s*,\s*xzr)\b|"
+    r"(?:csel|csinc)\s+(?:x29|fp)\s*,\s*(?:(?:x29|fp)\s*,|[^,]+\s*,\s*(?:x29|fp)\b)|"
+    r"(?:csinv|csneg|cinc|cinv|cneg)\s+(?:x29|fp)\s*,\s*(?:x29|fp)\b"
+    r")"
 )
 ARM_FP_NON_SP_WRITE_RE = re.compile(
-    r"^(?:mov|movz|movk|movn|fmov|add|adds|sub|subs|adr|adrp|"
-    r"ldr[bhsw]*|ldur[bhsw]*|ldp|madd|msub|orr|eor|and|ubfiz|sbfiz|ubfx|sbfx|lsl|lsr|asr)\s+"
-    r"(?:[xw]29|fp)\s*,\s*(?!\s)(?!sp\b)"
+    r"^(?:"
+    r"(?:mov|movz|movk|movn|fmov|add|adds|sub|subs|adr|adrp|"
+    r"ldr[bhsw]*|ldur[bhsw]*|ldp|ldnp|ldpsw|madd|msub|orr|eor|and|"
+    r"ubfiz|sbfiz|ubfx|sbfx|lsl|lsr|asr|"
+    r"csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg)\s+"
+    r"(?:[xw]29|fp)\s*,\s*(?!\s)(?!sp\b)|"
+    r"(?:ldp|ldnp|ldpsw)\s+[xw][0-9a-z]+\s*,\s*(?:w29\s*,\s*\[|(?:x29|fp)\s*,\s*\[(?!sp\b))"
+    r")"
 )
+ARM_GP_REG_RE = re.compile(r"^(?:([xw])([0-9]|[12][0-9]|30)|(fp)|(lr)|(sp)|(xzr)|(wzr))$")
+ARM_GP_WRITE_MNEMS = frozenset({
+    "mov", "movz", "movk", "movn", "mvn", "fmov", "umov", "smov", "mrs",
+    "add", "adds", "sub", "subs", "adc", "adcs", "sbc", "sbcs", "neg", "negs", "ngc", "ngcs",
+    "adr", "adrp",
+    "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw",
+    "ldur", "ldurb", "ldurh", "ldursb", "ldursh", "ldursw",
+    "ldar", "ldarb", "ldarh", "ldxr", "ldxrb", "ldxrh", "ldaxr", "ldaxrb", "ldaxrh",
+    "ldtr", "ldtrb", "ldtrh", "ldtrsb", "ldtrsh", "ldtrsw",
+    "mul", "mneg", "madd", "msub", "udiv", "sdiv",
+    "smull", "umull", "smaddl", "umaddl", "smsubl", "umsubl", "smulh", "umulh",
+    "orr", "orn", "eor", "eon", "and", "ands", "bic", "bics",
+    "ubfiz", "sbfiz", "ubfx", "sbfx", "bfi", "bfxil", "bfm", "sbfm", "ubfm", "extr",
+    "sxtb", "sxth", "sxtw", "uxtb", "uxth",
+    "lsl", "lsr", "asr", "ror", "rbit", "rev", "rev16", "rev32", "clz", "cls",
+    "csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg",
+})
+ARM_PAIR_LOAD_MNEMS = frozenset({"ldp", "ldnp", "ldpsw", "ldxp", "ldaxp"})
+
+
+def _canon_arm64_gp(tok: str) -> Tuple[Optional[str], int]:
+    """Return (canonical_x_name_or_sp_or_zr, bit_width) for an ARM64 GP register token."""
+    t = tok.strip().lower()
+    m = ARM_GP_REG_RE.match(t)
+    if not m:
+        return None, 0
+    if m.group(1):
+        return f"x{m.group(2)}", (64 if m.group(1) == "x" else 32)
+    if m.group(3):
+        return "x29", 64
+    if m.group(4):
+        return "x30", 64
+    if m.group(5):
+        return "sp", 64
+    if m.group(6):
+        return "xzr", 64
+    return "wzr", 32
+
+
+def _step_arm64_sp_provenance(
+    lln: str, sp_derived: Set[str], *, reset_on_epilogue: bool = True
+) -> str:
+    """Update tracked SP-derived 64-bit GP registers for one lowercased ARM64 instruction.
+    Returns one of: 'reset', 'fp_sp', 'fp_non_sp', 'fp_preserve', 'other'."""
+    toks = lln.split(None, 1)
+    if not toks:
+        return "other"
+    raw_m = toks[0]
+    if raw_m == ".fn_boundary":
+        sp_derived.clear()
+        sp_derived.add("sp")
+        return "reset"
+    base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
+    ops = toks[1] if len(toks) > 1 else ""
+
+    if ARM_FP_PROLOGUE_SAVE_RE.match(lln):
+        # Frame save stores x29/fp to [sp] without clobbering other live SP-derived GP aliases (P1-R6-01).
+        sp_derived.discard("x29")
+        sp_derived.add("sp")
+        return "reset"
+    if ARM_FP_EPILOGUE_RESTORE_RE.match(lln) or base_m in ("ret", "retaa", "retab"):
+        if reset_on_epilogue:
+            sp_derived.clear()
+            sp_derived.add("sp")
+        else:
+            # P1-R6d-01: In the linear region pre-scan, an early epilogue/ret may be skipped
+            # by a rotated-loop entry branch; keep live non-x29 SP aliases intact until .fn_boundary.
+            sp_derived.discard("x29")
+            sp_derived.add("sp")
+        return "epilogue"
+
+    parts = [p.strip() for p in ops.split(",")] if ops else []
+
+    if base_m in ARM_PAIR_LOAD_MNEMS and len(parts) >= 3:
+        # P2-R6-01 & P2-R6b-01: Frame-restoring epilogues (`ldp x29, x30, [sp...]`) were already
+        # handled above; any other pair load overwrites BOTH destination registers with non-SP data.
+        fp_event = "other"
+        for reg_tok in (parts[0], parts[1]):
+            rname, _rbits = _canon_arm64_gp(reg_tok)
+            if rname and rname not in ("sp", "xzr", "wzr"):
+                sp_derived.discard(rname)
+                if rname == "x29":
+                    fp_event = "fp_non_sp"
+        return fp_event
+
+    if base_m not in ARM_GP_WRITE_MNEMS or len(parts) < 2:
+        return "other"
+
+    dst_name, dst_bits = _canon_arm64_gp(parts[0])
+    if not dst_name or dst_name in ("sp", "xzr", "wzr"):
+        return "other"
+
+    prev_fp_sp = "x29" in sp_derived
+    new_is_sp = False
+    is_fp_self_op = False
+
+    if dst_bits == 64:
+        if base_m == "mov" and len(parts) >= 2:
+            src_name, src_bits = _canon_arm64_gp(parts[1])
+            if src_bits == 64 and src_name:
+                if dst_name == "x29" and src_name == "x29":
+                    is_fp_self_op = True
+                    new_is_sp = prev_fp_sp
+                else:
+                    new_is_sp = src_name in sp_derived
+        elif base_m in ("add", "adds", "sub", "subs") and len(parts) >= 3:
+            rn_name, rn_bits = _canon_arm64_gp(parts[1])
+            op2 = parts[2]
+            rm_name, rm_bits = _canon_arm64_gp(op2)
+            if rn_name == "sp":
+                # P1-R6-01: Any 64-bit add/adds/sub/subs with `sp` as Rn computes an SP-derived
+                # stack address (immediate, extended wzr/xzr, or register-held offset like `add x29, sp, x8`).
+                new_is_sp = True
+            elif rn_bits == 64 and rn_name and (op2.startswith("#") or rm_name in ("xzr", "wzr")):
+                if dst_name == "x29" and rn_name == "x29":
+                    is_fp_self_op = True
+                    new_is_sp = prev_fp_sp
+                else:
+                    new_is_sp = rn_name in sp_derived
+            elif base_m in ("add", "adds") and rn_name == "xzr" and rm_bits == 64 and rm_name:
+                if dst_name == "x29" and rm_name == "x29":
+                    is_fp_self_op = True
+                    new_is_sp = prev_fp_sp
+                else:
+                    new_is_sp = rm_name in sp_derived
+        elif base_m in ("orr", "eor") and len(parts) >= 3:
+            rn_name, rn_bits = _canon_arm64_gp(parts[1])
+            rm_name, rm_bits = _canon_arm64_gp(parts[2])
+            eff_src = None
+            if rn_name == "xzr" and rm_bits == 64 and rm_name:
+                eff_src = rm_name
+            elif rm_name == "xzr" and rn_bits == 64 and rn_name:
+                eff_src = rn_name
+            if eff_src is not None:
+                if dst_name == "x29" and eff_src == "x29":
+                    is_fp_self_op = True
+                    new_is_sp = prev_fp_sp
+                else:
+                    new_is_sp = eff_src in sp_derived
+        elif base_m in ("csel", "csinc") and len(parts) >= 4:
+            rn_name, rn_bits = _canon_arm64_gp(parts[1])
+            rm_name, rm_bits = _canon_arm64_gp(parts[2])
+            rn_sp = (rn_bits == 64 and rn_name in sp_derived)
+            rm_sp = (rm_bits == 64 and rm_name in sp_derived)
+            if dst_name == "x29" and (rn_name == "x29" or rm_name == "x29") and not (
+                (rn_name != "x29" and rn_sp) or (rm_name != "x29" and rm_sp)
+            ):
+                is_fp_self_op = True
+                new_is_sp = prev_fp_sp
+            else:
+                new_is_sp = rn_sp or rm_sp
+        elif base_m in ("csinv", "csneg", "cinc", "cinv", "cneg") and len(parts) >= 3:
+            rn_name, rn_bits = _canon_arm64_gp(parts[1])
+            if rn_bits == 64 and rn_name:
+                if dst_name == "x29" and rn_name == "x29":
+                    is_fp_self_op = True
+                    new_is_sp = prev_fp_sp
+                else:
+                    new_is_sp = rn_name in sp_derived
+
+    if new_is_sp:
+        sp_derived.add(dst_name)
+    else:
+        sp_derived.discard(dst_name)
+
+    if dst_name == "x29":
+        if is_fp_self_op:
+            return "fp_preserve"
+        return "fp_sp" if new_is_sp else "fp_non_sp"
+    return "other"
 
 ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
 RSP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rsp[^)]*\)")
@@ -549,6 +740,7 @@ def check_arm64_disassembly_rules(
             for k in range(reg_start, end_idx):
                 fn_repurposed_fp[k] = True
 
+    pre_sp_regs: Set[str] = {"sp"}
     for idx_ln, rln in enumerate(asm_lines):
         lln = rln.lower()
         if lln.startswith(".fn_boundary "):
@@ -556,22 +748,32 @@ def check_arm64_disassembly_rules(
             reg_start = None
             reg_has_sp = False
             reg_has_non_sp = False
+            pre_sp_regs = {"sp"}
         elif ARM_FP_PROLOGUE_SAVE_RE.match(lln):
             flush_region(idx_ln)
             reg_start = idx_ln
             reg_has_sp = False
             reg_has_non_sp = False
-        elif reg_start is not None:
-            if ARM_FP_FROM_SP_RE.match(lln):
-                reg_has_sp = True
-            elif ARM_FP_SELF_ADJ_RE.match(lln):
-                pass
-            elif ARM_FP_NON_SP_WRITE_RE.match(lln):
-                reg_has_non_sp = True
+            pre_sp_regs.discard("x29")
+            pre_sp_regs.add("sp")
+        else:
+            # P1-R6-01: Track SP-derived GP aliases before the first frame save too,
+            # while only recording region FP provenance inside active frame regions.
+            ev = _step_arm64_sp_provenance(lln, pre_sp_regs, reset_on_epilogue=False)
+            if reg_start is not None:
+                if ev == "epilogue":
+                    # Keep region open across mid-function rotated-loop `ret`/epilogue blocks
+                    # without treating callee-saved epilogue `ldp x29, x30, [sp]` as a non-SP write.
+                    pass
+                elif ev == "fp_sp":
+                    reg_has_sp = True
+                elif ev == "fp_non_sp":
+                    reg_has_non_sp = True
     flush_region(len(asm_lines))
 
     fp_from_sp = False
     fp_non_sp_write = False
+    fwd_sp_regs: Set[str] = {"sp"}
     for idx_ln, raw_line in enumerate(asm_lines):
         line = raw_line.lower()
         toks = line.split(None, 1)
@@ -581,6 +783,7 @@ def check_arm64_disassembly_rules(
         if raw_m == ".fn_boundary":
             fp_from_sp = False
             fp_non_sp_write = False
+            fwd_sp_regs = {"sp"}
             continue
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
@@ -610,18 +813,15 @@ def check_arm64_disassembly_rules(
         if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
             errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
             break
-        if ARM_FP_PROLOGUE_SAVE_RE.match(line):
+
+        ev = _step_arm64_sp_provenance(line, fwd_sp_regs)
+        if ev in ("reset", "epilogue"):
             fp_from_sp = False
             fp_non_sp_write = False
-        elif ARM_FP_FROM_SP_RE.match(line):
+        elif ev == "fp_sp":
             fp_from_sp = True
             fp_non_sp_write = False
-        elif ARM_FP_EPILOGUE_RESTORE_RE.match(line) or base_m in ("ret", "retaa", "retab"):
-            fp_from_sp = False
-            fp_non_sp_write = False
-        elif ARM_FP_SELF_ADJ_RE.match(line):
-            pass
-        elif ARM_FP_NON_SP_WRITE_RE.match(line):
+        elif ev == "fp_non_sp":
             fp_from_sp = False
             fp_non_sp_write = True
 
@@ -630,7 +830,14 @@ def check_arm64_disassembly_rules(
             is_fp_spill = bool(ARM_Q_FP_SPILL_RE.match(line)) and (
                 fp_from_sp or (not fp_non_sp_write and not fn_repurposed_fp[idx_ln])
             )
-            if is_sp_spill or is_fp_spill:
+            is_alias_spill = False
+            if not (is_sp_spill or is_fp_spill):
+                m_base = ARM_Q_BASE_REG_RE.match(line)
+                if m_base:
+                    bname, bbits = _canon_arm64_gp(m_base.group(1))
+                    if bbits == 64 and bname and bname not in ("sp", "x29") and bname in fwd_sp_regs:
+                        is_alias_spill = True
+            if is_sp_spill or is_fp_spill or is_alias_spill:
                 errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
                 break
     return errors
@@ -1050,6 +1257,312 @@ def run_parser_selftest() -> None:
     rsa_m, rsa_a, _ = parse_disassembly_text(repurposed_self_adj)
     expect(not check_arm64_disassembly_rules("repurposed_self_adj_fn", rsa_m, rsa_a, check_q_spills=True),
            "repurposed x29 + add x29, x29, #16 falsely flagged as Q-stack spill")
+
+    # P1-R5-03 & P2-R5-04: Identity 64-bit FP ops, adds/subs SP establishment, Mach-O arrangement-suffixed
+    # st1/ld1 spills, and second-destination ldp / csel non-SP overwrites.
+    for tag, asm_txt, should_detect in (
+        (
+            "mov_x29_x29_spill_fn",
+            "0000000000000000 <mov_x29_x29_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\taa1d03fd\tmov\tx29, x29\n"
+            "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "add_x29_xzr_spill_fn",
+            "0000000000000000 <add_x29_xzr_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t8b1f03bd\tadd\tx29, x29, xzr\n"
+            "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "adds_fp_from_sp_spill_fn",
+            "0000000000000000 <adds_fp_from_sp_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\tb10043fd\tadds\tx29, sp, #16\n"
+            "   8:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "   c:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "macho_st1_16b_fp_spill_fn",
+            "0000000000000000 <macho_st1_16b_fp_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t4c9f73a0\tst1.16b\t{ v0 }, [x29], #16\n"
+            "   c:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "macho_ld1_16b_sp_spill_fn",
+            "0000000000000000 <macho_ld1_16b_sp_spill_fn>:\n"
+            "   0:\t4c4073e0\tld1.16b\t{ v0 }, [sp]\n"
+            "   4:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "repurposed_identity_fp_fn",
+            "0000000000000000 <repurposed_identity_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\taa0803fd\tmov\tx29, x8\n"
+            "   c:\taa1d03fd\tmov\tx29, x29\n"
+            "  10:\t8b1f03bd\tadd\tx29, x29, xzr\n"
+            "  14:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  18:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "ldp_second_dest_w29_fn",
+            "0000000000000000 <ldp_second_dest_w29_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t29407509\tldp\tw9, w29, [x8]\n"
+            "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "csel_w29_repurposed_fn",
+            "0000000000000000 <csel_w29_repurposed_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t1a89011d\tcsel\tw29, w8, w9, eq\n"
+            "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "csel_x29_x29_x29_spill_fn",
+            "0000000000000000 <csel_x29_x29_x29_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t9a9d03bd\tcsel\tx29, x29, x29, eq\n"
+            "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "csel_x29_x29_x8_spill_fn",
+            "0000000000000000 <csel_x29_x29_x8_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t9a8803bd\tcsel\tx29, x29, x8, eq\n"
+            "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "csel_x29_x8_x29_spill_fn",
+            "0000000000000000 <csel_x29_x8_x29_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t9a9d111d\tcsel\tx29, x8, x29, ne\n"
+            "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "csel_x29_x8_x9_clears_fp_fn",
+            "0000000000000000 <csel_x29_x8_x9_clears_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t9a89011d\tcsel\tx29, x8, x9, eq\n"
+            "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "csel_w29_w29_w8_clears_fp_fn",
+            "0000000000000000 <csel_w29_w29_w8_clears_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t1a8803bd\tcsel\tw29, w29, w8, eq\n"
+            "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "csel_two_sp_aliases_spill_fn",
+            "0000000000000000 <csel_two_sp_aliases_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t910003e8\tmov\tx8, sp\n"
+            "   c:\t910043e9\tadd\tx9, sp, #16\n"
+            "  10:\t9a89011d\tcsel\tx29, x8, x9, eq\n"
+            "  14:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+            "  18:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "add_xzr_x29_identity_spill_fn",
+            "0000000000000000 <add_xzr_x29_identity_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t8b1d03fd\tadd\tx29, xzr, x29\n"
+            "   c:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "eor_x29_xzr_identity_spill_fn",
+            "0000000000000000 <eor_x29_xzr_identity_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\tca1f03bd\teor\tx29, x29, xzr\n"
+            "   c:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "ldp_w9_w29_sp_clears_fp_fn",
+            "0000000000000000 <ldp_w9_w29_sp_clears_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t294277e9\tldp\tw9, w29, [sp, #16]\n"
+            "   c:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "macho_st1_8b_not_q_spill_fn",
+            "0000000000000000 <macho_st1_8b_not_q_spill_fn>:\n"
+            "   0:\t0c0073e0\tst1.8b\t{ v0 }, [sp]\n"
+            "   4:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "macho_st1_lane_not_q_spill_fn",
+            "0000000000000000 <macho_st1_lane_not_q_spill_fn>:\n"
+            "   0:\t0d0003e0\tst1.b\t{ v0 }[0], [sp]\n"
+            "   4:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "add_sp_wzr_uxtw_spill_fn",
+            "0000000000000000 <add_sp_wzr_uxtw_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t8b3f43fd\tadd\tx29, sp, wzr, uxtw\n"
+            "   8:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+            "   c:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "add_sp_x8_offset_spill_fn",
+            "0000000000000000 <add_sp_x8_offset_spill_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\td2800208\tmov\tx8, #0x10\n"
+            "   8:\t8b2863fd\tadd\tx29, sp, x8\n"
+            "   c:\t3d8003a0\tstr\tq0, [x29]\n"
+            "  10:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "sp_alias_x8_across_save_spill_fn",
+            "0000000000000000 <sp_alias_x8_across_save_spill_fn>:\n"
+            "   0:\t910003e8\tmov\tx8, sp\n"
+            "   4:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   8:\t3d800500\tstr\tq0, [x8, #16]\n"
+            "   c:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "non_epilogue_ldp_x29_x9_sp_clears_fp_fn",
+            "0000000000000000 <non_epilogue_ldp_x29_x9_sp_clears_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\ta90107e0\tstp\tx0, x1, [sp, #16]\n"
+            "   c:\ta94127fd\tldp\tx29, x9, [sp, #16]\n"
+            "  10:\t3d8003a0\tstr\tq0, [x29]\n"
+            "  14:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "rotated_sp_aliases_before_save_spill_fn",
+            "0000000000000000 <rotated_sp_aliases_before_save_spill_fn>:\n"
+            "   0:\td10083e8\tsub\tx8, sp, #32\n"
+            "   4:\td10043e9\tsub\tx9, sp, #16\n"
+            "   8:\ta9bc77fe\tstp\tx30, x29, [sp, #-64]!\n"
+            "   c:\t14000003\tb\t0x18\n"
+            "  10:\t3d8003a0\tstr\tq0, [x29]\n"
+            "  14:\t14000003\tb\t0x20\n"
+            "  18:\tf100001f\tcmp\tx0, #0\n"
+            "  1c:\t9a89011d\tcsel\tx29, x8, x9, eq\n"
+            "  20:\ta8c477fe\tldp\tx30, x29, [sp], #64\n"
+            "  24:\td65f03c0\tret\n",
+            True,
+        ),
+        (
+            "ldar_x8_clears_sp_alias_fn",
+            "0000000000000000 <ldar_x8_clears_sp_alias_fn>:\n"
+            "   0:\td10043ff\tsub\tsp, sp, #16\n"
+            "   4:\t910003e8\tmov\tx8, sp\n"
+            "   8:\tf9000100\tstr\tx0, [x8]\n"
+            "   c:\tc8dffd08\tldar\tx8, [x8]\n"
+            "  10:\t3d800100\tstr\tq0, [x8]\n"
+            "  14:\t910043ff\tadd\tsp, sp, #16\n"
+            "  18:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "ldar_w8_clears_sp_alias_fn",
+            "0000000000000000 <ldar_w8_clears_sp_alias_fn>:\n"
+            "   0:\td10043ff\tsub\tsp, sp, #16\n"
+            "   4:\t910003e8\tmov\tx8, sp\n"
+            "   8:\t88dffd08\tldar\tw8, [x8]\n"
+            "   c:\t3d800100\tstr\tq0, [x8]\n"
+            "  10:\t910043ff\tadd\tsp, sp, #16\n"
+            "  14:\td65f03c0\tret\n",
+            False,
+        ),
+        (
+            "rotated_skipped_epilogue_sp_aliases_spill_fn",
+            "0000000000000000 <rotated_skipped_epilogue_sp_aliases_spill_fn>:\n"
+            "   0:\td10083e8\tsub\tx8, sp, #32\n"
+            "   4:\td10043e9\tsub\tx9, sp, #16\n"
+            "   8:\ta9bc77fe\tstp\tx30, x29, [sp, #-64]!\n"
+            "   c:\t14000004\tb\t0x1c\n"
+            "  10:\t3d8003a0\tstr\tq0, [x29]\n"
+            "  14:\ta8c477fe\tldp\tx30, x29, [sp], #64\n"
+            "  18:\td65f03c0\tret\n"
+            "  1c:\tf100001f\tcmp\tx0, #0\n"
+            "  20:\t9a89011d\tcsel\tx29, x8, x9, eq\n"
+            "  24:\t17fffffb\tb\t0x10\n",
+            True,
+        ),
+        (
+            "rotated_skipped_epilogue_non_sp_control_fn",
+            "0000000000000000 <rotated_skipped_epilogue_non_sp_control_fn>:\n"
+            "   0:\ta9bc77fe\tstp\tx30, x29, [sp, #-64]!\n"
+            "   4:\t14000004\tb\t0x14\n"
+            "   8:\t3d8003a0\tstr\tq0, [x29]\n"
+            "   c:\ta8c477fe\tldp\tx30, x29, [sp], #64\n"
+            "  10:\td65f03c0\tret\n"
+            "  14:\tf100001f\tcmp\tx0, #0\n"
+            "  18:\t9a89011d\tcsel\tx29, x8, x9, eq\n"
+            "  1c:\t17fffffb\tb\t0x8\n",
+            False,
+        ),
+        (
+            "mov_w29_w29_clears_fp_fn",
+            "0000000000000000 <mov_w29_w29_clears_fp_fn>:\n"
+            "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+            "   4:\t910003fd\tmov\tx29, sp\n"
+            "   8:\t2a1d03fd\tmov\tw29, w29\n"
+            "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+            "  10:\td65f03c0\tret\n",
+            False,
+        ),
+    ):
+        pm, pa, _ = parse_disassembly_text(asm_txt)
+        got = bool(check_arm64_disassembly_rules(tag, pm, pa, check_q_spills=True))
+        expect(got == should_detect, f"P1-R5-03/P2-R5-04 fixture {tag}: expected detected={should_detect}, got {got}")
 
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (

@@ -33,8 +33,17 @@ if [[ -n "${CXXFLAGS:-}" ]]; then
     for (( _i=0; _i<_len; _i++ )); do
         _ch="${_raw:_i:1}"
         if (( _esc )); then
-            _tok+="$_ch"
-            _in_tok=1
+            if [[ "$_ch" != $'\n' ]]; then
+                if (( _dq )); then
+                    case "$_ch" in
+                        '"'|'\'|'$'|'`') _tok+="$_ch" ;;
+                        *) _tok+="\\$_ch" ;;
+                    esac
+                else
+                    _tok+="$_ch"
+                    _in_tok=1
+                fi
+            fi
             _esc=0
         elif (( _sq )); then
             if [[ "$_ch" == "'" ]]; then
@@ -71,7 +80,6 @@ if [[ -n "${CXXFLAGS:-}" ]]; then
                     ;;
                 '\')
                     _esc=1
-                    _in_tok=1
                     ;;
                 *)
                     _tok+="$_ch"
@@ -89,7 +97,24 @@ if [[ -n "${CXXFLAGS:-}" ]]; then
     fi
 fi
 
-TARGET_TRIPLE="$("$CXX" "${EXTRA_CXXFLAGS[@]}" -dumpmachine 2>/dev/null || "$CXX" -dumpmachine 2>/dev/null || uname -m)"
+OUT_DIR="$SCRIPT_DIR/native"
+OBJ_DIR="$OUT_DIR/obj"
+rm -rf "$OBJ_DIR"
+mkdir -p "$OUT_DIR/include/wirehair" "$OBJ_DIR"
+cp -f "$SRC_ROOT/include/wirehair/wirehair_v3.h" "$OUT_DIR/include/wirehair/wirehair_v3.h"
+
+_dm_err="$OBJ_DIR/dumpmachine.err"
+if ! TARGET_TRIPLE="$("$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -dumpmachine 2>"$_dm_err")"; then
+    echo "error: target triple detection failed ($CXX -dumpmachine); check CXX and CXXFLAGS" >&2
+    cat "$_dm_err" >&2 || true
+    rm -f "$_dm_err"
+    exit 1
+fi
+rm -f "$_dm_err"
+if [[ -z "$TARGET_TRIPLE" ]]; then
+    echo "error: $CXX -dumpmachine returned an empty target triple" >&2
+    exit 1
+fi
 case "$TARGET_TRIPLE" in
     aarch64*|arm64*) ARCH="aarch64" ;;
     x86_64*|amd64*)  ARCH="x86_64" ;;
@@ -97,15 +122,9 @@ case "$TARGET_TRIPLE" in
     *)               ARCH="$(uname -m)" ;;
 esac
 
-OUT_DIR="$SCRIPT_DIR/native"
-OBJ_DIR="$OUT_DIR/obj"
-rm -rf "$OBJ_DIR"
-mkdir -p "$OUT_DIR/include/wirehair" "$OBJ_DIR"
-cp -f "$SRC_ROOT/include/wirehair/wirehair_v3.h" "$OUT_DIR/include/wirehair/wirehair_v3.h"
-
 COMMON_FLAGS=(
     -std=c++20 -O3 -fPIC
-    "${EXTRA_CXXFLAGS[@]}"
+    ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"}
     -fno-exceptions -fno-rtti -fno-lto
     -Wall -Wextra -Wvla -Werror=vla
     -DWIREHAIR_BUILDING=1 -DWIREHAIR_STATIC=1
@@ -114,13 +133,22 @@ COMMON_FLAGS=(
     "-I$SCRIPT_DIR/native_src"
 )
 
+_sanity_err="$OBJ_DIR/sanity_probe.err"
+if ! "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only - <<< 'int wh3_go_sanity = 0;' >/dev/null 2>"$_sanity_err"; then
+    echo "error: C++ compiler/CXXFLAGS sanity probe failed" >&2
+    cat "$_sanity_err" >&2 || true
+    rm -f "$_sanity_err"
+    exit 1
+fi
+rm -f "$_sanity_err"
+
 supports_flags() {
-    "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only "$@" - <<< 'int main(){return 0;}' >/dev/null 2>&1
+    "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only ${@+"$@"} - <<< 'int main(){return 0;}' >/dev/null 2>&1
 }
 
 verifies_arm64_baseline_no_leak() {
     local err_log="$OBJ_DIR/arm64_noleak_probe.err"
-    if "$CXX" "${COMMON_FLAGS[@]}" "$@" -x c++ -fsyntax-only - >/dev/null 2>"$err_log" << 'EOF'
+    if "$CXX" "${COMMON_FLAGS[@]}" ${@+"$@"} -x c++ -fsyntax-only - >/dev/null 2>"$err_log" << 'EOF'
 #if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) || \
     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) || \
     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || \
@@ -131,8 +159,8 @@ verifies_arm64_baseline_no_leak() {
     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC) || \
     defined(__ARM_FEATURE_FP16_FML) || defined(__ARM_FEATURE_QRDMX) || \
     defined(__ARM_FEATURE_JCVT) || defined(__ARM_FEATURE_COMPLEX) || defined(__ARM_FEATURE_FRINT) || \
-    defined(__ARM_FEATURE_MOPS)
-#error "ARMv8.0-A baseline flags leaked optional post-v8.0/Crypto/SVE/SME/LSE/CRC32/RCPC/DotProd/FP16 feature macro"
+    defined(__ARM_FEATURE_MOPS) || defined(__ARM_FEATURE_LS64)
+#error "ARMv8.0-A baseline flags leaked optional post-v8.0/Crypto/SVE/SME/LSE/LS64/CRC32/RCPC/DotProd/FP16 feature macro"
 #endif
 int wh3_go_arm64_base_ok = 0;
 EOF
@@ -147,8 +175,9 @@ EOF
 
 supports_arm64_pmull() {
     local probe_obj="$OBJ_DIR/pmull_probe.o"
+    local err_log="$OBJ_DIR/pmull_probe.err"
     local ok=1
-    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ "$@" -c -o "$probe_obj" - >/dev/null 2>&1 << 'EOF'
+    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ ${@+"$@"} -c -o "$probe_obj" - >/dev/null 2>"$err_log" << 'EOF'
 #include <arm_neon.h>
 #include <cstdint>
 uint64_t wh3_pmull_probe(uint64_t a, uint64_t b) noexcept {
@@ -160,8 +189,10 @@ uint64_t wh3_pmull_probe(uint64_t a, uint64_t b) noexcept {
 EOF
     then
         ok=0
+    else
+        cat "$err_log" >&2 || true
     fi
-    rm -f "$probe_obj"
+    rm -f "$probe_obj" "$err_log"
     return "$ok"
 }
 
@@ -183,9 +214,16 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" || "$ARCH" == i*86 ]]; then
     done
 
     IS_LP64=0
-    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only - <<< 'static_assert(sizeof(void*) == 8, "");' >/dev/null 2>&1; then
+    _ptr_err="$OBJ_DIR/ptr_probe.err"
+    if "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only - <<< 'static_assert(sizeof(void*) == 8, "");' >/dev/null 2>"$_ptr_err"; then
         IS_LP64=1
+    elif ! "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only - <<< 'static_assert(sizeof(void*) == 4, "");' >/dev/null 2>"$_ptr_err"; then
+        echo "error: pointer-size probe failed for $CXX" >&2
+        cat "$_ptr_err" >&2 || true
+        rm -f "$_ptr_err"
+        exit 1
     fi
+    rm -f "$_ptr_err"
     if [[ "$IS_LP64" == "1" && ( "$ARCH" == "x86_64" || "$ARCH" == "amd64" ) ]]; then
         if supports_flags -mssse3 -msse4.1 -mpclmul; then
             CORE_DEFS+=(-DWH3_COMPILED_SSSE3=1)
@@ -243,14 +281,14 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     for pm_flag in -march=armv8-a+simd+aes+nosve+nosha3+nolse \
                    -march=armv8-a+simd+aes+nosve+nosha3 \
                    -march=armv8-a+simd+crypto; do
-        if supports_flags "${PMULL_BASE[@]}" "$pm_flag" && supports_arm64_pmull "${PMULL_BASE[@]}" "$pm_flag"; then
+        if supports_flags ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag" && supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag"; then
             CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
             LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|$pm_flag")
             break
         fi
     done
-    if ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}" ||        ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}"; then
-        echo "error: finalized AArch64 baseline/core flags leaked post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 macros (check CXX and CXXFLAGS)" >&2
+    if ! verifies_arm64_baseline_no_leak ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ||        ! verifies_arm64_baseline_no_leak ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${ARM_CORE_ONLY_FLAGS[@]+"${ARM_CORE_ONLY_FLAGS[@]}"} ${CORE_DEFS[@]+"${CORE_DEFS[@]}"}; then
+        echo "error: finalized AArch64 baseline/core flags leaked post-v8.0/Crypto/SVE/LSE/LS64/CRC32/DotProd/FP16 macros (check CXX and CXXFLAGS)" >&2
         exit 1
     fi
 fi
@@ -262,24 +300,27 @@ compile_bg() {
     local obj="$1"
     shift
     OBJS+=("$obj")
-    "$CXX" "${COMMON_FLAGS[@]}" "$@" -c -o "$obj" &
+    "$CXX" "${COMMON_FLAGS[@]}" ${@+"$@"} -c -o "$obj" &
     PIDS+=($!)
 }
 
 # Core baseline TUs + Go bridge (strict baseline ISA flags, max 10 concurrent compiles <= -j16).
-compile_bg "$OBJ_DIR/wh3_c_api.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_c_api.cpp"
-compile_bg "$OBJ_DIR/wh3_prf.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_prf.cpp"
-compile_bg "$OBJ_DIR/wh3_pencil_solver.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_pencil_solver.cpp"
-compile_bg "$OBJ_DIR/wh3_kernels_scalar.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/kernels/wh3_kernels_scalar.cpp"
-compile_bg "$OBJ_DIR/wh3_go_bridge.o" "${BASELINE_FLAGS[@]}" "$SCRIPT_DIR/native_src/wh3_go_bridge.cpp"
+compile_bg "$OBJ_DIR/wh3_c_api.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${ARM_CORE_ONLY_FLAGS[@]+"${ARM_CORE_ONLY_FLAGS[@]}"} ${CORE_DEFS[@]+"${CORE_DEFS[@]}"} "$SRC_ROOT/codec/v3/wh3_c_api.cpp"
+compile_bg "$OBJ_DIR/wh3_prf.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${ARM_CORE_ONLY_FLAGS[@]+"${ARM_CORE_ONLY_FLAGS[@]}"} ${CORE_DEFS[@]+"${CORE_DEFS[@]}"} "$SRC_ROOT/codec/v3/wh3_prf.cpp"
+compile_bg "$OBJ_DIR/wh3_pencil_solver.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${ARM_CORE_ONLY_FLAGS[@]+"${ARM_CORE_ONLY_FLAGS[@]}"} ${CORE_DEFS[@]+"${CORE_DEFS[@]}"} "$SRC_ROOT/codec/v3/wh3_pencil_solver.cpp"
+compile_bg "$OBJ_DIR/wh3_kernels_scalar.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${ARM_CORE_ONLY_FLAGS[@]+"${ARM_CORE_ONLY_FLAGS[@]}"} ${CORE_DEFS[@]+"${CORE_DEFS[@]}"} "$SRC_ROOT/codec/v3/kernels/wh3_kernels_scalar.cpp"
+compile_bg "$OBJ_DIR/wh3_go_bridge.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} "$SCRIPT_DIR/native_src/wh3_go_bridge.cpp"
 
-for entry in "${LEAF_JOBS[@]}"; do
+for entry in ${LEAF_JOBS[@]+"${LEAF_JOBS[@]}"}; do
     IFS='|' read -r name rel flags <<< "$entry"
-    read -r -a leaf_arr <<< "$flags"
+    leaf_arr=()
+    if [[ -n "$flags" ]]; then
+        read -r -a leaf_arr <<< "$flags"
+    fi
     if [[ "$name" == "neon_pmull" ]]; then
-        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${PMULL_BASE[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
+        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} ${leaf_arr[@]+"${leaf_arr[@]}"} "$SRC_ROOT/codec/v3/$rel"
     else
-        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" "${BASELINE_FLAGS[@]}" "${leaf_arr[@]}" "$SRC_ROOT/codec/v3/$rel"
+        compile_bg "$OBJ_DIR/wh3_isa_${name}.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${leaf_arr[@]+"${leaf_arr[@]}"} "$SRC_ROOT/codec/v3/$rel"
     fi
 done
 

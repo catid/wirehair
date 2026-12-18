@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Iterable, NoReturn, Optional
 
+from ._slot_buffer import _SlotBuffer
 from ._ffi import (
     WIREHAIR_V3_API_VERSION as API_VERSION,
     WIREHAIR_V3_ARENA_ALIGNMENT as ARENA_ALIGNMENT,
@@ -115,14 +116,16 @@ class IsaOverride(IntEnum):
 def _check_nonbool_int(value: int) -> int:
     if isinstance(value, bool):
         raise TypeError("boolean value is not a valid integer parameter")
-    return operator.index(value)
+    idx = operator.index(value)
+    return idx if type(idx) is int else int.__int__(idx)
 
 
 def result_string(code: int) -> str:
     if isinstance(code, bool):
         return "WirehairV3_Unknown"
     try:
-        ival = operator.index(code)
+        idx = operator.index(code)
+        ival = idx if type(idx) is int else int.__int__(idx)
     except TypeError:
         return "WirehairV3_Unknown"
     if ival < int(Result.SUCCESS) or ival > int(Result.NOT_READY):
@@ -1147,129 +1150,48 @@ def _free_decoder_native(
         _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool))
 
 
-class _SlotByteArray(bytearray):
-    """Python-owned staging exporter with exact C-level `ob_exports` tracking, weakref support,
-    and permanent Python-level resize guards (`P1-R4-03`)."""
-
-    __slots__ = ("_initialized", "_revoked", "_resize_lock", "__weakref__")
-
-    def __init__(self, capacity: int) -> None:
-        if getattr(self, "_initialized", False):
-            self._deny_resize()
-        super().__init__(capacity)
-        self._resize_lock = threading.Lock()
-        self._revoked = False
-        self._initialized = True
-
-    @staticmethod
-    def _deny_resize() -> NoReturn:
-        raise BufferError("ReservedSlot staging buffer cannot be resized")
-
-    def clear(self) -> None:
-        self._deny_resize()
-
-    def append(self, item: object) -> None:  # type: ignore[override]
-        self._deny_resize()
-
-    def extend(self, iterable: object) -> None:  # type: ignore[override]
-        self._deny_resize()
-
-    def insert(self, index: object, item: object) -> None:  # type: ignore[override]
-        self._deny_resize()
-
-    def pop(self, index: object = -1) -> int:  # type: ignore[override]
-        self._deny_resize()
-
-    def remove(self, value: object) -> None:  # type: ignore[override]
-        self._deny_resize()
-
-    def __iadd__(self, value: object) -> "_SlotByteArray":  # type: ignore[override]
-        self._deny_resize()
-
-    def __imul__(self, value: object) -> "_SlotByteArray":  # type: ignore[override]
-        self._deny_resize()
-
-    def __delitem__(self, key: object) -> None:  # type: ignore[override]
-        self._deny_resize()
-
-    def __setitem__(self, key: object, value: object) -> None:  # type: ignore[override]
-        with self._resize_lock:
-            if self._revoked:
-                self._deny_resize()
-            if isinstance(key, slice):
-                expected_len = len(range(*key.indices(len(self))))
-                try:
-                    mv = memoryview(value)  # type: ignore[arg-type]
-                except TypeError:
-                    raw = bytes(value)  # type: ignore[arg-type]
-                    if len(raw) != expected_len:
-                        self._deny_resize()
-                    super().__setitem__(key, raw)
-                    return
-                try:
-                    if mv.nbytes != expected_len:
-                        self._deny_resize()
-                    if mv.ndim != 1 or mv.format != "B":
-                        mv_b = mv.cast("B")
-                        try:
-                            super().__setitem__(key, mv_b)
-                        finally:
-                            mv_b.release()
-                    else:
-                        super().__setitem__(key, mv)
-                finally:
-                    mv.release()
-            else:
-                super().__setitem__(key, value)  # type: ignore[arg-type]
-
-    def _revoke_views_atomic(
-        self, mv: memoryview, pin: memoryview
-    ) -> tuple[Optional[memoryview], Optional[memoryview]]:
-        with self._resize_lock:
-            mv.release()
-            pin.release()
-            try:
-                super().clear()
-            except BufferError:
-                new_pin = memoryview(self)
-                new_mv = memoryview(self)
-                return new_mv, new_pin
-            self._revoked = True
-            return None, None
-
-
-def _on_slot_arr_finalized(decoder: "Decoder", slot_id: int) -> None:
+def _on_slot_arr_finalized(
+    decoder: "Decoder", slot_id: int, lease_state: list[bool]
+) -> None:
     """Non-blocking GC finalizer invoked only when an uncommitted ReservedSlot and
     all derived memoryview slices on its staging buffer have been collected."""
+    if lease_state[0]:
+        return
+    lease_state[0] = True
     decoder._on_abandoned_lease_finalized(slot_id)
 
 
 class ReservedSlot(_NonCopyableNativeMixin):
-    """Receive slot reserved from Decoder.reserve_slot() backed by Python-owned staging storage."""
+    """Receive slot reserved from Decoder.reserve_slot() backed by fixed-size revocable staging storage."""
 
     def __init__(self, decoder: "Decoder", slot_id: int, buf_addr: int, capacity: int) -> None:
         self._owner_pid: int = os.getpid()
-        self._slot_lock = threading.Lock()
+        self._slot_lock = threading.RLock()
+        self._op_thread: Optional[int] = None
         self._decoder = decoder
         self._slot_id = slot_id
         self._buf_addr = buf_addr
         self._capacity = capacity
         self._committed = False
-        # P0-R2-01 & P1-R2-06: Use Python-owned `_SlotByteArray` staging storage so:
+        # P0-R2-01, P0-R3-01, P1-R5-01 & P1-R5-02: Back `slot.payload` with a fixed-size,
+        # non-resizable, capability-guarded C-API Py_buffer exporter (`_SlotBuffer`) so:
         # 1) `slot.payload` never aliases native decoder buffers relocated during `try_decode()`,
-        # 2) `bytearray.clear()` atomically enforces `ob_exports == 0` in C under the decoder
-        #    exclusive lock and shrinks the exporter to 0 bytes (closing weakref reacquisition races),
-        # 3) `atexit = False` prevents premature interpreter-shutdown finalization.
-        # P0-R3-01: Hold a private unexposed `self._pin` memoryview export for the entire
-        # slot lifetime so `slot.payload.release(); slot.payload.obj.clear()` (or any resize)
-        # is rejected in C by `bytearray` (`ob_exports >= 1`), preventing short-slice heap over-reads.
-        arr = _SlotByteArray(capacity)
-        pin = memoryview(arr)
-        mv = memoryview(arr)
-        self._arr: Optional[_SlotByteArray] = arr
-        self._pin: Optional[memoryview] = pin
+        # 2) no resize method exists anywhere in C or Python (immune to CPython 3.14 `bytearray.resize()`
+        #    and unbound `bytearray.clear`/`pop` escapes both before and after revocation),
+        # 3) `revoke_and_snapshot()` executes GIL-atomically in C with zero Python locks/callbacks,
+        #    verifying `exports == 0`, snapshotting immutable `bytes`, and permanently revoking,
+        # 4) `atexit = False` prevents premature interpreter-shutdown finalization.
+        token = object()
+        buf = _SlotBuffer(capacity, token)
+        mv = memoryview(buf)
+        lease_state = [False]
+        self._token: Optional[object] = token
+        self._buf: Optional[_SlotBuffer] = buf
         self._mv: Optional[memoryview] = mv
-        self._finalizer = weakref.finalize(arr, _on_slot_arr_finalized, decoder, slot_id)
+        self._lease_state: list[bool] = lease_state
+        self._finalizer = weakref.finalize(
+            buf, _on_slot_arr_finalized, decoder, slot_id, lease_state
+        )
         self._finalizer.atexit = False
 
     @property
@@ -1286,107 +1208,157 @@ class ReservedSlot(_NonCopyableNativeMixin):
     def payload(self) -> memoryview:
         _check_owner_pid(self._owner_pid, "ReservedSlot")
         with self._slot_lock:
-            if self._committed or self._mv is None or self._pin is None:
+            if self._committed or self._mv is None or self._buf is None:
                 raise WirehairError(Result.INVALID_INPUT)
             return self._mv
 
     def commit(self, packet_id: int, data_bytes: int) -> bool:
-        # P1-11 & P0-R3-01: Validate arguments, owner PID, and backing array length before
-        # revoking or mutating slot state so failed commit() calls remain cleanly retryable.
+        # P1-11 & P0-R3-01: Normalize/validate arguments outside `_slot_lock` so reentrant
+        # `__index__()` callbacks cannot self-deadlock and failed commit() calls remain retryable.
         _check_owner_pid(self._owner_pid, "ReservedSlot")
         pid = _check_u32(packet_id)
         dbytes = _check_nonbool_int(data_bytes)
-        with self._slot_lock:
-            if self._committed or self._mv is None or self._pin is None or self._arr is None:
-                raise WirehairError(Result.INVALID_INPUT)
-            if (
-                dbytes < 0
-                or dbytes > self._capacity
-                or dbytes != self._decoder._expected_packet_bytes(pid)
-            ):
-                raise WirehairError(Result.INVALID_SIZE)
-            raw_ptr = self._decoder._enter_exclusive()
-            lease_released = False
-            try:
-                if len(self._arr) != self._capacity:
-                    raise WirehairError(Result.INVALID_SIZE)
-                staged = bytes(self._arr[:dbytes])
-                if len(staged) != dbytes:
-                    raise WirehairError(Result.INVALID_SIZE)
-                restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
-                if restored_pin is not None:
-                    self._pin = restored_pin
-                    self._mv = restored_mv
-                    raise BufferError(
-                        "cannot commit ReservedSlot while derived buffer exports remain open"
-                    )
-                self._finalizer.detach()
-                self._committed = True
-                self._pin = None
-                self._mv = None
-                self._arr = None
-                lease_released = True
-                if dbytes > 0:
-                    ctypes.memmove(self._buf_addr, staged, len(staged))
-                rc = _LIB.wirehair_v3_decoder_commit_slot(
-                    raw_ptr,
-                    self._slot_id,
-                    pid,
-                    dbytes,
-                )
-                if rc == Result.SUCCESS:
-                    return True
-                if rc == Result.NEED_MORE:
-                    return False
-                raise WirehairError(rc)
-            finally:
-                self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
+        # Keep references to revoked/replaced views & exporter until AFTER releasing `_slot_lock`
+        # and decoder locks so user weakref callbacks on `slot.payload` or `slot.payload.obj`
+        # calling `slot.release()` / `slot.commit()` never self-deadlock.
+        old_mv: Optional[memoryview] = None
+        old_buf: Optional[_SlotBuffer] = None
+        me = threading.get_ident()
+        try:
+            with self._slot_lock:
+                if self._op_thread == me:
+                    raise RuntimeError("re-entrant ReservedSlot operation")
+                self._op_thread = me
+                try:
+                    if self._committed or self._mv is None or self._buf is None or self._token is None:
+                        raise WirehairError(Result.INVALID_INPUT)
+                    if (
+                        dbytes < 0
+                        or dbytes > self._capacity
+                        or dbytes != self._decoder._expected_packet_bytes(pid)
+                    ):
+                        raise WirehairError(Result.INVALID_SIZE)
+                    raw_ptr = self._decoder._enter_exclusive()
+                    lease_released = False
+                    try:
+                        if len(self._buf) != self._capacity:
+                            raise WirehairError(Result.INVALID_SIZE)
+                        old_mv = self._mv
+                        old_buf = self._buf
+                        revoked, payload_or_mv = old_buf.revoke_and_snapshot(
+                            self._token, old_mv, dbytes
+                        )
+                        if not revoked:
+                            self._mv = payload_or_mv
+                            raise BufferError(
+                                "cannot commit ReservedSlot while derived buffer exports remain open"
+                            )
+                        # Zero allocations or fallible calls between C revocation and lease retirement (P2-R6-03).
+                        # `_lease_state[0] = True` guarantees exactly-once retirement even if `detach()` hits MemoryError.
+                        self._lease_state[0] = True
+                        self._committed = True
+                        self._mv = None
+                        self._buf = None
+                        self._token = None
+                        lease_released = True
+                        try:
+                            self._finalizer.detach()
+                        except BaseException:
+                            pass
+                        staged: bytes = payload_or_mv
+                        if len(staged) != dbytes:
+                            raise WirehairError(Result.INVALID_SIZE)
+                        if dbytes > 0:
+                            ctypes.memmove(self._buf_addr, staged, len(staged))
+                        rc = _LIB.wirehair_v3_decoder_commit_slot(
+                            raw_ptr,
+                            self._slot_id,
+                            pid,
+                            dbytes,
+                        )
+                        if rc == Result.SUCCESS:
+                            return True
+                        if rc == Result.NEED_MORE:
+                            return False
+                        raise WirehairError(rc)
+                    finally:
+                        self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
+                finally:
+                    self._op_thread = None
+        finally:
+            old_mv = None
+            old_buf = None
 
     def release(self) -> None:
         _check_owner_pid(self._owner_pid, "ReservedSlot")
-        with self._slot_lock:
-            if self._committed or self._mv is None or self._pin is None or self._arr is None:
-                return
-            raw_ptr = self._decoder._try_enter_exclusive_for_release()
-            lease_released = False
-            try:
-                # P0-R2-01 & P0-R3-01: Release private pin + payload view and revoke exporter
-                # atomically AFTER acquiring decoder exclusivity (or under _cond when closing).
-                if raw_ptr is None:
-                    with self._decoder._cond:
-                        restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
-                        if restored_pin is not None:
-                            self._pin = restored_pin
-                            self._mv = restored_mv
-                            raise BufferError(
-                                "cannot release ReservedSlot while derived buffer exports remain open"
+        old_mv: Optional[memoryview] = None
+        old_buf: Optional[_SlotBuffer] = None
+        me = threading.get_ident()
+        try:
+            with self._slot_lock:
+                if self._op_thread == me:
+                    raise RuntimeError("re-entrant ReservedSlot operation")
+                self._op_thread = me
+                try:
+                    if self._committed or self._mv is None or self._buf is None or self._token is None:
+                        return
+                    raw_ptr = self._decoder._try_enter_exclusive_for_release()
+                    lease_released = False
+                    try:
+                        # P0-R2-01, P0-R3-01 & P1-R5-02: Revoke payload view and staging exporter
+                        # GIL-atomically in C AFTER acquiring decoder exclusivity (or under _cond when closing).
+                        old_mv = self._mv
+                        old_buf = self._buf
+                        if raw_ptr is None:
+                            with self._decoder._cond:
+                                revoked, restored_mv = old_buf.revoke_and_snapshot(
+                                    self._token, old_mv, -1
+                                )
+                                if not revoked:
+                                    self._mv = restored_mv
+                                    raise BufferError(
+                                        "cannot release ReservedSlot while derived buffer exports remain open"
+                                    )
+                                self._lease_state[0] = True
+                                self._committed = True
+                                self._mv = None
+                                self._buf = None
+                                self._token = None
+                                lease_released = True
+                                try:
+                                    self._finalizer.detach()
+                                except BaseException:
+                                    pass
+                        else:
+                            revoked, restored_mv = old_buf.revoke_and_snapshot(
+                                self._token, old_mv, -1
                             )
-                        self._finalizer.detach()
-                        self._committed = True
-                        self._pin = None
-                        self._mv = None
-                        self._arr = None
-                        lease_released = True
-                else:
-                    restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
-                    if restored_pin is not None:
-                        self._pin = restored_pin
-                        self._mv = restored_mv
-                        raise BufferError(
-                            "cannot release ReservedSlot while derived buffer exports remain open"
-                        )
-                    self._finalizer.detach()
-                    self._committed = True
-                    self._pin = None
-                    self._mv = None
-                    self._arr = None
-                    lease_released = True
-                    _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, self._slot_id, 0, 0)
-            finally:
-                if raw_ptr is not None:
-                    self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
-                elif lease_released:
-                    self._decoder._release_lease_only()
+                            if not revoked:
+                                self._mv = restored_mv
+                                raise BufferError(
+                                    "cannot release ReservedSlot while derived buffer exports remain open"
+                                )
+                            self._lease_state[0] = True
+                            self._committed = True
+                            self._mv = None
+                            self._buf = None
+                            self._token = None
+                            lease_released = True
+                            try:
+                                self._finalizer.detach()
+                            except BaseException:
+                                pass
+                            _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, self._slot_id, 0, 0)
+                    finally:
+                        if raw_ptr is not None:
+                            self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
+                        elif lease_released:
+                            self._decoder._release_lease_only()
+                finally:
+                    self._op_thread = None
+        finally:
+            old_mv = None
+            old_buf = None
 
     def __enter__(self) -> "ReservedSlot":
         _check_owner_pid(self._owner_pid, "ReservedSlot")

@@ -6,9 +6,12 @@ import gc
 import os
 import pickle
 import struct
+import sys
 import threading
+import time
 import unittest
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import wirehair_v3 as wh3
@@ -770,11 +773,16 @@ class TestWirehairV3(unittest.TestCase):
 
 
     def test_reserved_slot_released_payload_obj_clear_and_ctypes_pin(self) -> None:
-        # P0-R3-01 regression test: releasing `slot.payload` and attempting to shrink/enlarge
-        # `slot.payload.obj` (`arr.clear()`, `del arr[:]`, `arr.pop()`, `arr.extend(...)`) MUST
-        # fail with BufferError due to the private `self._pin` export, never over-reading CPython
-        # heap memory on `slot.commit()`, and active `ctypes.from_buffer` exports must also block
-        # `commit()`/`release()` cleanly while keeping the slot retryable.
+        # P0-R3-01, P1-R5-01, P1-R5-02 & P2-R5-01 regression test:
+        # Backing `slot.payload` with a fixed-size C-API `_SlotBuffer` guarantees:
+        # 1) NO resize path exists anywhere (neither `arr.clear/resize/...` nor unbound
+        #    `bytearray.clear(arr)` / `bytearray.pop(arr)` / CPython 3.14 `bytearray.resize(arr, N)`),
+        # 2) forging `arr.revoke_and_snapshot(object(), ...)` fails with PermissionError,
+        # 3) active `ctypes.from_buffer` and sliced `memoryview` exports block `commit()`/`release()`
+        #    GIL-atomically while keeping the slot 100% retryable under concurrent thread hammering,
+        # 4) integer RHS (`mv[:] = s`) raises TypeError instead of zero-filling,
+        # 5) reentrant callbacks (`__index__`, PEP-688 `__buffer__`, generator RHS) calling
+        #    `slot.release()` never deadlock.
         k = 8
         s = 1408
         msg = make_payload(k * s, 90301)
@@ -785,24 +793,56 @@ class TestWirehairV3(unittest.TestCase):
             pkt0 = enc.emit_packet(0)
             mv[:s] = pkt0
             arr = mv.obj
+            self.assertNotIsInstance(arr, bytearray)
+
+            # P2-R5-01: Integer RHS on slot.payload must raise TypeError (never zero-fill).
+            with self.assertRaises(TypeError):
+                mv[:] = s  # type: ignore[assignment]
+
+            # Forged revocation token must fail closed with PermissionError.
+            with self.assertRaises(PermissionError):
+                arr.revoke_and_snapshot(object(), mv, -1)
+
             mv.release()
 
             def check_all_resizes_blocked(target_arr) -> None:
-                for resize_attempt in (
+                self.assertNotIsInstance(target_arr, bytearray)
+                # Unbound bytearray C-level mutators (incl. CPython 3.14 bytearray.resize) must fail with TypeError.
+                unbound_ba = [
+                    lambda: bytearray.clear(target_arr),  # type: ignore[arg-type]
+                    lambda: bytearray.pop(target_arr),  # type: ignore[arg-type]
+                    lambda: bytearray.extend(target_arr, b"X"),  # type: ignore[arg-type]
+                ]
+                if hasattr(bytearray, "resize"):
+                    unbound_ba.append(
+                        lambda: bytearray.resize(target_arr, 16)  # type: ignore[attr-defined]
+                    )
+                for fn in unbound_ba:
+                    with self.assertRaises(TypeError):
+                        fn()
+                # Direct resize/subscripting/re-init attempts must never mutate size.
+                for fn in (
                     lambda: target_arr.clear(),
-                    lambda: target_arr.__delitem__(slice(None)),
+                    lambda: target_arr.resize(16),
                     lambda: target_arr.pop(),
                     lambda: target_arr.append(1),
                     lambda: target_arr.insert(0, 1),
                     lambda: target_arr.extend(b"X"),
+                    lambda: target_arr.remove(0),
+                ):
+                    with self.assertRaises(AttributeError):
+                        fn()
+                for fn in (
+                    lambda: target_arr.__delitem__(slice(None)),
                     lambda: target_arr.__iadd__(b"X"),
                     lambda: target_arr.__imul__(2),
                     lambda: target_arr.__setitem__(slice(None), b"short"),
-                    lambda: target_arr.__setitem__(slice(None), [1, 2]),
-                    lambda: target_arr.__init__(4),
+                    lambda: target_arr.__setitem__(slice(None), s),
                 ):
-                    with self.assertRaises(BufferError):
-                        resize_attempt()
+                    with self.assertRaises((AttributeError, TypeError)):
+                        fn()
+                with self.assertRaises(BufferError):
+                    target_arr.__init__(4)
 
             check_all_resizes_blocked(arr)
             self.assertEqual(len(arr), s)
@@ -820,27 +860,42 @@ class TestWirehairV3(unittest.TestCase):
             check_all_resizes_blocked(arr)
             self.assertEqual(len(arr), s)
 
-            # P1-R4-03 concurrency test: hammer resize methods on background threads during failed & successful revocation!
+            # P1-R4-03 & P1-R5-02 concurrency test: hammer unbound bytearray mutators + buffer exports
+            # from background threads during failed & successful revocation!
             stop_hammer = threading.Event()
             hammer_unexpected: list[BaseException] = []
 
             def resize_hammer() -> None:
+                has_ba_resize = hasattr(bytearray, "resize")
                 while not stop_hammer.is_set():
-                    for fn in (
-                        lambda: arr.clear(),
-                        lambda: arr.extend(b"Z"),
-                        lambda: arr.__iadd__(b"Z"),
-                        lambda: arr.__setitem__(slice(None), b""),
-                    ):
+                    try:
+                        bytearray.clear(arr)  # type: ignore[arg-type]
+                        hammer_unexpected.append(AssertionError("bytearray.clear succeeded!"))
+                        return
+                    except TypeError:
+                        pass
+                    try:
+                        bytearray.pop(arr)  # type: ignore[arg-type]
+                        hammer_unexpected.append(AssertionError("bytearray.pop succeeded!"))
+                        return
+                    except TypeError:
+                        pass
+                    if has_ba_resize:
                         try:
-                            fn()
-                            hammer_unexpected.append(AssertionError("resize succeeded!"))
+                            bytearray.resize(arr, 16)  # type: ignore[attr-defined]
+                            hammer_unexpected.append(AssertionError("bytearray.resize succeeded!"))
                             return
-                        except BufferError:
+                        except TypeError:
                             pass
-                        except BaseException as exc:
-                            hammer_unexpected.append(exc)
-                            return
+                    try:
+                        arr.__init__(4)
+                        hammer_unexpected.append(AssertionError("arr.__init__ succeeded!"))
+                        return
+                    except BufferError:
+                        pass
+                    except BaseException as exc:
+                        hammer_unexpected.append(exc)
+                        return
 
             hammers = [threading.Thread(target=resize_hammer) for _ in range(3)]
             for th in hammers:
@@ -854,12 +909,180 @@ class TestWirehairV3(unittest.TestCase):
                 gc.collect()
                 self.assertFalse(slot0.commit(0, s))
                 self.assertEqual(len(arr), 0)
+                with self.assertRaises(BufferError):
+                    memoryview(arr)
+                with self.assertRaises(BufferError):
+                    (ctypes.c_uint8 * 1).from_buffer(arr)
                 check_all_resizes_blocked(arr)
             finally:
                 stop_hammer.set()
                 for th in hammers:
                     th.join(timeout=5.0)
             self.assertEqual(hammer_unexpected, [])
+
+            # Concurrent memoryview(arr) acquire/release contention during slot.release() revocation:
+            slot_mv = dec.reserve_slot()
+            mv_arr = slot_mv.payload.obj
+            stop_mv_race = threading.Event()
+            mv_race_errs: list[BaseException] = []
+
+            def mv_contender() -> None:
+                while not stop_mv_race.is_set():
+                    try:
+                        tmp = memoryview(mv_arr)
+                        tmp.release()
+                    except BufferError:
+                        return
+                    except BaseException as exc:
+                        mv_race_errs.append(exc)
+                        return
+
+            contender = threading.Thread(target=mv_contender)
+            contender.start()
+            try:
+                released_ok = False
+                for _ in range(200):
+                    try:
+                        slot_mv.release()
+                        released_ok = True
+                        break
+                    except BufferError:
+                        time.sleep(0.001)
+                self.assertTrue(released_ok, "slot_mv.release failed to complete under contention")
+                self.assertEqual(len(mv_arr), 0)
+            finally:
+                stop_mv_race.set()
+                contender.join(timeout=5.0)
+            self.assertEqual(mv_race_errs, [])
+
+            # P1-R5-01 reentrancy regression test (zero self-deadlock on generator / __index__ / __buffer__):
+            slot_re = dec.reserve_slot()
+            re_mv = slot_re.payload
+            re_arr = re_mv.obj
+
+            def evil_gen():
+                slot_re.release()
+                yield 1
+
+            with self.assertRaises(TypeError):
+                re_mv[:] = evil_gen()  # type: ignore[assignment]
+            with self.assertRaises(TypeError):
+                re_arr[:] = evil_gen()  # type: ignore[index]
+
+            class EvilIndex:
+                def __index__(self) -> int:
+                    slot_re.release()
+                    return 0
+
+            with self.assertRaises(ValueError):
+                re_mv[EvilIndex()] = 0x42
+            self.assertEqual(len(re_arr), 0)
+
+            # Reentrant __index__ calling slot.release() during slot.commit() must not deadlock.
+            slot_re2 = dec.reserve_slot()
+            class EvilCommitBytes:
+                def __index__(self) -> int:
+                    slot_re2.release()
+                    return s
+
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot_re2.commit(0, EvilCommitBytes())  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+
+            # PEP-688 __buffer__ reentrancy (Python >= 3.12): releasing slot inside __buffer__ must not deadlock.
+            if sys.version_info >= (3, 12):
+                slot_re3 = dec.reserve_slot()
+                re3_mv = slot_re3.payload
+                class EvilBuf:
+                    def __buffer__(self, flags: int) -> memoryview:
+                        slot_re3.release()
+                        return memoryview(b"A" * s)
+
+                with self.assertRaises(ValueError):
+                    re3_mv[:] = EvilBuf()  # type: ignore[assignment]
+                with self.assertRaises(ValueError):
+                    _ = re3_mv.obj
+
+            # GC-threshold=1 regression: __del__ running during revocation must never re-export a freed buffer.
+            slot_gc = dec.reserve_slot()
+            gc_arr = slot_gc.payload.obj
+            gc_saw: list[str] = []
+
+            class GcProbe:
+                def __del__(self) -> None:
+                    try:
+                        v = memoryview(gc_arr)
+                        v.release()
+                        gc_saw.append("live")
+                    except BufferError:
+                        gc_saw.append("revoked")
+
+            old_thresh = gc.get_threshold()
+            gc.set_threshold(1, 1, 1)
+            try:
+                cyc = [GcProbe()]
+                cyc.append(cyc)
+                del cyc
+                slot_gc.release()
+                gc.collect()
+            finally:
+                gc.set_threshold(*old_thresh)
+            self.assertEqual(len(gc_arr), 0)
+            with self.assertRaises(BufferError):
+                memoryview(gc_arr)
+
+            # Weakref callback reentrancy regression: callbacks on `slot.payload` and `slot.payload.obj`
+            # invoking `slot.release()` during commit/release must run outside all locks with zero deadlock.
+            import typing
+            self.assertIsNotNone(typing.get_type_hints(wh3.ReservedSlot.__copy__))
+            for via_exporter in (False, True):
+                for mode in ("release", "commit"):
+                    sl_wr = dec.reserve_slot()
+                    wr_fired: list[bool] = []
+                    target_obj = sl_wr.payload.obj if via_exporter else sl_wr.payload
+                    wr_ref = weakref.ref(target_obj, lambda _r, _s=sl_wr, _f=wr_fired: (_f.append(True), _s.release()))
+                    del target_obj
+                    if mode == "release":
+                        sl_wr.release()
+                    else:
+                        sl_wr.payload[:s] = enc.emit_packet(0)
+                        sl_wr.commit(0, s)
+                    gc.collect()
+                    self.assertTrue(wr_fired and wr_ref() is None)
+            # Also verify post-close release weakref callback triggers outside all locks with zero deadlock.
+            for via_exporter in (False, True):
+                dec_cl = wh3.Decoder(desc)
+                sl_cl = dec_cl.reserve_slot()
+                wr_fired_cl: list[bool] = []
+                target_cl = sl_cl.payload.obj if via_exporter else sl_cl.payload
+                wr_cl = weakref.ref(target_cl, lambda _r, _s=sl_cl, _f=wr_fired_cl: (_f.append(True), _s.release()))
+                del target_cl
+                dec_cl.close()
+                sl_cl.release()
+                gc.collect()
+                self.assertTrue(wr_fired_cl and wr_cl() is None and dec_cl._freed)
+
+            # P2-R6-03 fault-injection regression: MemoryError in finalizer.detach() must never strand a lease.
+            for fault_mode in ("commit", "release", "closed_release"):
+                dec_fi = wh3.Decoder(desc)
+                sl_fi = dec_fi.reserve_slot()
+                class FailingFinalizer:
+                    def detach(self) -> None:
+                        raise MemoryError("injected detach OOM")
+                sl_fi._finalizer = FailingFinalizer()  # type: ignore[assignment]
+                if fault_mode == "commit":
+                    sl_fi.payload[:s] = enc.emit_packet(0)
+                    self.assertFalse(sl_fi.commit(0, s))
+                    dec_fi.close()
+                elif fault_mode == "release":
+                    sl_fi.release()
+                    dec_fi.close()
+                else:
+                    dec_fi.close()
+                    sl_fi.release()
+                gc.collect()
+                self.assertEqual(dec_fi._storage_leases, 0)
+                self.assertTrue(dec_fi._freed)
 
             for pid in range(1, k):
                 done = dec.push_packet(pid, enc.emit_packet(pid))
