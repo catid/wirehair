@@ -4066,6 +4066,79 @@ void test_zero_copy_slot_backup_and_aliasing() {
         }
     }
 
+    // P1-S8-01 Regression: Post-decode `recover_block` / `recover` on held reserved systematic slots
+    // (both missing-recovered slot 255 and displaced-extra-backed slot 254 at K=256, S=1408, E=32)
+    // MUST NEVER read Phase-4-reclaimed `exec_ws` metadata (`slot_rx_pos` / `rx_ids` / `rx_slots`)!
+    {
+        constexpr uint32_t KP = 256u, SP = 1408u, EP = 32u;
+        const uint64_t mbp = static_cast<uint64_t>(KP) * SP;
+        WirehairV3Descriptor dp{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&dp, 0ULL, mbp, SP, 0x580101u) == WirehairV3_Success);
+        WirehairV3Requirements erp{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&dp, nullptr, &erp) == WirehairV3_Success);
+        AlignedBuf msgp(static_cast<size_t>(mbp)), eap(erp.arena_bytes), extp(static_cast<size_t>(mbp)),
+                   pktp(SP), blkp(SP), outp(static_cast<size_t>(mbp));
+        fill_pattern(msgp.ptr, msgp.len, 0x580101ULL);
+        std::memset(extp.ptr, 0xCC, extp.len);
+
+        WirehairV3Encoder* encp = nullptr;
+        WH3_REQUIRE(wirehair_v3_encoder_init(&dp, msgp.ptr, nullptr, eap.ptr, eap.len, &encp) == WirehairV3_Success);
+
+        WirehairV3DecoderOptions dop{};
+        dop.struct_bytes = sizeof(dop); dop.options_version = WIREHAIR_V3_API_VERSION;
+        dop.max_extra_repairs = EP;
+        dop.external_output_buf = extp.ptr; dop.external_output_bytes = mbp;
+        WirehairV3Requirements drp{};
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&dp, &dop, &drp) == WirehairV3_Success);
+        AlignedBuf dap(drp.arena_bytes);
+        std::memset(dap.ptr, 0xCC, dap.len);
+        WirehairV3Decoder* decp = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_init(&dp, &dop, dap.ptr, dap.len, &decp) == WirehairV3_Success);
+
+        // Drain extra slots first so two subsequent reserves grab systematic slots 255 (kept missing) and 254 (displaced into extra)
+        uint32_t slex_p[EP]{}, sl_255 = 0u, sl_254 = 0u, capp = 0u;
+        void *ptmp_p = nullptr, *p_255 = nullptr, *p_254 = nullptr;
+        for (uint32_t i = 0u; i < EP; ++i) {
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(decp, &slex_p[i], &ptmp_p, &capp) == WirehairV3_Success);
+        }
+        WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(decp, &sl_255, &p_255, &capp) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(decp, &sl_254, &p_254, &capp) == WirehairV3_Success);
+        WH3_REQUIRE(sl_255 == 255u && sl_254 == 254u);
+        for (uint32_t i = 0u; i < EP; ++i) {
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(decp, slex_p[i], KP + 900u, SP - 1u) == WirehairV3_InvalidSize);
+        }
+
+        // Push systematic 0..254 (packet 254 lands displaced in extra_blocks; packet 255 is lost!) + repairs until solved
+        uint32_t plen_p = 0u;
+        for (uint32_t id = 0u; id <= 254u; ++id) {
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(encp, id, pktp.ptr, SP, &plen_p) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_push_packet(decp, id, pktp.ptr, plen_p) == WirehairV3_NeedMore);
+        }
+        bool solved_p = false;
+        for (uint32_t id = KP; id < KP + EP; ++id) {
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(encp, id, pktp.ptr, SP, &plen_p) == WirehairV3_Success);
+            const WirehairV3Result pr = wirehair_v3_decoder_push_packet(decp, id, pktp.ptr, plen_p);
+            if (pr == WirehairV3_Success) { solved_p = true; break; }
+            WH3_REQUIRE(pr == WirehairV3_NeedMore);
+        }
+        WH3_REQUIRE(solved_p);
+
+        // Explicitly poison 100% of Phase-4 `exec_ws` with adversarial indices (0x00, 0xFF, and forged 16/32-bit words)
+        // to prove post-decode `recover_block` and `recover` read ZERO bytes from `exec_ws`!
+        auto* raw_dec = reinterpret_cast<wirehair::v3::Wh3DecoderBase*>(decp);
+        for (uint8_t pat : {uint8_t{0x00u}, uint8_t{0xFFu}, uint8_t{0x01u}}) {
+            std::memset(raw_dec->exec_ws, pat, raw_dec->exec_ws_bytes);
+            uint32_t blen_p = 0u;
+            uint64_t rbytes_p = 0ULL;
+            WH3_REQUIRE(wirehair_v3_decoder_recover_block(decp, 255u, blkp.ptr, SP, &blen_p) == WirehairV3_Success);
+            WH3_REQUIRE(blen_p == SP && std::memcmp(blkp.ptr, msgp.ptr + 255ULL * SP, SP) == 0);
+            WH3_REQUIRE(wirehair_v3_decoder_recover_block(decp, 254u, blkp.ptr, SP, &blen_p) == WirehairV3_Success);
+            WH3_REQUIRE(blen_p == SP && std::memcmp(blkp.ptr, msgp.ptr + 254ULL * SP, SP) == 0);
+            WH3_REQUIRE(wirehair_v3_decoder_recover(decp, outp.ptr, mbp, &rbytes_p) == WirehairV3_Success);
+            WH3_REQUIRE(rbytes_p == mbp && std::memcmp(outp.ptr, msgp.ptr, msgp.len) == 0);
+        }
+    }
+
     // Output / length pointer aliasing vs borrowed_msg & output_blocks (0 mutation on rejection!)
     {
         constexpr uint32_t K = 16u, S = 64u;

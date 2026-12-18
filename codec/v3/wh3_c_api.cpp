@@ -68,16 +68,6 @@ inline uint32_t find_displaced_sys_rx_pos(const Wh3DecoderBase* dec, uint32_t sy
 
 inline const uint8_t* get_decoded_sys_block_ptr(const Wh3DecoderBase* dec, uint32_t sys_id) noexcept {
     if (dec->get_slot_state(sys_id) == 1u) {
-        const uint32_t hint = dec->get_slot_rx_pos(sys_id);
-        if (hint < dec->committed_count && dec->rx_ids[hint] == sys_id) {
-            const uint32_t slot = dec->get_rx_slot(hint);
-            if (slot >= dec->K && slot < dec->K + dec->max_extra_repairs) {
-                const uint32_t e = slot - dec->K;
-                if (dec->extra_pkt_ids[e] == sys_id && dec->get_slot_state(slot) == 2u) {
-                    return dec->extra_blocks + static_cast<size_t>(e) * dec->block_bytes;
-                }
-            }
-        }
         for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
             if (dec->extra_pkt_ids[e] == sys_id && dec->get_slot_state(dec->K + e) == 2u) {
                 return dec->extra_blocks + static_cast<size_t>(e) * dec->block_bytes;

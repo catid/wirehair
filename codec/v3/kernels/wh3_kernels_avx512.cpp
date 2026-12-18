@@ -2135,19 +2135,19 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     const uint8_t* tag_coords_3 = plan.tag_coords_3;
 
     if (plan.has_piv4_tape() && strip_len == 64u && reidx) {
-        uint8_t* __restrict__ const ds = d_stripe;
-        uint8_t* __restrict__ const rb0 = b0;
-        uint8_t* __restrict__ const rb1 = b1;
-        uint8_t* __restrict__ const rb2 = b2;
-        const uint32_t* __restrict__ const runs = plan.piv_run_lens;
+        uint8_t* WH3_RESTRICT const ds = d_stripe;
+        uint8_t* WH3_RESTRICT const rb0 = b0;
+        uint8_t* WH3_RESTRICT const rb1 = b1;
+        uint8_t* WH3_RESTRICT const rb2 = b2;
+        const uint32_t* WH3_RESTRICT const runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
-        const ColIdx* __restrict__ const O = plan.O;
-        const uint32_t* __restrict__ const pre_offsets = plan.pre_offsets;
-        const ColIdx* __restrict__ const pre_cols = plan.pre_cols;
+        const ColIdx* WH3_RESTRICT const O = plan.O;
+        const uint32_t* WH3_RESTRICT const pre_offsets = plan.pre_offsets;
+        const ColIdx* WH3_RESTRICT const pre_cols = plan.pre_cols;
 
         auto run_fast_piv4 = [&](auto next4_fn) noexcept {
             if (buckets_opt != nullptr) {
-                const uint8_t* __restrict__ tc_ptr = tag_coords_3;
+                const uint8_t* WH3_RESTRICT tc_ptr = tag_coords_3;
                 uint32_t step = 0u;
                 for (uint32_t run = 0u; run < num_runs; ++run) {
                     const uint32_t end_step = step + runs[run];
@@ -2290,15 +2290,15 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         if constexpr (sizeof(ColIdx) == 4u) {
             if (plan.piv4_lo16 != nullptr) {
                 if (plan.piv4_hi4 == nullptr) {
-                    const uint16_t* __restrict__ p4_lo = plan.piv4_lo16;
+                    const uint16_t* WH3_RESTRICT p4_lo = plan.piv4_lo16;
                     run_fast_piv4([&](uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
                         c0 = p4_lo[0]; c1 = p4_lo[1]; c2 = p4_lo[2]; c3 = p4_lo[3];
                         p4_lo += 4u;
                     });
                     return;
                 }
-                const uint16_t* __restrict__ p4_lo = plan.piv4_lo16;
-                const uint8_t*  __restrict__ p4_hi = plan.piv4_hi4;
+                const uint16_t* WH3_RESTRICT p4_lo = plan.piv4_lo16;
+                const uint8_t*  WH3_RESTRICT p4_hi = plan.piv4_hi4;
                 run_fast_piv4([&](uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
                     const uint32_t h = *p4_hi++;
                     c0 = p4_lo[0]; c1 = p4_lo[1]; c2 = p4_lo[2]; c3 = p4_lo[3];
@@ -2313,7 +2313,7 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                 return;
             }
         }
-        const ColIdx* __restrict__ p4_raw = plan.piv4_cols;
+        const ColIdx* WH3_RESTRICT p4_raw = plan.piv4_cols;
         run_fast_piv4([&](uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
             c0 = p4_raw[0]; c1 = p4_raw[1]; c2 = p4_raw[2]; c3 = p4_raw[3];
             p4_raw += 4u;
