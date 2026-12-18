@@ -17,6 +17,14 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(_MSC_VER)
+#define WH3_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define WH3_RESTRICT __restrict__
+#else
+#define WH3_RESTRICT
+#endif
+
 namespace wirehair {
 namespace v3 {
 
