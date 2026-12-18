@@ -519,7 +519,7 @@ def plot_chart1_1t_vs_v1_v2(
     ax_e.set_title("Single-Core Cold Encode (One-Shot)", pad=10, color=SLATE)
     ax_e.legend(loc="upper right", fontsize=9.0)
 
-    enc_offsets = {0: (0, 9), 1: (0, 9), 2: (4, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
+    enc_offsets = {0: (-6, 10), 1: (0, 9), 2: (4, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
     for i, off in enc_offsets.items():
         if i < len(ks):
             ax_e.annotate(
@@ -547,7 +547,7 @@ def plot_chart1_1t_vs_v1_v2(
     ax_d.set_title(f"Single-Core Full Decode ({loss_pct}% Systematic Loss)", pad=10, color=SLATE)
     ax_d.legend(loc="upper right", fontsize=9.0)
 
-    dec_offsets = {0: (0, 9), 2: (0, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
+    dec_offsets = {0: (-6, 10), 1: (0, 9), 2: (4, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
     for i, off in dec_offsets.items():
         if i < len(ks):
             ax_d.annotate(
