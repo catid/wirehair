@@ -2901,6 +2901,47 @@ static GF256_SSSE3_TARGET int gf256_muladd_multi_mem_ssse3(
 
 #endif
 
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON)
+// Byte pointers permit arbitrary packet alignment. The non-accumulating
+// variant also supports exact in-place multiplication. Four independent
+// lookup pairs can issue before the first result is needed.
+template<bool Add>
+static GF256_FORCE_INLINE int gf256_mul_neon(
+    uint8_t* dst, const uint8_t* src, uint8_t y, int bytes)
+{
+    const uint8x16_t lo = GF256Ctx.MM128.TABLE_LO_Y[y];
+    const uint8x16_t hi = GF256Ctx.MM128.TABLE_HI_Y[y];
+    const uint8x16_t mask = vdupq_n_u8(15);
+    const auto product = [&](uint8x16_t v) {
+        return veorq_u8(vqtbl1q_u8(lo, vandq_u8(v, mask)),
+                        vqtbl1q_u8(hi, vshrq_n_u8(v, 4)));
+    };
+    int i = 0;
+    for (; i <= bytes - 64; i += 64) {
+        uint8x16_t a = product(vld1q_u8(src + i));
+        uint8x16_t b = product(vld1q_u8(src + i + 16));
+        uint8x16_t c = product(vld1q_u8(src + i + 32));
+        uint8x16_t d = product(vld1q_u8(src + i + 48));
+        if (Add) {
+            a = veorq_u8(a, vld1q_u8(dst + i));
+            b = veorq_u8(b, vld1q_u8(dst + i + 16));
+            c = veorq_u8(c, vld1q_u8(dst + i + 32));
+            d = veorq_u8(d, vld1q_u8(dst + i + 48));
+        }
+        vst1q_u8(dst + i, a);
+        vst1q_u8(dst + i + 16, b);
+        vst1q_u8(dst + i + 32, c);
+        vst1q_u8(dst + i + 48, d);
+    }
+    for (; i <= bytes - 16; i += 16) {
+        uint8x16_t v = product(vld1q_u8(src + i));
+        if (Add) v = veorq_u8(v, vld1q_u8(dst + i));
+        vst1q_u8(dst + i, v);
+    }
+    return i;
+}
+#endif
+
 // vz == vx (in-place) is supported: no restrict qualifiers here.
 extern "C" void gf256_mul_mem(void * vz, const void * vx, uint8_t y, int bytes)
 {
@@ -2923,37 +2964,21 @@ extern "C" void gf256_mul_mem(void * vz, const void * vx, uint8_t y, int bytes)
     // vz == vx contract.  In particular, do not add restrict to these
     // derived source/destination pointers: they are simultaneously live in
     // the supported in-place case.
+#if defined(GF256_TARGET_MOBILE)
+    uint8_t * z1 = reinterpret_cast<uint8_t*>(vz);
+    const uint8_t * x1 = reinterpret_cast<const uint8_t*>(vx);
+# if defined(GF256_TRY_NEON)
+    if (bytes >= 16 && CpuHasNeon) {
+        const int done = gf256_mul_neon<false>(z1, x1, y, bytes);
+        z1 += done;
+        x1 += done;
+        bytes -= done;
+    }
+# endif
+#else
     GF256_M128 * z16 = reinterpret_cast<GF256_M128 *>(vz);
     const GF256_M128 * x16 = reinterpret_cast<const GF256_M128 *>(vx);
 
-#if defined(GF256_TARGET_MOBILE)
-#if defined(GF256_TRY_NEON)
-    if (bytes >= 16 && CpuHasNeon)
-    {
-        // Partial product tables; see above
-        const GF256_M128 table_lo_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
-        const GF256_M128 table_hi_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
-
-        // clr_mask = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
-        const GF256_M128 clr_mask = vdupq_n_u8(0x0f);
-
-        // Handle multiples of 16 bytes
-        do
-        {
-            // See above comments for details
-            GF256_M128 x0 = vld1q_u8((uint8_t*)x16);
-            GF256_M128 l0 = vandq_u8(x0, clr_mask);
-            x0 = vshrq_n_u8(x0, 4);
-            GF256_M128 h0 = vandq_u8(x0, clr_mask);
-            l0 = vqtbl1q_u8(table_lo_y, l0);
-            h0 = vqtbl1q_u8(table_hi_y, h0);
-            vst1q_u8((uint8_t*)z16, veorq_u8(l0, h0));
-
-            bytes -= 16, ++x16, ++z16;
-        } while (bytes >= 16);
-    }
-#endif
-#else
 # if defined(GF256_TRY_GFNI)
     // Ablation S1: one vgf2p8affineqb multiplies 64 bytes by the constant y under poly 0x14D.
     if (CpuHasGFNI && bytes >= 64)
@@ -3032,10 +3057,9 @@ extern "C" void gf256_mul_mem(void * vz, const void * vx, uint8_t y, int bytes)
         x16 += vector_bytes / 16;
     }
 # endif // GF256_TRY_SSSE3 || GF256_TRY_TARGET_SSSE3
-#endif
-
     uint8_t * z1 = reinterpret_cast<uint8_t*>(z16);
     const uint8_t * x1 = reinterpret_cast<const uint8_t*>(x16);
+#endif // GF256_TARGET_MOBILE
     const uint8_t * GF256_RESTRICT table = GF256Ctx.GF256_MUL_TABLE + ((unsigned)y << 8);
 
     // Handle blocks of 8 bytes
@@ -3115,40 +3139,21 @@ extern "C" void gf256_muladd_mem(void * GF256_RESTRICT vz, uint8_t y,
     }
     WH_BUMP(4, bytes);
 
+#if defined(GF256_TARGET_MOBILE)
+    uint8_t * GF256_RESTRICT z1 = reinterpret_cast<uint8_t*>(vz);
+    const uint8_t * GF256_RESTRICT x1 = reinterpret_cast<const uint8_t*>(vx);
+# if defined(GF256_TRY_NEON)
+    if (bytes >= 16 && CpuHasNeon) {
+        const int done = gf256_mul_neon<true>(z1, x1, y, bytes);
+        z1 += done;
+        x1 += done;
+        bytes -= done;
+    }
+# endif
+#else
     GF256_M128 * GF256_RESTRICT z16 = reinterpret_cast<GF256_M128 *>(vz);
     const GF256_M128 * GF256_RESTRICT x16 = reinterpret_cast<const GF256_M128 *>(vx);
 
-#if defined(GF256_TARGET_MOBILE)
-#if defined(GF256_TRY_NEON)
-    if (bytes >= 16 && CpuHasNeon)
-    {
-        // Partial product tables; see above
-        const GF256_M128 table_lo_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
-        const GF256_M128 table_hi_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
-
-        // clr_mask = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
-        const GF256_M128 clr_mask = vdupq_n_u8(0x0f);
-
-        // Handle multiples of 16 bytes
-        do
-        {
-            // See above comments for details
-            GF256_M128 x0 = vld1q_u8((uint8_t*)x16);
-            GF256_M128 l0 = vandq_u8(x0, clr_mask);
-
-            // x0 = vshrq_n_u8(x0, 4);
-            x0 = (GF256_M128)vshrq_n_u64( (uint64x2_t)x0, 4);
-            GF256_M128 h0 = vandq_u8(x0, clr_mask);
-            l0 = vqtbl1q_u8(table_lo_y, l0);
-            h0 = vqtbl1q_u8(table_hi_y, h0);
-            const GF256_M128 p0 = veorq_u8(l0, h0);
-            const GF256_M128 z0 = vld1q_u8((uint8_t*)z16);
-            vst1q_u8((uint8_t*)z16, veorq_u8(p0, z0));
-            bytes -= 16, ++x16, ++z16;
-        } while (bytes >= 16);
-    }
-#endif
-#else // GF256_TARGET_MOBILE
 # if defined(GF256_TRY_GFNI)
     // Ablation S1: z[] += x[] * y, 64 bytes per vgf2p8affineqb under poly 0x14D.
     if (CpuHasGFNI && bytes >= 64)
@@ -3269,10 +3274,9 @@ extern "C" void gf256_muladd_mem(void * GF256_RESTRICT vz, uint8_t y,
         x16 += vector_bytes / 16;
     }
 # endif // GF256_TRY_SSSE3 || GF256_TRY_TARGET_SSSE3
-#endif // GF256_TARGET_MOBILE
-
     uint8_t * GF256_RESTRICT z1 = reinterpret_cast<uint8_t*>(z16);
     const uint8_t * GF256_RESTRICT x1 = reinterpret_cast<const uint8_t*>(x16);
+#endif // GF256_TARGET_MOBILE
     const uint8_t * GF256_RESTRICT table = GF256Ctx.GF256_MUL_TABLE + ((unsigned)y << 8);
 
     // Handle blocks of 8 bytes
@@ -3397,8 +3401,7 @@ extern "C" void gf256_muladd_multi_mem(
             {
                 GF256_M128 input = vld1q_u8(x + vector_offset);
                 const GF256_M128 low = vandq_u8(input, clear_low);
-                input = (GF256_M128)vshrq_n_u64((uint64x2_t)input, 4);
-                const GF256_M128 high = vandq_u8(input, clear_low);
+                const GF256_M128 high = vshrq_n_u8(input, 4);
                 for (int local = 0; local < group_count; ++local)
                 {
                     if (scales[base + local] == 0u) {
