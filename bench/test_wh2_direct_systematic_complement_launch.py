@@ -731,6 +731,13 @@ class FakeBackend:
         return True
 
 
+# Bind only tests that create real scratch files to the local owner.
+def scratch_owner(test):
+    return mock.patch.multiple(
+        subject, CAMPAIGN_UID=os.getuid(), CAMPAIGN_GID=os.getgid(),
+    )(test)
+
+
 class ParserTests(unittest.TestCase):
     def test_all_tracked_git_index_flags_must_be_normal(self):
         subject.require_normal_git_index_flags(b"H CMakeLists.txt\nH src/a.cpp\n")
@@ -741,6 +748,7 @@ class ParserTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(subject.LaunchError):
                 subject.require_normal_git_index_flags(raw)
 
+    @scratch_owner
     def test_static_git_gate_hashes_every_tracked_blob_despite_clean_stat_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
@@ -1009,6 +1017,7 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(subject.LaunchError):
             subject.require_sampler_sole_i2c_holder(sole, sampler)
 
+    @scratch_owner
     def test_claim_reader_waits_for_publish_mode_and_then_binds_inode(self):
         with tempfile.TemporaryDirectory() as temporary:
             claim = Path(temporary) / "claim"
@@ -1141,6 +1150,7 @@ class ReceiptTests(unittest.TestCase):
                 )
                 self.assertNotIn(b"substituted", result.stdout)
 
+    @scratch_owner
     def test_authentic_sampler_terminal_accepts_unlinked_held_pid_inode(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1445,6 +1455,7 @@ class AttemptJournalTests(unittest.TestCase):
                         created.chmod(0o700)
                         shutil.rmtree(str(created))
 
+    @scratch_owner
     def test_sampler_directory_post_mkdir_trace_is_recovered_for_terminal(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
@@ -1575,6 +1586,7 @@ class AttemptJournalTests(unittest.TestCase):
                 shutil.rmtree(str(sampler))
 
 
+@scratch_owner
 class BuildProfileTests(unittest.TestCase):
     @staticmethod
     def validate(build, source_root):

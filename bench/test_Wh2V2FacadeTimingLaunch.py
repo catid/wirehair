@@ -656,6 +656,7 @@ class JournalTests(unittest.TestCase):
                 journal.close()
 
 
+@mock.patch.multiple(launch, CAMPAIGN_UID=os.getuid(), CAMPAIGN_GID=os.getgid())
 class ChildBundleOwnershipTests(unittest.TestCase):
     def _fixture(self, root: Path) -> tuple[launch.BoundDirectory, int]:
         parent_path = root / "controller-parent"

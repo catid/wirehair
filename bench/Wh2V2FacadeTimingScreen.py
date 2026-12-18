@@ -3098,7 +3098,8 @@ class OutputBundle:
             output.name, dir_fd=self.directory_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(descriptor.st_mode) or descriptor.st_nlink != 1 or
-            descriptor.st_uid != 1000 or descriptor.st_gid != 1000 or
+            descriptor.st_uid != self.parent_receipt["uid"] or
+            descriptor.st_gid != self.parent_receipt["gid"] or
             stat.S_IMODE(descriptor.st_mode) != expected_mode or
             stat_receipt(descriptor) != stat_receipt(named) or
             descriptor.st_size != output.bytes_written or
@@ -3149,8 +3150,9 @@ class OutputBundle:
             complete_named = os.stat(
                 "COMPLETE", dir_fd=self.directory_fd, follow_symlinks=False)
             if (
-                complete_info.st_nlink != 1 or complete_info.st_uid != 1000 or
-                complete_info.st_gid != 1000 or
+                complete_info.st_nlink != 1 or
+                complete_info.st_uid != self.parent_receipt["uid"] or
+                complete_info.st_gid != self.parent_receipt["gid"] or
                 stat_receipt(complete_info) != stat_receipt(complete_named) or
                 complete_info.st_size != len(complete_data) or
                 file_sha256_fd(complete_fd, complete_info.st_size) !=
