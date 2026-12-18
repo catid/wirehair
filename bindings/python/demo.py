@@ -10,11 +10,9 @@ import sys
 # Python places `bindings/python/` at `sys.path[0]`. Strip it when no in-tree native shared
 # library exists there so `import wirehair_v3` loads the installed wheel rather than the raw source tree.
 _DEMO_DIR = Path(__file__).resolve().parent
-_IN_TREE_PKG = _DEMO_DIR / "wirehair_v3"
-if _IN_TREE_PKG.is_dir() and not any(_IN_TREE_PKG.glob("*wh3_py_native*")) and not any(_IN_TREE_PKG.glob("*wirehair*")):
-    sys.path[:] = [
-        p for p in sys.path if Path(p or ".").resolve() != _DEMO_DIR
-    ]
+sys.path[:] = [
+    p for p in sys.path if Path(p or ".").resolve() != _DEMO_DIR
+]
 
 import wirehair_v3 as wh3
 

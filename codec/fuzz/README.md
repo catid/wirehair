@@ -22,7 +22,9 @@ Four bounded entry points exercise independent failure surfaces across `WIREHAIR
   `commit_slot` / `push_packet` / `try_decode` / `recover(_block)` sequences.
 
 Ordinary and ASan/UBSan CTest execute every fixed corpus entry followed by
-10,000 deterministic mutations per target.  Inputs are capped at 64 MiB,
+10,000 deterministic mutations per V2 target (`wirehair_v2_*_fuzz`) and 2,000
+deterministic mutations for the heavier multi-export V3 target
+(`wirehair_v3_stateful_fuzz --mutations 2000 --seed 0x574856334b303031`).  Inputs are capped at 64 MiB,
 deterministic mutations at 64 KiB, block bytes at 4096, and the dense oracle at
 K <= 128.  Corpus manifests reject aggregate artifacts above 5 MiB.  Failing
 properties write the exact input plus seed/index metadata beneath

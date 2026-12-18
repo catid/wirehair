@@ -150,7 +150,7 @@ Multiplying row $`j`$ by $`\theta^j`$ and XORing all $`L`$ rows cancels every in
 Because $`\deg p_i = L_i \le 48 \lt 64`$, $`p_i(\theta) \in \mathbb{F}_{2^{64}}`$ is directly the 64-bit mask `(1ULL << L_i) | chain_self_mask` (zero modular reduction). Computing $`p_0(\theta)^{-1}, \dots, p_{c-1}(\theta)^{-1}`$ once during compilation dispatches cleanly across two cases:
 
 - **$`m_c = 0`$:** No field inversion required (pure singular-$`B'`$ deflation solved the entire pencil).
-- **$`1 \le m_c \le 48`$:** Precomputed `consteval` inverses and `GFNI` maps for constant singleton secondary multipliers $`p_i(\theta) \in \{2, 3\}`$ ($`L_i = 1`$), and one **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across remaining active chains up to $`48`$ plus $`3(c_{\mathrm{active}} - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
+- **$`1 \le m_c \le 48`$:** Precomputed `consteval` inverses and `GFNI` maps for constant singleton secondary multipliers $`p_i(\theta) \in \{2, 3\}`$ ($`L_i = 1`$), and — when $`c_{\mathrm{active}} \ge 1`$ non-constant chains ($`L_i \ge 2`$) remain ($`0`$ field inversions when $`c_{\mathrm{active}} = 0`$) — one **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across those $`c_{\mathrm{active}}`$ chains up to $`48`$ plus $`3(c_{\mathrm{active}} - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
 
 At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
 

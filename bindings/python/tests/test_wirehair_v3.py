@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import gc
 import os
 import pickle
@@ -510,14 +511,20 @@ class TestWirehairV3(unittest.TestCase):
         t_hold.start()
         self.assertTrue(excl_acquired.wait(timeout=5.0))
 
+        orig_try_enter = dec._try_enter_exclusive_for_release
+        entered_wait = threading.Event()
+
+        def hooked_try_enter():
+            entered_wait.set()
+            return orig_try_enter()
+
+        dec._try_enter_exclusive_for_release = hooked_try_enter  # type: ignore[method-assign]
         t_rel = threading.Thread(target=call_slot_release)
         t_rel.start()
-        # Give t_rel time to block inside `_try_enter_exclusive_for_release()`, then
-        # reacquire a live memoryview export via weakref BEFORE releasing exclusivity!
-        for _ in range(200):
-            if not t_rel.is_alive():
-                break
-            threading.Event().wait(0.0005)
+        self.assertTrue(entered_wait.wait(timeout=5.0))
+        # Wait until t_rel acquires/releases slot_lock and blocks on dec._cond!
+        with dec._cond:
+            pass
         exp_obj = exporter_wref()
         self.assertIsNotNone(exp_obj)
         reacquired_holders.append(memoryview(exp_obj)[0:8])
@@ -592,15 +599,32 @@ class TestWirehairV3(unittest.TestCase):
             if pid_child == 0:
                 rc_code = 1
                 try:
-                    # Every inherited handle must fail closed BEFORE touching locked Condition/RLock!
+                    # Confirm parent exclusive locks were genuinely held across os.fork()!
+                    if not (enc._mutating and dec._mutating):
+                        os._exit(4)
+                    # Every inherited handle (including metadata properties and plan-backed Encoder
+                    # constructor BEFORE spawning any native worker pool) must fail closed!
                     for bad_call in (
-                        lambda: plan.new_encoder(desc, msg),
+                        lambda: plan.info,
+                        lambda: plan.new_encoder(desc, msg, workers=4),
+                        lambda: wh3.Encoder(desc, msg, workers=4, plan=plan),
+                        lambda: wh3.Encoder.from_plan(plan, desc, msg, workers=4),
+                        lambda: wh3.Encoder.requirements(desc, workers=4, plan=plan),
                         lambda: plan.close(),
+                        lambda: enc.descriptor,
+                        lambda: enc.info,
+                        lambda: enc.emit_packet(-1),
                         lambda: enc.emit_repair(k),
                         lambda: enc.close(),
+                        lambda: dec.descriptor,
+                        lambda: dec.info,
+                        lambda: dec.push_packet(-1, b""),
                         lambda: dec.try_decode(),
                         lambda: dec.close(),
+                        lambda: slot.slot_id,
+                        lambda: slot.capacity,
                         lambda: slot.payload,
+                        lambda: slot.commit(0, s),
                         lambda: slot.release(),
                     ):
                         raised = False
@@ -740,6 +764,54 @@ class TestWirehairV3(unittest.TestCase):
                         self.assertEqual(plan_enc.emit_repair(k + 9), ref_enc.emit_repair(k + 9))
                     plan_enc.close()
             plan.close()
+
+
+
+    def test_reserved_slot_released_payload_obj_clear_and_ctypes_pin(self) -> None:
+        # P0-R3-01 regression test: releasing `slot.payload` and attempting to shrink/enlarge
+        # `slot.payload.obj` (`arr.clear()`, `del arr[:]`, `arr.pop()`, `arr.extend(...)`) MUST
+        # fail with BufferError due to the private `self._pin` export, never over-reading CPython
+        # heap memory on `slot.commit()`, and active `ctypes.from_buffer` exports must also block
+        # `commit()`/`release()` cleanly while keeping the slot retryable.
+        k = 8
+        s = 1408
+        msg = make_payload(k * s, 90301)
+        desc = wh3.Descriptor(len(msg), s, seed=5)
+        with wh3.Encoder(desc, msg) as enc, wh3.Decoder(desc) as dec:
+            slot0 = dec.reserve_slot()
+            mv = slot0.payload
+            pkt0 = enc.emit_packet(0)
+            mv[:s] = pkt0
+            arr = mv.obj
+            mv.release()
+
+            for resize_attempt in (
+                lambda: arr.clear(),
+                lambda: arr.__delitem__(slice(None)),
+                lambda: arr.pop(),
+                lambda: arr.extend(b"X"),
+            ):
+                with self.assertRaises(BufferError):
+                    resize_attempt()
+            self.assertEqual(len(arr), s)
+
+            # Active ctypes.from_buffer export must block commit() while keeping slot0 retryable!
+            c_view = (ctypes.c_uint8 * 16).from_buffer(arr)
+            with self.assertRaises(BufferError):
+                slot0.commit(0, s)
+            del c_view
+            gc.collect()
+
+            self.assertFalse(slot0.commit(0, s))
+            self.assertEqual(len(arr), 0)
+
+            for pid in range(1, k):
+                done = dec.push_packet(pid, enc.emit_packet(pid))
+                if pid + 1 < k:
+                    self.assertFalse(done)
+                else:
+                    self.assertTrue(done)
+            self.assertEqual(dec.recover(), msg)
 
 
 if __name__ == "__main__":

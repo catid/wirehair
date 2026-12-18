@@ -6455,7 +6455,7 @@ WirehairV3Result pc_encoder_emit_batch_impl(const Wh3EncoderBase* enc,
         if (is_mt_cand && count >= 16u) {
             uint32_t nt = enc->exec.max_workers;
             if (nt > 64u) nt = 64u;
-            const uint32_t max_t = (count + 7u) / 8u;
+            const uint32_t max_t = (count - 1u) / 8u + 1u;
             if (nt > max_t) nt = max_t;
             if (nt > 1u) {
                 uint8_t task_ok[64]{};
