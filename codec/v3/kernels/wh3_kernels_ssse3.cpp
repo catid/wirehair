@@ -1728,26 +1728,26 @@ bool ssse3_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 
 template <typename ColIdx>
 void ssse3_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
-                             const uint8_t* const* input_ptrs,
+                             const uint8_t* const* __restrict__ input_ptrs,
                              size_t off, size_t strip_len,
-                             uint8_t* d_stripe, uint8_t* buckets_opt) noexcept {
+                             uint8_t* __restrict__ d_stripe, uint8_t* __restrict__ buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
     const bool reidx = (plan.reindexed_d_stripe != 0u);
-    uint8_t* b0 = buckets_opt;
-    uint8_t* b1 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(plan.m) * 64u) : nullptr;
-    uint8_t* b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * plan.m) * 64u) : nullptr;
-    const uint8_t* tag_coords_3 = plan.tag_coords_3;
+    uint8_t* __restrict__ b0 = buckets_opt;
+    uint8_t* __restrict__ b1 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(plan.m) * 64u) : nullptr;
+    uint8_t* __restrict__ b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * plan.m) * 64u) : nullptr;
+    const uint8_t* __restrict__ tag_coords_3 = plan.tag_coords_3;
 
     if (plan.has_piv4_tape() && strip_len == 64u && reidx) {
         Wh3Piv4Cursor<ColIdx> p4(plan);
-        const uint32_t* runs = plan.piv_run_lens;
+        const uint32_t* __restrict__ const runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
-        const ColIdx* O = plan.O;
-        const uint32_t* pre_offsets = plan.pre_offsets;
-        const ColIdx* pre_cols = plan.pre_cols;
+        const ColIdx* __restrict__ const O = plan.O;
+        const uint32_t* __restrict__ const pre_offsets = plan.pre_offsets;
+        const ColIdx* __restrict__ const pre_cols = plan.pre_cols;
 
         if (buckets_opt != nullptr) {
-            const uint8_t* tc_ptr = tag_coords_3;
+            const uint8_t* __restrict__ tc_ptr = tag_coords_3;
             uint32_t step = 0u;
             for (uint32_t run = 0u; run < num_runs; ++run) {
                 const uint32_t end_step = step + runs[run];
@@ -1825,11 +1825,11 @@ void ssse3_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
 
     if (plan.has_piv4_tape()) {
         Wh3Piv4Cursor<ColIdx> p4(plan);
-        const uint32_t* runs = plan.piv_run_lens;
+        const uint32_t* __restrict__ const runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
-        const ColIdx* O = plan.O;
-        const uint32_t* pre_offsets = plan.pre_offsets;
-        const ColIdx* pre_cols = plan.pre_cols;
+        const ColIdx* __restrict__ const O = plan.O;
+        const uint32_t* __restrict__ const pre_offsets = plan.pre_offsets;
+        const ColIdx* __restrict__ const pre_cols = plan.pre_cols;
         uint32_t step = 0u;
         for (uint32_t run = 0u; run < num_runs; ++run) {
             const uint32_t end_step = step + runs[run];
@@ -1882,12 +1882,12 @@ void ssse3_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
 
     // WH3-OPT-DEG6: Exact degree-6 packed piv5_cols fastpath
     if (plan.piv5_cols != nullptr) {
-        const ColIdx* p5 = plan.piv5_cols;
-        const uint32_t* runs = plan.piv_run_lens;
+        const ColIdx* __restrict__ p5 = plan.piv5_cols;
+        const uint32_t* __restrict__ const runs = plan.piv_run_lens;
         const uint32_t num_runs = plan.num_piv_runs;
-        const ColIdx* O = plan.O;
-        const uint32_t* pre_offsets = plan.pre_offsets;
-        const ColIdx* pre_cols = plan.pre_cols;
+        const ColIdx* __restrict__ const O = plan.O;
+        const uint32_t* __restrict__ const pre_offsets = plan.pre_offsets;
+        const ColIdx* __restrict__ const pre_cols = plan.pre_cols;
         uint32_t step = 0u;
         for (uint32_t run = 0u; run < num_runs; ++run) {
             const uint32_t end_step = step + runs[run];
