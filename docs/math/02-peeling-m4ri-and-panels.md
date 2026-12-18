@@ -23,7 +23,7 @@ When peeling terminates, $`P_0 = N - u`$ active columns have been ordered into $
 \begin{pmatrix} L_{PP} & F_{PU} \\ G_{QP} & G_{QU} \end{pmatrix} \begin{pmatrix} D_P \\ D_U \end{pmatrix} = \begin{pmatrix} Y_P \\ Y_Q \end{pmatrix},
 ```
 
-where $`L_{PP} \in \mathbb{F}_2^{P_0 \times P_0}`$ is **unit lower triangular** with at most 5 or 6 nonzeros per packet row (and sparse LDPC rows elsewhere).
+where $`L_{PP} \in \mathbb{F}_2^{P_0 \times P_0}`$ is **unit lower triangular** with at most 5 or 6 nonzeros per packet row (and sparse LDPC rows elsewhere). To keep dense compilation strictly within the caller-owned arena, the solver enforces an inactive-core cap $`u \le u_{\mathrm{cap}}`$ (returning `NeedMore` on decode or `BadSeed` on encode if exceeded); in `Pc32` ($`K \ge 58{,}369`$), $`u_{\mathrm{cap}} = \max(1{,}280,\; A_{32}(u_{\mathrm{base}} + \lfloor 88 K / 8{,}192 \rfloor))`$ with $`u_{\mathrm{base}} = 384`$ for $`K \le 131{,}072`$ and $`u_{\mathrm{base}} = 640`$ for $`K \gt 131{,}072`$ (tracking the $`p = 256 \to 320`$ hub step to eliminate large-$`K`$ cap cliffs).
 
 ---
 

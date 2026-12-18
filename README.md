@@ -3,8 +3,8 @@
 **Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`~99.99998%` empirical exact-$`K`$ recovery across `1.5e8` trials; any rare rank deficit or pencil singularity resolves cleanly with a few additional repairs, typically `+1..2` packets).
 
 - **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`, `PGO=OFF`):** **`3.26×–4.41×`** faster cold encode and **`3.53×–4.62×`** faster full decode than `cberner/raptorq` (**`1.80×–2.41×`** / **`2.02×–2.59×`** vs. `nanorq`) across `K = 1,024–56,403` (winning every `K >= 64` encode & decode cell), using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
-- **2×–3× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.35×` faster cold encode and `1.92×–2.88×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
-- **Multi-core & zero hot-path allocations:** Caller-owned 64-byte arenas (`hot_alloc = 0`) hit **`26.75 GB/s`** cold encode / **`21.52 GB/s`** full decode (`8T`, `65,536 B`) and **`13.62`** / **`10.35 GB/s`** (`8T`, `1,408 B`).
+- **Up to 2.9× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.73×` faster cold encode and `1.48×–2.87×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
+- **Multi-core & zero hot-path allocations:** Caller-owned 64-byte arenas (`hot_alloc = 0`) hit **`27.09 GB/s`** cold encode / **`19.36 GB/s`** full decode (`8T`, `65,536 B`) and **`12.95`** / **`10.11 GB/s`** (`8T`, `1,408 B`).
 - **Portable SIMD & 100% `WIREHAIR_2.0` ABI:** 7 SIMD backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`) + `Scalar` (`-fno-exceptions -fno-rtti`), preserving all `53` `WIREHAIR_2.0` exports alongside `24` `WIREHAIR_3.0` exports.
 
 ---
@@ -37,14 +37,14 @@ Measured with `Wh3Bench` on the same **9980X** (`AVX-512+GFNI`, `50%` loss, stri
 
 | $`K`$ | Size | V3 Enc / Dec (GB/s) | V2 Enc / Dec (GB/s) | V1 Enc / Dec (GB/s) | V3 vs V2 |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `64` | `90 KB` | **4.28 / 3.70** | 1.82 / 1.52 | 3.57 / 0.99 | **2.35× / 2.43×** |
-| `256` | `360 KB` | **5.26 / 4.17** | 2.23 / 2.08 | 4.15 / 1.66 | **2.35× / 2.01×** |
-| `1,024` | `1.4 MB` | **5.09 / 4.87** | 2.19 / 2.07 | 2.79 / 1.42 | **2.32× / 2.35×** |
-| `4,096` | `5.8 MB` | **3.94 / 3.99** | 1.96 / 1.80 | 2.26 / 1.24 | **2.01× / 2.21×** |
-| `16,384` | `23.1 MB` | **2.51 / 2.22** | 1.43 / 1.16 | 1.33 / 0.78 | **1.75× / 1.92×** |
-| `60,000` | `84.5 MB` | **1.77 / 1.81** | 0.80 / 0.63 | 0.64 / 0.44 | **2.20× / 2.88×** |
-| `65,536` | `92.3 MB` | **1.61 / 1.64** | — | — | — |
-| `262,144` | `369 MB` | **1.08 / 1.17** | — | — | — |
+| `64` | `90 KB` | **3.84 / 3.12** | 2.14 / 2.11 | 3.38 / 1.50 | **1.79× / 1.48×** |
+| `256` | `360 KB` | **5.35 / 5.25** | 1.96 / 1.83 | 3.84 / 1.54 | **2.73× / 2.87×** |
+| `1,024` | `1.4 MB` | **4.89 / 4.78** | 2.13 / 1.92 | 2.62 / 1.32 | **2.30× / 2.49×** |
+| `4,096` | `5.8 MB` | **3.94 / 3.82** | 1.73 / 1.75 | 2.15 / 1.15 | **2.28× / 2.18×** |
+| `16,384` | `23.1 MB` | **2.43 / 2.14** | 1.39 / 1.08 | 1.20 / 0.73 | **1.75× / 1.99×** |
+| `60,000` | `84.5 MB` | **1.60 / 1.60** | 0.78 / 0.61 | 0.62 / 0.42 | **2.05× / 2.63×** |
+| `65,536` | `92.3 MB` | **1.58 / 1.55** | — | — | — |
+| `262,144` | `369 MB` | **1.02 / 1.08** | — | — | — |
 
 ![Wirehair V3 1T Cold Encode and Full Decode vs V2 and V1](docs/charts/wh3_1t_vs_v1_v2.png)
 
@@ -52,20 +52,20 @@ Measured with `Wh3Bench` on the same **9980X** (`AVX-512+GFNI`, `50%` loss, stri
 
 | Workload | $`K`$ | Threads | Cold Encode | Full Decode | RAM |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| MTU (`1,408 B`) | `1,024` | `8T` | **13.62 GB/s** | **10.35 GB/s** | `1.55×` |
-| MTU (`1,408 B`) | `4,096` | `8T` | 9.84 GB/s | 6.56 GB/s | `1.48×` |
-| MTU (`1,408 B`) | `16,384` | `63T` | 6.85 GB/s | 4.20 GB/s | `2.18×` |
-| MTU (`1,408 B`) | `60,000` | `63T` | 5.11 GB/s | 3.57 GB/s | `2.15×` |
-| MTU (`1,408 B`) | `262,144` | `63T` | 3.36 GB/s | 2.43 GB/s | `1.60×` |
-| Bulk (`65,536 B`) | `64` | `8T` | **26.75 GB/s** | **21.52 GB/s** | `1.66×` |
-| Bulk (`65,536 B`) | `1,024` | `8T` | 11.69 GB/s | 11.07 GB/s | **`1.07×`** |
-| Bulk (`65,536 B`) | `16,384` | `8T` | 11.92 GB/s | 8.50 GB/s | **`1.01×`** |
+| MTU (`1,408 B`) | `1,024` | `8T` | **12.95 GB/s** | **10.11 GB/s** | `1.55×` |
+| MTU (`1,408 B`) | `4,096` | `8T` | 9.58 GB/s | 6.43 GB/s | `1.48×` |
+| MTU (`1,408 B`) | `16,384` | `63T` | 7.20 GB/s | 4.28 GB/s | `2.18×` |
+| MTU (`1,408 B`) | `60,000` | `63T` | 5.30 GB/s | 3.53 GB/s | `2.16×` |
+| MTU (`1,408 B`) | `262,144` | `63T` | 3.27 GB/s | 2.42 GB/s | `1.60×` |
+| Bulk (`65,536 B`) | `64` | `8T` | **27.09 GB/s** | **19.36 GB/s** | `1.66×` |
+| Bulk (`65,536 B`) | `1,024` | `8T` | 11.71 GB/s | 10.94 GB/s | **`1.07×`** |
+| Bulk (`65,536 B`) | `16,384` | `8T` | 11.67 GB/s | 8.31 GB/s | **`1.01×`** |
 
 ![Wirehair V3 Multi-Thread Scaling](docs/charts/wh3_mt_scaling.png)
 
 ### Loss-Rate Stability (`10%`–`99%`) & Multi-ISA Dispatch
 
-At `1T` `S = 1,408 B`, `99%`-loss full decode retains **`81.7%–97.8%`** of `10%`-loss speed (`73.9%–87.2%` at `65,536 B`), while `1T` zero-copy arena overhead (`32` extra slots) stays at **`8.2%–9.4%`** for all `K >= 4,096` (`0.4%–3.7%` for `65,536 B` at `K = 1,024–16,384`).
+At `1T` `S = 1,408 B`, `99%`-loss full decode retains **`85.5%–100.0%`** of `10%`-loss speed (`70.0%–87.8%` at `65,536 B`), while `1T` zero-copy arena overhead (`32` extra slots) stays at **`8.5%–9.5%`** for all `K >= 4,096` (`0.4%–3.7%` for `65,536 B` at `K = 1,024–16,384`).
 
 ![Wirehair V3 Full Decode Loss Stability and Zero-Copy RAM Overhead](docs/charts/wh3_loss_and_ram.png)
 
@@ -73,12 +73,12 @@ All 8 ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_
 
 | Runtime ISA | Cold Encode | Full Decode |
 | :--- | :---: | :---: |
-| `Scalar` (C++20) | 1.10 GB/s (`1.0×`) | 1.12 GB/s (`1.0×`) |
-| `SSSE3` | 2.32 GB/s (`2.1×`) | 2.24 GB/s (`2.0×`) |
-| `AVX2` | 3.24 GB/s (`2.9×`) | 3.14 GB/s (`2.8×`) |
-| `AVX2+GFNI` | 3.63 GB/s (`3.3×`) | 3.55 GB/s (`3.2×`) |
-| `AVX-512` | 3.72 GB/s (`3.4×`) | 3.54 GB/s (`3.2×`) |
-| **`AVX-512+GFNI`** | **3.97 GB/s (`3.6×`)** | **4.02 GB/s (`3.6×`)** |
+| `Scalar` (C++20) | 1.03 GB/s (`1.0×`) | 1.01 GB/s (`1.0×`) |
+| `SSSE3` | 2.23 GB/s (`2.2×`) | 2.12 GB/s (`2.1×`) |
+| `AVX2` | 3.21 GB/s (`3.1×`) | 3.00 GB/s (`3.0×`) |
+| `AVX2+GFNI` | 3.47 GB/s (`3.4×`) | 3.29 GB/s (`3.3×`) |
+| `AVX-512` | 3.64 GB/s (`3.5×`) | 3.55 GB/s (`3.5×`) |
+| **`AVX-512+GFNI`** | **3.84 GB/s (`3.7×`)** | **3.80 GB/s (`3.7×`)** |
 
 ![Wirehair V3 Multi-ISA Speedup](docs/charts/wh3_isa_speedup.png)
 
