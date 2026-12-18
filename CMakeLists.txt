@@ -55,7 +55,7 @@ option(WIREHAIR_ENABLE_PUBLIC_BORROWED_R1_NATIVE_CONFIG
 option(WIREHAIR_ENABLE_THUE_MORSE_NATIVE_R0
     "Build the frozen benchmark-only K6 Thue-Morse native R0 screen" OFF)
 option(WIREHAIR_ENABLE_LIBFUZZER
-    "Build V2 fuzz entry points with Clang libFuzzer main/coverage" OFF)
+    "Build V2/V3 fuzz entry points with Clang libFuzzer main/coverage" OFF)
 option(WIREHAIR_ENABLE_TRI_BMQ4_SCHUR_FALSIFIER
     "Build the one-cell tri-bmq4-schur-v0 structural falsifier" OFF)
 option(WIREHAIR_STRICT_WARNINGS
@@ -590,7 +590,7 @@ if (BUILD_TESTS)
         if(TARGET wirehair_static)
             set(WIREHAIR_INTERNAL_LIBRARY wirehair_static)
         else()
-            # Shared libraries expose only the 73 versioned C ABI symbols.
+            # Shared libraries expose only the 77 versioned C ABI symbols.
             # White-box unit tests and offline seed generators use internal C++
             # codec helpers, so link them against a non-installed static archive.
             add_library(wirehair_internal_support STATIC EXCLUDE_FROM_ALL
@@ -908,6 +908,8 @@ if (BUILD_TESTS)
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
     endif()
+    target_compile_definitions(test_wh3 PRIVATE
+        "WH3_REFERENCE_VECTORS_PATH=\"${PROJECT_SOURCE_DIR}/test/vectors/wirehair_v3_reference_vectors.json\"")
     target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
     add_test(NAME test_wh3 COMMAND test_wh3)
     set_tests_properties(test_wh3 PROPERTIES LABELS "v3;e2e;isa;megascale" TIMEOUT 180)
@@ -1063,7 +1065,7 @@ set(WIREHAIR_PUBLIC_FUZZ_LIBRARY wirehair)
 if(BUILD_TESTS AND BUILD_CODEC_V2 AND WIREHAIR_ENABLE_LIBFUZZER)
     add_library(wirehair_public_fuzz_support STATIC EXCLUDE_FROM_ALL
         ${LIB_SOURCE_FILES}
-        ${WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS})
+        ${WIREHAIR_V3_FUZZ_OBJECT_EXPRESSIONS})
     wirehair_configure_library(wirehair_public_fuzz_support STATIC)
     target_compile_options(wirehair_public_fuzz_support PRIVATE
         -fsanitize=fuzzer-no-link)

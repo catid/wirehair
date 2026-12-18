@@ -47,6 +47,15 @@ supports_flags() {
     "$CXX" -std=c++20 -x c++ -fsyntax-only "$@" - <<< 'int main(){return 0;}' >/dev/null 2>&1
 }
 
+verifies_arm64_baseline_no_leak() {
+    "$CXX" "${COMMON_FLAGS[@]}" "$@" -x c++ -fsyntax-only - >/dev/null 2>&1 << 'EOF'
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2)
+#error "ARMv8.0-A baseline flags leaked optional Crypto/PMULL/SHA/SVE feature macro"
+#endif
+int wh3_go_arm64_base_ok = 0;
+EOF
+}
+
 supports_arm64_pmull() {
     local probe_obj="$OBJ_DIR/pmull_probe.o"
     local ok=1
@@ -129,6 +138,10 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     fi
     if supports_flags -mno-outline-atomics; then
         BASELINE_FLAGS+=(-mno-outline-atomics)
+    fi
+    if ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}"; then
+        echo "error: effective AArch64 baseline flags leaked Crypto/PMULL/SHA/SVE macros (check CXXFLAGS)" >&2
+        exit 1
     fi
     if supports_flags -mgeneral-regs-only; then
         ARM_CORE_ONLY_FLAGS+=(-mgeneral-regs-only)

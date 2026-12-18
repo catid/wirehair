@@ -199,6 +199,22 @@ if (BUILD_TESTS)
                 $<TARGET_FILE_DIR:wirehair_v2_borrowed_facade_fuzz>)
     endif()
 
+    add_executable(wirehair_v3_stateful_fuzz
+        fuzz/V3StatefulFuzz.cpp
+        ${_wirehair_v2_fuzz_common})
+    target_compile_definitions(wirehair_v3_stateful_fuzz PRIVATE
+        "WIREHAIR_FUZZ_TARGET_NAME=\"v3-stateful\""
+        "WIREHAIR_FUZZ_CORPUS_MANIFEST=\"${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/v3_stateful/manifest.txt\"")
+    target_link_libraries(wirehair_v3_stateful_fuzz
+        ${WIREHAIR_PUBLIC_FUZZ_LIBRARY})
+    wirehair_apply_project_options(wirehair_v3_stateful_fuzz)
+    if(WIN32 AND WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+        add_custom_command(TARGET wirehair_v3_stateful_fuzz POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:wirehair>
+                $<TARGET_FILE_DIR:wirehair_v3_stateful_fuzz>)
+    endif()
+
     if(WIREHAIR_ENABLE_LIBFUZZER)
         if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             message(FATAL_ERROR
@@ -208,7 +224,7 @@ if (BUILD_TESTS)
             -fsanitize=fuzzer-no-link)
         foreach(_wirehair_v2_fuzz_target IN ITEMS
                 wirehair_v2_profile_fuzz wirehair_v2_stateful_fuzz
-                wirehair_v2_borrowed_facade_fuzz)
+                wirehair_v2_borrowed_facade_fuzz wirehair_v3_stateful_fuzz)
             target_compile_definitions(${_wirehair_v2_fuzz_target}
                 PRIVATE WIREHAIR_ENABLE_LIBFUZZER=1)
             target_compile_options(${_wirehair_v2_fuzz_target}
@@ -241,12 +257,25 @@ if (BUILD_TESTS)
                 --seed 0xa4093822299f31d0
                 --trace-current
                 --artifact-dir "${_wirehair_v2_fuzz_artifacts}")
+        add_test(NAME wirehair_v3_stateful_fuzz_test
+            COMMAND wirehair_v3_stateful_fuzz
+                --mutations 2000
+                --max-seconds 55
+                --seed 0x574856334b303031
+                --trace-current
+                --artifact-dir "${_wirehair_v2_fuzz_artifacts}")
         set_tests_properties(
             wirehair_v2_profile_fuzz_test
             wirehair_v2_stateful_fuzz_test
             wirehair_v2_borrowed_facade_fuzz_test
             PROPERTIES
                 LABELS "fuzz;sanitizer;v2"
+                TIMEOUT 60
+                PROCESSORS 1)
+        set_tests_properties(
+            wirehair_v3_stateful_fuzz_test
+            PROPERTIES
+                LABELS "fuzz;sanitizer;v3"
                 TIMEOUT 60
                 PROCESSORS 1)
     endif()

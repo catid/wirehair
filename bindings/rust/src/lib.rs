@@ -990,6 +990,17 @@ impl PlanOptions {
         self.workers = workers;
         self
     }
+
+    /// Alias for [`PlanOptions::with_workers`] (`1..=63`).
+    pub fn with_max_threads(mut self, max_threads: u32) -> Self {
+        self.workers = max_threads;
+        self
+    }
+
+    /// Configured maximum worker thread count (`1..=63`).
+    pub const fn max_threads(&self) -> u32 {
+        self.workers
+    }
 }
 
 /// Arena memory and geometry requirements for an [`EncoderPlan`].

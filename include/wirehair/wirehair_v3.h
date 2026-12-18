@@ -93,9 +93,10 @@ extern "C" {
 #define WIREHAIR_V3_MAX_BLOCKS         262144u
 #define WIREHAIR_V3_MAX_WORKERS        63u
 
-/* Standard certified V3.0 wire profile ("WHV3K001": injective K-only PRF keys
-   m0 = profile_id, m1 = seed | ((uint64_t)K << 32), enabling reusable per-K
-   WirehairV3EncoderPlan across arbitrary message_bytes & block_bytes). */
+/* Standard certified V3.0 wire profile ("WHV3K001": bijective K-only PRF keys
+   over all valid (profile_id, seed, K) with 2 <= K <= 262,144 < 2^32 via
+   m0 = profile_id, m1 = (uint64_t)seed | ((uint64_t)K << 32), enabling reusable
+   per-K WirehairV3EncoderPlan across arbitrary message_bytes & block_bytes). */
 #define WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2 ((uint64_t)0x574856334B303031ULL)
 #define WIREHAIR_V3_PROFILE_STANDARD_2026_12    WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
 #define WIREHAIR_V3_PROFILE_DEFAULT             WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
@@ -104,7 +105,13 @@ extern "C" {
 /* Result, Regime & Policy Enumerations (32-bit fixed width)                  */
 /*----------------------------------------------------------------------------*/
 
-typedef enum WirehairV3Result_t
+#if defined(__cplusplus) && ((__cplusplus >= 201103L) || (defined(_MSC_VER) && (_MSC_VER >= 1800)))
+#  define WIREHAIR_V3_ENUM_U32 : uint32_t
+#else
+#  define WIREHAIR_V3_ENUM_U32
+#endif
+
+typedef enum WirehairV3Result_t WIREHAIR_V3_ENUM_U32
 {
     WirehairV3_Success            = 0,
     WirehairV3_NeedMore           = 1,
@@ -122,14 +129,14 @@ typedef enum WirehairV3Result_t
     WirehairV3Result_Padding      = 0x7fffffff
 } WirehairV3Result;
 
-typedef enum WirehairV3Regime_t
+typedef enum WirehairV3Regime_t WIREHAIR_V3_ENUM_U32
 {
     WirehairV3Regime_Pc16    = 0,
     WirehairV3Regime_Pc32    = 1,
     WirehairV3Regime_Padding = 0x7fffffff
 } WirehairV3Regime;
 
-typedef enum WirehairV3SourcePolicy_t
+typedef enum WirehairV3SourcePolicy_t WIREHAIR_V3_ENUM_U32
 {
     /* Retains read-only pointer to caller's message for systematic IDs < K
        and supports repeated wirehair_v3_encoder_encode_block() refreshes
@@ -155,7 +162,7 @@ typedef enum WirehairV3SourcePolicy_t
    the current binary or not supported by the host CPU/OS, Wirehair V3 falls
    back gracefully to WirehairV3Isa_Scalar; call wirehair_v3_active_isa_name()
    to query the actual table selected for a given override value. */
-typedef enum WirehairV3IsaOverride_t
+typedef enum WirehairV3IsaOverride_t WIREHAIR_V3_ENUM_U32
 {
     WirehairV3Isa_Auto        = 0,
     WirehairV3Isa_Scalar      = 1,
@@ -350,9 +357,12 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_descriptor_validate(
 /* Compute caller-owned 64B-aligned arena size required to compile an immutable
    per-(profile_id, block_count, seed) encoder plan (`profile_id == 0` selects
    WIREHAIR_V3_PROFILE_DEFAULT).  Once initialized via wirehair_v3_plan_init(),
-   the plan memory is 100% bitwise read-only (safe in PROT_READ shared memory)
-   and may be shared concurrently across threads and across arbitrary packet
-   sizes `7 <= block_bytes <= 64 MiB` whose `ceil(message_bytes / block_bytes) == block_count`. */
+   the plan memory is 100% bitwise immutable after init and safe to share
+   concurrently across threads within one process (including in-process
+   PROT_READ pages; not relocatable across processes or distinct virtual-address
+   mappings under ASLR because the handle stores process-virtual pointers) across
+   arbitrary packet sizes `7 <= block_bytes <= 64 MiB` whose
+   `ceil(message_bytes / block_bytes) == block_count`. */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_plan_requirements(
     uint64_t profile_id,
     uint32_t block_count,
@@ -423,7 +433,9 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_encode_block(
      return WirehairV3_Success immediately in O(1).
    - Attached BorrowedImmutable encoders with K <= 32 (Direct-Form W) copy
      message_bytes into pre-reserved arena storage (O(message_bytes)); K > 32
-     encoders already hold materialized D_table strips and detach in O(1). */
+     encoders already hold materialized D_table strips (+0 B payload copy) and
+     scrub their K-entry temporary source-pointer table in O(K) on first detach
+     (O(1) on repeat calls). */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_detach_input(
     WirehairV3Encoder* encoder);
 

@@ -36,7 +36,7 @@ class RunnerTests(unittest.TestCase):
     def test_find_installed_shared_libraries(self):
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary)
-            linux_library = prefix / "lib" / "libwirehair.so.2"
+            linux_library = prefix / "lib" / "libwirehair.so.3"
             linux_library.parent.mkdir()
             linux_library.write_bytes(b"")
             windows_library = prefix / "bin" / "wirehair.dll"
@@ -446,7 +446,7 @@ class RunnerTests(unittest.TestCase):
     def test_export_map_is_versioned_header_abi_source_of_truth(self):
         versions, symbols = run_ci.load_wirehair_export_map()
         self.assertEqual(("WIREHAIR_2.0", "WIREHAIR_3.0"), versions)
-        self.assertEqual(73, len(symbols))
+        self.assertEqual(77, len(symbols))
         self.assertEqual(run_ci.WIREHAIR_ABI_VERSIONS, versions)
         self.assertEqual("WIREHAIR_3.0", run_ci.WIREHAIR_ABI_VERSION)
         self.assertEqual(run_ci.WIREHAIR_C_API_EXPORTS, symbols)

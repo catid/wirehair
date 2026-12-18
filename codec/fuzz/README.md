@@ -1,6 +1,6 @@
-# V2 fuzz targets
+# V2 & V3 fuzz targets
 
-Three bounded entry points exercise independent failure surfaces:
+Four bounded entry points exercise independent failure surfaces across `WIREHAIR_2.0` and `WIREHAIR_3.0`:
 
 - `wirehair_v2_profile_fuzz` mutates precode dimensions and row storage,
   versioned profile fields and salts, packet domains, and sparse solves checked
@@ -13,6 +13,13 @@ Three bounded entry points exercise independent failure surfaces:
   through malformed storage-policy options, all borrowed constructor routes,
   direct and high-ID packets, retained-source overlap failures, detach, source
   release, and transactional C++ replacement/move operations.
+- `wirehair_v3_stateful_fuzz` (`V3StatefulFuzz.cpp`, seeded from
+  `test/vectors/wirehair_v3_reference_vectors.json`) exercises all `24/24`
+  `WIREHAIR_3.0` C ABI exports: untrusted 32-byte wire descriptors, reusable
+  `WirehairV3EncoderPlan` & Direct-Form `W`, `BorrowedImmutable`
+  `encode_block` / `detach_input` with post-detach source poisoning, `> 1,024`
+  shuffled/overlapping `emit_repair_batch`, and zero-copy `reserve_slot` /
+  `commit_slot` / `push_packet` / `try_decode` / `recover(_block)` sequences.
 
 Ordinary and ASan/UBSan CTest execute every fixed corpus entry followed by
 10,000 deterministic mutations per target.  Inputs are capped at 64 MiB,

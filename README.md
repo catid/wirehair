@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle">&nbsp; Wirehair V3 — Fast, Rateless Erasure Coding in C/C++
 
-**Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`> 99.9999%` exact-$`K`$ recovery; any rare rank deficit $`\Delta`$ resolves cleanly with $`\Delta`$ extra repairs).
+**Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`~99.99998%` empirical exact-$`K`$ recovery across `1.5e8` trials; any rare rank deficit or pencil singularity resolves cleanly with a few additional repairs, typically `+1..2` packets).
 
 - **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`, `PGO=OFF`):** **`3.26×–4.41×`** faster cold encode and **`3.53×–4.62×`** faster full decode than `cberner/raptorq` (**`1.80×–2.41×`** / **`2.02×–2.59×`** vs. `nanorq`) across `K = 1,024–56,403` (winning every `K >= 64` encode & decode cell), using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
 - **2×–3× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.35×` faster cold encode and `1.92×–2.88×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
@@ -86,7 +86,7 @@ All 8 ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_
 
 ## What's New in Wirehair V3
 
-1. **Exact-Weight `6` / `5` Sparse + LDPC Peel, `32/48`-Row Pencil & Reusable `WirehairV3EncoderPlan`:** Keeps almost all payload work in binary XOR while solving only `32` or `48` dense rows over 64-bit lanes — eliminating byte-field tables, keeping 4-term analytical exact-$`K`$ failure estimates strictly below $`10^{-6}`$ ($`2.20 \times 10^{-7}`$ observed across $`1.5 \times 10^8`$ Monte Carlo trials; `0 / 262,143` encoder `BadSeed` at `seed = 0`), and amortizing symbolic compilation via `PROT_READ`-immutable $`K`$-only `WirehairV3EncoderPlan` handles (with sub-microsecond lazy-reduction Direct-Form $`W`$ emission for $`K \le 32`$).
+1. **Exact-Weight `6` / `5` Sparse + LDPC Peel, `32/48`-Row Pencil & Reusable `WirehairV3EncoderPlan`:** Keeps almost all payload work in binary XOR while solving only `32` or `48` dense rows over 64-bit lanes — eliminating byte-field tables, keeping 4-term leading-order exact-$`K`$ failure estimates strictly below $`10^{-6}`$ ($`2.20 \times 10^{-7}`$ observed across $`1.5 \times 10^8`$ Monte Carlo trials; `0 / 262,143` encoder `BadSeed` at `seed = 0`), and amortizing symbolic compilation via bitwise-immutable in-process $`K`$-only `WirehairV3EncoderPlan` handles shareable across threads (with sub-microsecond lazy-reduction Direct-Form $`W`$ emission for $`K \le 32`$).
 2. **4.1× Larger Blocks (`K = 262,144`) & Zero-Allocation Arenas:** Scales to `262,144` packets (`24` `WIREHAIR_3.0` C99 exports), runs 64-byte strips across caller thread pools (up to `63` workers), and decodes zero-copy directly into caller memory (`hot_alloc = 0`).
 3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 7 SIMD Backends (`8` ISAs):** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and `Scalar`.
 
@@ -100,7 +100,7 @@ Requires CMake 3.15+ and C++20 (`-DBUILD_SHARED_LIBS=ON` for shared libs). Link 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
 ```
 
-**Opt-in PGO (`WH_PGO_MODE=OFF` by default):** Configure `-DWH_PGO_MODE=GENERATE`, train across balanced `K` values including `Pc32` (`K >= 65,536`), then rebuild in the same build directory (required for GCC `.gcda` matching) with `-DWH_PGO_MODE=USE`. On `Clang 20` (`results/wh3_vs_raptorq_pgo_9980x.csv`, `1,408 B`, `50%` loss), balanced PGO reaches **`4.57 / 3.72 GB/s`** at `K = 64`, **`5.59 / 5.32 GB/s`** at `K = 256`, and **`5.63 / 5.58 GB/s`** at `K = 1,024`.
+**Opt-in PGO (`WH_PGO_MODE=OFF` by default):** Configure `-DWH_PGO_MODE=GENERATE`, train across balanced `K` values including `Pc32` (`K >= 58,369`), then rebuild in the same build directory (required for GCC `.gcda` matching) with `-DWH_PGO_MODE=USE`. On `Clang 20` (`results/wh3_vs_raptorq_pgo_9980x.csv`, `1,408 B`, `50%` loss), balanced PGO reaches **`4.57 / 3.72 GB/s`** at `K = 64`, **`5.59 / 5.32 GB/s`** at `K = 256`, and **`5.63 / 5.58 GB/s`** at `K = 1,024`.
 
 ### Minimal C99 / C++20 Example (`<wirehair/wirehair_v3.h>`)
 
@@ -187,7 +187,7 @@ Stage `recvfrom()` payloads zero-copy via `wirehair_v3_decoder_reserve_slot` / `
 | :--- | :--- | :--- |
 | **Rust** | [`bindings/rust/`](bindings/rust/) | `cd bindings/rust && cargo test` |
 | **Go** | [`bindings/go/`](bindings/go/) | `cd bindings/go && go generate ./... && go test -race ./...` |
-| **Python** | [`bindings/python/`](bindings/python/) | `pip install ./bindings/python && python3 bindings/python/demo.py` |
+| **Python** | [`bindings/python/`](bindings/python/) | `pip install ./bindings/python && python3 -P bindings/python/demo.py` |
 
 ---
 

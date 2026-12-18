@@ -9,6 +9,7 @@ execution (1..63 workers).
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import threading
 import weakref
@@ -215,7 +216,17 @@ def _as_readable_buffer(
     return ctypes.cast(ctypes.c_char_p(b), ctypes.c_void_p), n, b
 
 
+def _check_owner_pid(owner_pid: int, cls_name: str) -> None:
+    if os.getpid() != owner_pid:
+        raise RuntimeError(
+            f"{cls_name} inherited across os.fork() cannot be used in child process"
+        )
+
+
 def _as_writable_buffer(buf: bytearray | memoryview) -> tuple[ctypes.c_void_p, int, object]:
+    """Pin a writable C-contiguous output buffer (preventing resize via ob_exports).
+    Because ctypes releases the GIL during native FFI calls, callers must maintain
+    exclusive access to `buf` (no concurrent Python thread reads/writes) until return."""
     if isinstance(buf, bytearray):
         n = len(buf)
         if n == 0:
@@ -491,6 +502,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
         prefix_repair_cache: int = 0,
         workers: int = 1,
     ) -> None:
+        self._owner_pid: int = os.getpid()
         self._lock = threading.RLock()
         self._raw: Optional[int] = None
         self._arena: Optional[int] = None
@@ -583,6 +595,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
         return PlanRequirements._from_raw(raw_req)
 
     def _retain(self) -> int:
+        _check_owner_pid(self._owner_pid, "EncoderPlan")
         with self._lock:
             if self._closed or not self._raw:
                 raise WirehairError(Result.INVALID_INPUT)
@@ -590,6 +603,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
             return self._raw
 
     def _release_ref(self) -> None:
+        _check_owner_pid(self._owner_pid, "EncoderPlan")
         arena_to_free: Optional[int] = None
         with self._lock:
             self._refs -= 1
@@ -600,6 +614,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
             _LIB.wh3_py_aligned_free(ctypes.c_void_p(arena_to_free))
 
     def close(self) -> None:
+        _check_owner_pid(self._owner_pid, "EncoderPlan")
         do_release = False
         with self._lock:
             if not self._closed:
@@ -610,6 +625,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
             self._release_ref()
 
     def __enter__(self) -> "EncoderPlan":
+        _check_owner_pid(self._owner_pid, "EncoderPlan")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -617,6 +633,8 @@ class EncoderPlan(_NonCopyableNativeMixin):
 
     def __del__(self) -> None:
         try:
+            if getattr(self, "_owner_pid", None) != os.getpid():
+                return
             self.close()
         except Exception:
             pass
@@ -673,6 +691,7 @@ class Encoder(_NonCopyableNativeMixin):
         workers: int = 1,
         plan: Optional[EncoderPlan] = None,
     ) -> None:
+        self._owner_pid: int = os.getpid()
         self._cond = threading.Condition(threading.RLock())
         self._readers: int = 0
         self._mutating: bool = False
@@ -843,6 +862,7 @@ class Encoder(_NonCopyableNativeMixin):
         return Requirements._from_raw(raw_req)
 
     def _enter_shared(self) -> ctypes.c_void_p:
+        _check_owner_pid(self._owner_pid, "Encoder")
         me = threading.get_ident()
         with self._cond:
             if self._mutating and self._mutating_thread == me:
@@ -855,6 +875,7 @@ class Encoder(_NonCopyableNativeMixin):
             return ctypes.c_void_p(self._raw)
 
     def _exit_shared(self) -> None:
+        _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
         borrowed = arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
@@ -879,6 +900,7 @@ class Encoder(_NonCopyableNativeMixin):
             _free_encoder_native(borrowed, arena, pool, plan_ref)
 
     def _enter_exclusive(self) -> ctypes.c_void_p:
+        _check_owner_pid(self._owner_pid, "Encoder")
         me = threading.get_ident()
         with self._cond:
             if self._mutating and self._mutating_thread == me:
@@ -892,6 +914,7 @@ class Encoder(_NonCopyableNativeMixin):
             return ctypes.c_void_p(self._raw)
 
     def _exit_exclusive(self) -> None:
+        _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
         borrowed = arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
@@ -916,6 +939,7 @@ class Encoder(_NonCopyableNativeMixin):
             _free_encoder_native(borrowed, arena, pool, plan_ref)
 
     def close(self) -> None:
+        _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
         borrowed = arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
@@ -940,6 +964,7 @@ class Encoder(_NonCopyableNativeMixin):
             _free_encoder_native(borrowed, arena, pool, plan_ref)
 
     def __enter__(self) -> "Encoder":
+        _check_owner_pid(self._owner_pid, "Encoder")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -947,6 +972,8 @@ class Encoder(_NonCopyableNativeMixin):
 
     def __del__(self) -> None:
         try:
+            if getattr(self, "_owner_pid", None) != os.getpid():
+                return
             self.close()
         except Exception:
             pass
@@ -980,6 +1007,7 @@ class Encoder(_NonCopyableNativeMixin):
                 _LIB.wh3_py_aligned_free(ctypes.c_void_p(borrowed_to_free))
 
     def emit_packet_into(self, packet_id: int, out_buf: bytearray | memoryview) -> int:
+        """Emit systematic or repair `packet_id` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         pid = _check_u32(packet_id)
         ptr, cap, _keep = _as_writable_buffer(out_buf)
         written = ctypes.c_uint32(0)
@@ -1012,6 +1040,7 @@ class Encoder(_NonCopyableNativeMixin):
         return bytes(buf[:n])
 
     def emit_repair_into(self, repair_id: int, out_buf: bytearray | memoryview) -> int:
+        """Emit repair packet `repair_id >= K` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         rid = _check_u32(repair_id)
         ptr, cap, _keep = _as_writable_buffer(out_buf)
         written = ctypes.c_uint32(0)
@@ -1043,6 +1072,8 @@ class Encoder(_NonCopyableNativeMixin):
         repair_ids: Iterable[int],
         flat_out: bytearray | memoryview,
     ) -> int:
+        """Emit a batch of repair packets into contiguous `flat_out` (GIL-free; caller must hold exclusive access to `flat_out`)."""
+        _check_owner_pid(self._owner_pid, "Encoder")
         ids_list = [_check_u32(x) for x in repair_ids]
         count = len(ids_list)
         if count == 0:
@@ -1072,6 +1103,7 @@ class Encoder(_NonCopyableNativeMixin):
         return count * stride
 
     def emit_repair_batch(self, repair_ids: Iterable[int]) -> list[bytes]:
+        _check_owner_pid(self._owner_pid, "Encoder")
         ids_list = [_check_u32(x) for x in repair_ids]
         if self._closing or not self._raw:
             raise WirehairError(Result.INVALID_INPUT)
@@ -1097,29 +1129,40 @@ def _free_decoder_native(
         _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool))
 
 
+class _SlotByteArray(bytearray):
+    """Python-owned staging exporter with exact C-level `ob_exports` tracking and weakref support."""
+
+    __slots__ = ("__weakref__",)
+
+
 def _on_slot_arr_finalized(decoder: "Decoder", slot_id: int) -> None:
-    """Non-blocking finalizer invoked only when an uncommitted ReservedSlot and
-    all derived memoryview slices on its backing ctypes buffer have been collected."""
+    """Non-blocking GC finalizer invoked only when an uncommitted ReservedSlot and
+    all derived memoryview slices on its staging buffer have been collected."""
     decoder._on_abandoned_lease_finalized(slot_id)
 
 
 class ReservedSlot(_NonCopyableNativeMixin):
-    """Zero-copy receive slot reserved from Decoder.reserve_slot()."""
+    """Receive slot reserved from Decoder.reserve_slot() backed by Python-owned staging storage."""
 
     def __init__(self, decoder: "Decoder", slot_id: int, buf_addr: int, capacity: int) -> None:
+        self._owner_pid: int = os.getpid()
         self._slot_lock = threading.Lock()
         self._decoder = decoder
         self._slot_id = slot_id
+        self._buf_addr = buf_addr
         self._capacity = capacity
         self._committed = False
-        # P0-06: Use c_char * capacity + memoryview.cast("B") so indexed byte
-        # access works across all Python 3.x platforms AND all derived slices
-        # (`slot.payload[a:b]`) share one PyManagedBuffer ref on `self._arr`.
-        arr = (ctypes.c_char * capacity).from_address(buf_addr)
-        mv = memoryview(arr).cast("B")
-        self._arr: Optional[ctypes.Array[ctypes.c_char]] = arr
+        # P0-R2-01 & P1-R2-06: Use Python-owned `_SlotByteArray` staging storage so:
+        # 1) `slot.payload` never aliases native decoder buffers relocated during `try_decode()`,
+        # 2) `bytearray.clear()` atomically enforces `ob_exports == 0` in C under the decoder
+        #    exclusive lock and shrinks the exporter to 0 bytes (closing weakref reacquisition races),
+        # 3) `atexit = False` prevents premature interpreter-shutdown finalization.
+        arr = _SlotByteArray(capacity)
+        mv = memoryview(arr)
+        self._arr: Optional[_SlotByteArray] = arr
         self._mv: Optional[memoryview] = mv
         self._finalizer = weakref.finalize(arr, _on_slot_arr_finalized, decoder, slot_id)
+        self._finalizer.atexit = False
 
     @property
     def slot_id(self) -> int:
@@ -1131,35 +1174,46 @@ class ReservedSlot(_NonCopyableNativeMixin):
 
     @property
     def payload(self) -> memoryview:
+        _check_owner_pid(self._owner_pid, "ReservedSlot")
         with self._slot_lock:
             if self._committed or self._mv is None:
                 raise WirehairError(Result.INVALID_INPUT)
             return self._mv
 
     def commit(self, packet_id: int, data_bytes: int) -> bool:
-        # P1-11: Validate arguments before mutating slot state so invalid
-        # commit() calls raise cleanly while keeping the slot open and retryable.
+        # P1-11: Validate arguments (including exact expected wire length) before mutating
+        # slot state so invalid commit() calls raise cleanly while keeping the slot retryable.
+        _check_owner_pid(self._owner_pid, "ReservedSlot")
         pid = _check_u32(packet_id)
         dbytes = _check_nonbool_int(data_bytes)
         with self._slot_lock:
             if self._committed or self._mv is None or self._arr is None:
                 raise WirehairError(Result.INVALID_INPUT)
-            if dbytes < 0 or dbytes > self._capacity:
+            if (
+                dbytes < 0
+                or dbytes > self._capacity
+                or dbytes != self._decoder._expected_packet_bytes(pid)
+            ):
                 raise WirehairError(Result.INVALID_SIZE)
             raw_ptr = self._decoder._enter_exclusive()
             lease_released = False
             try:
+                staged = bytes(self._arr[:dbytes])
                 self._mv.release()
-                if sys.getrefcount(self._arr) > 2:
-                    self._mv = memoryview(self._arr).cast("B")
+                try:
+                    self._arr.clear()
+                except BufferError:
+                    self._mv = memoryview(self._arr)
                     raise BufferError(
                         "cannot commit ReservedSlot while derived memoryview exports remain open"
-                    )
+                    ) from None
                 self._finalizer.detach()
                 self._committed = True
                 self._mv = None
                 self._arr = None
                 lease_released = True
+                if dbytes > 0:
+                    ctypes.memmove(self._buf_addr, staged, dbytes)
                 rc = _LIB.wirehair_v3_decoder_commit_slot(
                     raw_ptr,
                     self._slot_id,
@@ -1175,30 +1229,54 @@ class ReservedSlot(_NonCopyableNativeMixin):
                 self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
 
     def release(self) -> None:
+        _check_owner_pid(self._owner_pid, "ReservedSlot")
         with self._slot_lock:
             if self._committed or self._mv is None or self._arr is None:
                 return
-            self._mv.release()
-            if sys.getrefcount(self._arr) > 2:
-                self._mv = memoryview(self._arr).cast("B")
-                raise BufferError(
-                    "cannot release ReservedSlot while derived memoryview exports remain open"
-                )
             raw_ptr = self._decoder._try_enter_exclusive_for_release()
+            lease_released = False
             try:
-                self._finalizer.detach()
-                self._committed = True
-                self._mv = None
-                self._arr = None
-                if raw_ptr is not None:
+                # P0-R2-01: Check and revoke exporter atomically AFTER acquiring decoder
+                # exclusivity (or under _cond when closing) so weakref reacquisition during
+                # the wait is deterministically caught by C `bytearray.clear()` (`ob_exports > 0`).
+                if raw_ptr is None:
+                    with self._decoder._cond:
+                        self._mv.release()
+                        try:
+                            self._arr.clear()
+                        except BufferError:
+                            self._mv = memoryview(self._arr)
+                            raise BufferError(
+                                "cannot release ReservedSlot while derived memoryview exports remain open"
+                            ) from None
+                        self._finalizer.detach()
+                        self._committed = True
+                        self._mv = None
+                        self._arr = None
+                        lease_released = True
+                else:
+                    self._mv.release()
+                    try:
+                        self._arr.clear()
+                    except BufferError:
+                        self._mv = memoryview(self._arr)
+                        raise BufferError(
+                            "cannot release ReservedSlot while derived memoryview exports remain open"
+                        ) from None
+                    self._finalizer.detach()
+                    self._committed = True
+                    self._mv = None
+                    self._arr = None
+                    lease_released = True
                     _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, self._slot_id, 0, 0)
             finally:
                 if raw_ptr is not None:
-                    self._decoder._exit_exclusive(lease_delta=-1)
-                else:
+                    self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
+                elif lease_released:
                     self._decoder._release_lease_only()
 
     def __enter__(self) -> "ReservedSlot":
+        _check_owner_pid(self._owner_pid, "ReservedSlot")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -1217,6 +1295,7 @@ class Decoder(_NonCopyableNativeMixin):
         workers: int = 1,
         use_external_output: bool = False,
     ) -> None:
+        self._owner_pid: int = os.getpid()
         self._cond = threading.Condition(threading.RLock())
         self._mutating: bool = False
         self._mutating_thread: Optional[int] = None
@@ -1326,7 +1405,13 @@ class Decoder(_NonCopyableNativeMixin):
         )
         return Requirements._from_raw(raw_req)
 
+    def _expected_packet_bytes(self, packet_id: int) -> int:
+        if packet_id + 1 == self._req.block_count:
+            return self._req.final_block_bytes
+        return self._req.block_bytes
+
     def _enter_exclusive(self) -> ctypes.c_void_p:
+        _check_owner_pid(self._owner_pid, "Decoder")
         me = threading.get_ident()
         abandoned: list[int] = []
         with self._cond:
@@ -1348,6 +1433,7 @@ class Decoder(_NonCopyableNativeMixin):
         return raw_ptr
 
     def _try_enter_exclusive_for_release(self) -> Optional[ctypes.c_void_p]:
+        _check_owner_pid(self._owner_pid, "Decoder")
         me = threading.get_ident()
         with self._cond:
             if self._mutating and self._mutating_thread == me:
@@ -1361,6 +1447,7 @@ class Decoder(_NonCopyableNativeMixin):
             return ctypes.c_void_p(self._raw)
 
     def _exit_exclusive(self, *, lease_delta: int = 0) -> None:
+        _check_owner_pid(self._owner_pid, "Decoder")
         do_free = False
         arena = ext_buf = pool = None
         with self._cond:
@@ -1386,6 +1473,7 @@ class Decoder(_NonCopyableNativeMixin):
             _free_decoder_native(arena, ext_buf, pool)
 
     def _release_lease_only(self) -> None:
+        _check_owner_pid(self._owner_pid, "Decoder")
         do_free = False
         arena = ext_buf = pool = None
         with self._cond:
@@ -1408,6 +1496,8 @@ class Decoder(_NonCopyableNativeMixin):
             _free_decoder_native(arena, ext_buf, pool)
 
     def _on_abandoned_lease_finalized(self, slot_id: int) -> None:
+        if os.getpid() != self._owner_pid:
+            return
         do_free = False
         arena = ext_buf = pool = None
         with self._cond:
@@ -1432,6 +1522,7 @@ class Decoder(_NonCopyableNativeMixin):
             _free_decoder_native(arena, ext_buf, pool)
 
     def close(self) -> None:
+        _check_owner_pid(self._owner_pid, "Decoder")
         do_free = False
         arena = ext_buf = pool = None
         with self._cond:
@@ -1451,6 +1542,7 @@ class Decoder(_NonCopyableNativeMixin):
             _free_decoder_native(arena, ext_buf, pool)
 
     def __enter__(self) -> "Decoder":
+        _check_owner_pid(self._owner_pid, "Decoder")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -1458,6 +1550,8 @@ class Decoder(_NonCopyableNativeMixin):
 
     def __del__(self) -> None:
         try:
+            if getattr(self, "_owner_pid", None) != os.getpid():
+                return
             self.close()
         except Exception:
             pass
@@ -1509,7 +1603,11 @@ class Decoder(_NonCopyableNativeMixin):
             addr = int(buf.value or 0)
             if not addr:
                 raise WirehairError(Result.INVALID_INPUT)
-            res = ReservedSlot(self, int(slot.value), addr, int(cap.value))
+            try:
+                res = ReservedSlot(self, int(slot.value), addr, int(cap.value))
+            except BaseException:
+                _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, int(slot.value), 0, 0)
+                raise
             leased = True
             return res
         finally:
@@ -1528,6 +1626,8 @@ class Decoder(_NonCopyableNativeMixin):
         raise WirehairError(rc)
 
     def recover_into(self, out_buf: bytearray | memoryview) -> int:
+        """Recover full decoded message into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
+        _check_owner_pid(self._owner_pid, "Decoder")
         ptr, cap, _keep = _as_writable_buffer(out_buf)
         written = ctypes.c_uint64(0)
         raw_ptr = self._enter_exclusive()
@@ -1545,6 +1645,7 @@ class Decoder(_NonCopyableNativeMixin):
         return int(written.value)
 
     def recover(self) -> bytes:
+        _check_owner_pid(self._owner_pid, "Decoder")
         if self._closing or not self._raw:
             raise WirehairError(Result.INVALID_INPUT)
         buf = bytearray(self._desc.message_bytes)
@@ -1572,6 +1673,8 @@ class Decoder(_NonCopyableNativeMixin):
             self._exit_exclusive()
 
     def recover_block_into(self, block_id: int, out_buf: bytearray | memoryview) -> int:
+        """Recover a single systematic block `block_id < K` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
+        _check_owner_pid(self._owner_pid, "Decoder")
         bid = _check_u32(block_id)
         ptr, cap, _keep = _as_writable_buffer(out_buf)
         written = ctypes.c_uint32(0)
@@ -1591,6 +1694,7 @@ class Decoder(_NonCopyableNativeMixin):
         return int(written.value)
 
     def recover_block(self, block_id: int) -> bytes:
+        _check_owner_pid(self._owner_pid, "Decoder")
         bid = _check_u32(block_id)
         if self._closing or not self._raw:
             raise WirehairError(Result.INVALID_INPUT)

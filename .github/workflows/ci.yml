@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
-    tags: ["v*"]
+    branches:
+      - master
+      - main
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -31,6 +34,7 @@ jobs:
           python3 -B -W error scripts/verify_perf_gates.py --check-source .
           python3 -B -O -W error scripts/verify_perf_gates.py --selftest-only
           python3 -B -O -W error scripts/verify_perf_gates.py --check-source .
+          python3 -B -m unittest ci/test_run_ci.py ci/test_run_portability.py
 
   build-test-install:
     name: ${{ matrix.os }} / ${{ matrix.compiler }} / ${{ matrix.linkage }}
@@ -45,7 +49,7 @@ jobs:
             linkage: static
             generator: Ninja
             architecture_args: ""
-            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
+            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++ --cmake-arg=-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             repository_args: ""
             tool_args: ""
             audit_elf: false
@@ -54,7 +58,7 @@ jobs:
             linkage: shared
             generator: Ninja
             architecture_args: ""
-            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
+            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++ --cmake-arg=-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             repository_args: --repository-gates
             tool_args: ""
             audit_elf: true
@@ -63,7 +67,7 @@ jobs:
             linkage: static
             generator: Ninja
             architecture_args: ""
-            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++
+            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++ --cmake-arg=-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             repository_args: ""
             tool_args: ""
             audit_elf: false
@@ -72,19 +76,19 @@ jobs:
             linkage: shared
             generator: Ninja
             architecture_args: ""
-            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++
+            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=clang --cmake-arg=-DCMAKE_CXX_COMPILER=clang++ --cmake-arg=-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             repository_args: ""
             tool_args: ""
             audit_elf: true
-          - os: ubuntu-24.04-arm
-            compiler: gcc
-            linkage: shared
-            generator: Ninja
-            architecture_args: ""
-            cmake_compilers: --cmake-arg=-DCMAKE_C_COMPILER=gcc --cmake-arg=-DCMAKE_CXX_COMPILER=g++
+          - os: windows-2022
+            compiler: msvc
+            linkage: static
+            generator: Visual Studio 17 2022
+            architecture_args: --architecture x64
+            cmake_compilers: ""
             repository_args: ""
-            tool_args: ""
-            audit_elf: true
+            tool_args: --tool-smoke
+            audit_elf: false
           - os: windows-2022
             compiler: msvc
             linkage: shared
@@ -92,7 +96,7 @@ jobs:
             architecture_args: --architecture x64
             cmake_compilers: ""
             repository_args: ""
-            tool_args: --tool-smoke
+            tool_args: ""
             audit_elf: false
     steps:
       - uses: actions/checkout@v4
@@ -113,11 +117,64 @@ jobs:
           ${{ matrix.repository_args }}
           ${{ matrix.tool_args }}
           --jobs 2
-      - name: Audit x86-64 ISA Isolation & Shared V3 ABI
+      - name: Audit ISA Isolation & Shared V3 ABI
         if: ${{ matrix.audit_elf }}
         shell: bash
         run: |
-          python3 -B scripts/audit_isa.py             --build-dir "build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}"             --require-shared
+          python3 -B scripts/audit_isa.py --build-dir "build/ci-${{ matrix.compiler }}-${{ matrix.linkage }}" --require-shared
+
+  linux-arm64-portability:
+    name: Linux ARM64 / NEON+PMULL / ABI & ISA Audit
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned-major native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-13 g++-13 ninja-build
+      - name: Run strict NEON, V3, golden, ISA audit, and package gates
+        run: |
+          python3 ci/run_portability.py native-arm64 --build-dir build/ci-portability-arm64 --install-dir build/install-portability-arm64 --jobs 2
+          cmake --build build/ci-portability-arm64 --parallel 2 --target wh3_c_consumer test_wh3
+          ./build/ci-portability-arm64/wh3_c_consumer
+          ./build/ci-portability-arm64/test_wh3 --fast
+          python3 -B scripts/audit_isa.py --build-dir build/ci-portability-arm64 --require-shared
+
+  linux-i686-portability:
+    name: Linux i686 / allocation boundaries / round trip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned-major i686 toolchain and QEMU 8.2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-13-i686-linux-gnu g++-13-i686-linux-gnu qemu-user
+      - name: Run strict 32-bit allocation and golden gates
+        run: >-
+          python3 ci/run_portability.py cross --target i686
+          --build-dir build/ci-portability-i686
+          --install-dir build/install-portability-i686
+          --jobs 2
+
+  mingw-cross:
+    name: MinGW-w64 / static+shared package ABI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 ninja-build
+      - name: Cross-build and inspect PE artifacts
+        run: >-
+          python3 ci/run_ci.py mingw
+          --build-dir build/ci-mingw
+          --install-dir build/install-mingw
+          --generator Ninja
+          --jobs 2
 
   sanitizers:
     name: ${{ matrix.name }}
@@ -138,6 +195,7 @@ jobs:
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -151,6 +209,25 @@ jobs:
           --cmake-arg=-DCMAKE_C_COMPILER=${{ matrix.cc }}
           --cmake-arg=-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           --jobs 2
+
+  v3-libfuzzer-smoke:
+    name: V3 Stateful libFuzzer + ASan+UBSan Smoke (24/24 Exports)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build wirehair_v3_stateful_fuzz
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          cmake -S . -B build/ci-v3-fuzz -G Ninja             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_C_COMPILER=clang             -DCMAKE_CXX_COMPILER=clang++             -DBUILD_TESTS=ON             -DWIREHAIR_ENABLE_LIBFUZZER=ON             "-DCMAKE_C_FLAGS=-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"             "-DCMAKE_CXX_FLAGS=-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"             "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+          cmake --build build/ci-v3-fuzz --parallel 2 --target wirehair_v3_stateful_fuzz
+      - name: Run bounded coverage-guided V3 stateful fuzz smoke
+        run: |
+          mkdir -p build/ci-v3-fuzz/artifacts
+          ./build/ci-v3-fuzz/codec/wirehair_v3_stateful_fuzz             -seed=1464358449 -runs=256 -max_len=65536 -timeout=5 -rss_limit_mb=1024             -artifact_prefix=build/ci-v3-fuzz/artifacts/             codec/fuzz/corpus/v3_stateful
 
   bindings:
     name: Language Bindings (Rust, Go, Python)
@@ -177,10 +254,10 @@ jobs:
           ./build_native.sh
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
-      - name: Test Python Bindings
+      - name: Test Python Bindings (Isolated Installed Wheel)
         run: |
           python3 -m pip install --upgrade pip pytest setuptools wheel
           python3 -m pip install --no-build-isolation ./bindings/python
-          python3 -B -m pytest bindings/python/tests
-          python3 -B -O -m pytest bindings/python/tests
-          python3 -B bindings/python/demo.py
+          python3 -P -B -m pytest bindings/python/tests
+          python3 -P -B -O -m pytest bindings/python/tests
+          (cd /tmp && python3 -P -B "$GITHUB_WORKSPACE/bindings/python/demo.py")

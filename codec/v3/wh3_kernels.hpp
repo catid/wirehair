@@ -212,17 +212,26 @@ struct Wh3Piv4Cursor<uint32_t> {
         : raw(r), lo(l), hi(h),
           mode(l == nullptr ? 0u : (h == nullptr ? 1u : 2u)) {}
     inline void next4(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define WH3_AARCH64_CURSOR_FENCE(v) __asm__("" : "+r"(v))
+#else
+#define WH3_AARCH64_CURSOR_FENCE(v) ((void)0)
+#endif
         if (mode == 1u) {
             c0 = lo[0];
+            WH3_AARCH64_CURSOR_FENCE(c0);
             c1 = lo[1];
             c2 = lo[2];
+            WH3_AARCH64_CURSOR_FENCE(c2);
             c3 = lo[3];
             lo += 4u;
         } else if (mode == 2u) {
             const uint32_t h = *hi++;
             c0 = lo[0];
+            WH3_AARCH64_CURSOR_FENCE(c0);
             c1 = lo[1];
             c2 = lo[2];
+            WH3_AARCH64_CURSOR_FENCE(c2);
             c3 = lo[3];
             lo += 4u;
             if (h != 0u) [[unlikely]] {
@@ -233,14 +242,14 @@ struct Wh3Piv4Cursor<uint32_t> {
             }
         } else {
             c0 = raw[0];
+            WH3_AARCH64_CURSOR_FENCE(c0);
             c1 = raw[1];
             c2 = raw[2];
+            WH3_AARCH64_CURSOR_FENCE(c2);
             c3 = raw[3];
             raw += 4u;
         }
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__OpenBSD__) || defined(__STRICT_ALIGNMENT__))
-        __asm__("" : "+r"(c0), "+r"(c1));
-#endif
+#undef WH3_AARCH64_CURSOR_FENCE
     }
 };
 

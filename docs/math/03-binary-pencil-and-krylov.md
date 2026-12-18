@@ -64,7 +64,7 @@ Because $`B_{\mathrm{core}} \in \mathbb{F}_2^{h_c \times m_c}`$ has full column 
 (T \oplus \theta I_{m_c})\, z = y, \qquad T := L_{\mathrm{inv}} A_{\mathrm{core}} \in \mathbb{F}_2^{m_c \times m_c}, \quad y := L_{\mathrm{inv}} r_{\mathrm{cur}}.
 ```
 
-Notice that $`T`$ is **purely binary** ($`m_c \le 48`$, fitting in $`48`$ `uint64_t` masks). Whenever the rectangular $`h \times f`$ pencil $`A_f \oplus X B_f`$ has full column rank over $`\mathbb{F}_2[X]`$ (equivalently, at least one nonzero $`f \times f`$ maximal minor), this square core uniquely determines the candidate solution $`z`$, and all $`h`$ original rows (including any $`h_c - m_c`$ overdetermined rows) are verified in Section 3.6.
+Notice that $`T`$ is **purely binary** ($`m_c \le 48`$, fitting in $`48`$ `uint64_t` masks). Whenever the rectangular $`h \times f`$ pencil $`A_f \oplus X B_f`$ has full column rank over $`\mathbb{F}_2[X]`$ (equivalently, at least one nonzero $`f \times f`$ maximal minor), this square core uniquely determines the candidate solution $`z`$, and whenever $`f \lt h`$ or $`m_c + \nu \lt h`$ all $`h`$ original heavy rows are verified as detailed in Section 3.6 (skipped when $`f = h`$ and $`m_c + \nu = h`$, where the square $`h \times h`$ pencil is a proven bijection).
 
 ---
 
@@ -150,7 +150,7 @@ Multiplying row $`j`$ by $`\theta^j`$ and XORing all $`L`$ rows cancels every in
 Because $`\deg p_i = L_i \le 48 \lt 64`$, $`p_i(\theta) \in \mathbb{F}_{2^{64}}`$ is directly the 64-bit mask `(1ULL << L_i) | chain_self_mask` (zero modular reduction). Computing $`p_0(\theta)^{-1}, \dots, p_{c-1}(\theta)^{-1}`$ once during compilation dispatches cleanly across two cases:
 
 - **$`m_c = 0`$:** No field inversion required (pure singular-$`B'`$ deflation solved the entire pencil).
-- **$`1 \le m_c \le 48`$:** One **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across all core sizes up to $`48`$, plus $`3(c - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
+- **$`1 \le m_c \le 48`$:** Precomputed `consteval` inverses and `GFNI` maps for constant singleton secondary multipliers $`p_i(\theta) \in \{2, 3\}`$ ($`L_i = 1`$), and one **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across remaining active chains up to $`48`$ plus $`3(c_{\mathrm{active}} - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
 
 At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
 
