@@ -1774,13 +1774,19 @@ WirehairV3Result wirehair_v3_decoder_init(
         (options != nullptr && wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), options, sizeof(*options)))) {
         return WirehairV3_InvalidInput;
     }
-    if (options != nullptr && options->struct_bytes == sizeof(*options) &&
-        options->external_output_buf != nullptr &&
-        options->external_output_bytes <= static_cast<uint64_t>(~size_t{0u}) &&
-        wh3_ranges_overlap(decoder_out, sizeof(*decoder_out),
-                           options->external_output_buf,
-                           static_cast<size_t>(options->external_output_bytes))) {
-        return WirehairV3_InvalidInput;
+    // P1-R3-01: Reject malformed `options->struct_bytes` BEFORE clearing `*decoder_out` so an
+    // invalid struct_bytes cannot bypass the `external_output_buf` overlap check and zero caller data!
+    if (options != nullptr) {
+        if (options->struct_bytes != sizeof(*options)) {
+            return WirehairV3_InvalidSize;
+        }
+        if (options->external_output_buf != nullptr &&
+            options->external_output_bytes <= static_cast<uint64_t>(~size_t{0u}) &&
+            wh3_ranges_overlap(decoder_out, sizeof(*decoder_out),
+                               options->external_output_buf,
+                               static_cast<size_t>(options->external_output_bytes))) {
+            return WirehairV3_InvalidInput;
+        }
     }
     *decoder_out = nullptr;
     if (desc == nullptr || arena == nullptr) return WirehairV3_InvalidInput;

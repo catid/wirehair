@@ -93,7 +93,7 @@ extern "C" {
 #define WIREHAIR_V3_MAX_BLOCKS         262144u
 #define WIREHAIR_V3_MAX_WORKERS        63u
 
-/* Standard certified V3.0 wire profile ("WHV3K001": bijective K-only PRF keys
+/* Standard certified V3.0 wire profile ("WHV3K001": injective K-only PRF key packing
    over all valid (profile_id, seed, K) with 2 <= K <= 262,144 < 2^32 via
    m0 = profile_id, m1 = (uint64_t)seed | ((uint64_t)K << 32), enabling reusable
    per-K WirehairV3EncoderPlan across arbitrary message_bytes & block_bytes). */
@@ -431,11 +431,11 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_encode_block(
      remain live and immutable across all emit_* calls).
    - Already-detached encoders (OwnedCopy, PreparedFast, or repeat detach_input)
      return WirehairV3_Success immediately in O(1).
-   - Attached BorrowedImmutable encoders with K <= 32 (Direct-Form W) copy
-     message_bytes into pre-reserved arena storage (O(message_bytes)); K > 32
-     encoders already hold materialized D_table strips (+0 B payload copy) and
-     scrub their K-entry temporary source-pointer table in O(K) on first detach
-     (O(1) on repeat calls). */
+   - Attached plan-backed BorrowedImmutable encoders with K <= 32 (Direct-Form W)
+     copy message_bytes into pre-reserved arena storage (O(message_bytes));
+     standalone encoders and K > 32 plan-backed encoders already hold materialized
+     D_table strips (+0 B payload copy) and scrub their K-entry temporary
+     source-pointer table in O(K) on first detach (O(1) on repeat calls). */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_detach_input(
     WirehairV3Encoder* encoder);
 

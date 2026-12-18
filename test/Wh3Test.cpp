@@ -428,12 +428,17 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
         const Wh3IsaTestHooks* neon_th = select_wh3_test_hooks(static_cast<uint32_t>(WirehairV3Isa_NEON));
         WH3_REQUIRE(neon_kt != nullptr && neon_kt->isa_id == static_cast<uint32_t>(WirehairV3Isa_NEON));
         WH3_REQUIRE(std::strcmp(neon_kt->name, "NEON") == 0);
+#ifndef WH3_TEST_COMPILED_NEON_PMULL
+# define WH3_TEST_COMPILED_NEON_PMULL 1
+#endif
 #if defined(__linux__)
         // Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4).
-        const bool hw_pmull = (getauxval(16UL) & (1UL << 4u)) != 0UL;
+        // P1-R3-02: Require NEON_PMULL activation iff both compiled into library and hardware-present.
+        const bool compiled_pmull = (WH3_TEST_COMPILED_NEON_PMULL != 0);
+        const bool hw_pmull       = (getauxval(16UL) & (1UL << 4u)) != 0UL;
         const Wh3KernelTable* pmull_kt  = select_wh3_kernels(static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
         const Wh3IsaTestHooks* pmull_th = select_wh3_test_hooks(static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
-        if (hw_pmull) {
+        if (compiled_pmull && hw_pmull) {
             WH3_REQUIRE(pmull_kt != nullptr && pmull_kt->isa_id == static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
             WH3_REQUIRE(std::strcmp(pmull_kt->name, "NEON_PMULL") == 0);
             WH3_REQUIRE(pmull_kt != neon_kt && pmull_th != neon_th);
@@ -2466,6 +2471,25 @@ void test_descriptor_and_edge_contracts() {
             WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan, &d_bad_prof, msg.ptr, &eop, pea.ptr, pea.len,
                 reinterpret_cast<WirehairV3Encoder**>(msg.ptr)) == WirehairV3_InvalidInput);
             WH3_REQUIRE(std::memcmp(msg.ptr, msg_head_copy, sizeof(msg_head_copy)) == 0);
+
+            // P1-R3-01: Malformed decoder options->struct_bytes with decoder_out aliasing
+            // external_output_buf MUST return InvalidSize without zeroing external_output_buf!
+            WirehairV3Requirements dreq_ovl{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&d, nullptr, &dreq_ovl) == WirehairV3_Success);
+            AlignedBuf da_ovl(static_cast<size_t>(dreq_ovl.arena_bytes));
+            AlignedBuf ext_ovl(static_cast<size_t>(K) * S);
+            std::memset(ext_ovl.ptr, 0xC7, ext_ovl.len);
+            WirehairV3DecoderOptions bad_dop{};
+            bad_dop.struct_bytes          = 4u;
+            bad_dop.options_version       = WIREHAIR_V3_API_VERSION;
+            bad_dop.external_output_buf   = ext_ovl.ptr;
+            bad_dop.external_output_bytes = ext_ovl.len;
+            WH3_REQUIRE(wirehair_v3_decoder_init(
+                &d, &bad_dop, da_ovl.ptr, da_ovl.len,
+                reinterpret_cast<WirehairV3Decoder**>(ext_ovl.ptr)) == WirehairV3_InvalidSize);
+            for (size_t b = 0u; b < sizeof(WirehairV3Decoder*); ++b) {
+                WH3_REQUIRE(ext_ovl.ptr[b] == 0xC7u);
+            }
         }
 
         // P1-04: Arena-resident PlanOptions / EncoderOptions with explicit Scalar override MUST preserve Scalar after placement-new!
@@ -3226,6 +3250,11 @@ void test_exact_size_canary_arenas() {
                 WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec_cor, rs, K + 15u + ex, S) == WirehairV3_NeedMore);
             }
             WH3_REQUIRE(wirehair_v3_decoder_try_decode(dec_cor) == WirehairV3_InvalidInput);
+            const auto* dec_cor_base = reinterpret_cast<const wirehair::v3::Wh3DecoderBase*>(dec_cor);
+            WH3_REQUIRE(dec_cor_base->magic == wirehair::v3::WH3_DECODER_MAGIC);
+            WH3_REQUIRE(!dec_cor_base->decoded_ready);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, 16u, pkt.ptr, S, nullptr) == WirehairV3_Success);
+            WH3_REQUIRE(std::memcmp(dec_cor_base->output_blocks + static_cast<size_t>(16u) * S, pkt.ptr, S) == 0);
             for (size_t g = 0u; g < 64u; ++g) {
                 WH3_REQUIRE(da_cor.ptr[g] == 0xA5u && da_cor_exact[dr.arena_bytes + g] == 0xA5u);
             }
@@ -5225,39 +5254,107 @@ void test_mined_rare_failure_witnesses() {
     std::printf("[14/14] #3703 4-Class Mined Rare-Failure Suite (%zu decode + %zu BadSeed witnesses x 5 S x %zu ISAs, 1T & real 4T MT + algebraic rank oracle)...\n",
                 dec_wits.size(), bad_wits.size(), pairs.size());
 
-    // Real multi-threaded pool + participation tracker (P2-08)
-    PortableMtPool real_pool(4u);
-    struct CountingPoolCtx {
-        PortableMtPool*       pool;
-        std::atomic<uint32_t> mt_dispatches{0u};
-        std::atomic<uint32_t> multi_thread_tasks{0u};
+    // P1-R3-03: Deterministic 4-thread modulo-partitioned executor (`idx % min(n, 4)` assigned
+    // exclusively to worker 0=caller, 1..3=background threads) so worker participation is 100%
+    // scheduling-independent even under heavy OS core contention!
+    struct Deterministic4TPool {
+        enum : uint32_t { kBg = 3u };
+        std::mutex              mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        uint64_t                epoch = 0ULL;
+        bool                    stop  = false;
+        uint32_t                task_count   = 0u;
+        uint32_t                active_lanes = 1u;
+        uint32_t                done_bg      = 0u;
+        WirehairV3TaskFn        task_fn      = nullptr;
+        void*                   task_ctx     = nullptr;
+        std::atomic<uint32_t>   mt_dispatches{0u};
+        std::atomic<uint32_t>   bg_worker_tasks{0u};
+        std::vector<std::thread> threads;
+
+        Deterministic4TPool() {
+            threads.reserve(kBg);
+            for (uint32_t lane = 1u; lane <= kBg; ++lane) {
+                threads.emplace_back([this, lane]() { worker_loop(lane); });
+            }
+        }
+        ~Deterministic4TPool() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++epoch;
+            }
+            cv_work.notify_all();
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
         void reset() noexcept {
             mt_dispatches.store(0u, std::memory_order_relaxed);
-            multi_thread_tasks.store(0u, std::memory_order_relaxed);
+            bg_worker_tasks.store(0u, std::memory_order_relaxed);
         }
-    } pool_ctx{&real_pool};
-
-    auto real_mt_pfor = [](void* vctx, uint32_t n, WirehairV3TaskFn fn, void* task_ctx) {
-        auto* c = static_cast<CountingPoolCtx*>(vctx);
-        if (n > 1u) c->mt_dispatches.fetch_add(1u, std::memory_order_relaxed);
-        struct WrapCtx {
-            CountingPoolCtx* parent;
-            WirehairV3TaskFn fn;
-            void*            task_ctx;
-            std::thread::id  caller_tid;
-        } wctx{c, fn, task_ctx, std::this_thread::get_id()};
-        PortableMtPool::cb(
-            c->pool,
-            n,
-            [](void* vw, uint32_t idx) {
-                auto* w = static_cast<WrapCtx*>(vw);
-                if (std::this_thread::get_id() != w->caller_tid) {
-                    w->parent->multi_thread_tasks.fetch_add(1u, std::memory_order_relaxed);
+        void worker_loop(uint32_t lane) {
+            uint64_t seen = 0ULL;
+            for (;;) {
+                WirehairV3TaskFn fn_local  = nullptr;
+                void*            ctx_local = nullptr;
+                uint32_t         cnt_local = 0u;
+                uint32_t         lanes_loc = 1u;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                    if (stop) return;
+                    seen      = epoch;
+                    fn_local  = task_fn;
+                    ctx_local = task_ctx;
+                    cnt_local = task_count;
+                    lanes_loc = active_lanes;
                 }
-                w->fn(w->task_ctx, idx);
-            },
-            &wctx);
-    };
+                if (lane < lanes_loc) {
+                    for (uint32_t idx = lane; idx < cnt_local; idx += lanes_loc) {
+                        bg_worker_tasks.fetch_add(1u, std::memory_order_relaxed);
+                        fn_local(ctx_local, idx);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ++done_bg;
+                    if (done_bg == kBg) cv_done.notify_one();
+                }
+            }
+        }
+        static void cb(void* vself, uint32_t n, WirehairV3TaskFn fn, void* ctx) {
+            if (n == 0u || fn == nullptr) return;
+            auto* self = static_cast<Deterministic4TPool*>(vself);
+            if (self == nullptr || n <= 1u) {
+                for (uint32_t i = 0u; i < n; ++i) fn(ctx, i);
+                return;
+            }
+            self->mt_dispatches.fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t lanes = (n < 4u) ? n : 4u;
+            {
+                std::lock_guard<std::mutex> lk(self->mu);
+                self->task_count   = n;
+                self->active_lanes = lanes;
+                self->task_fn      = fn;
+                self->task_ctx     = ctx;
+                self->done_bg      = 0u;
+                ++self->epoch;
+            }
+            self->cv_work.notify_all();
+            for (uint32_t idx = 0u; idx < n; idx += lanes) {
+                fn(ctx, idx);
+            }
+            {
+                std::unique_lock<std::mutex> lk(self->mu);
+                self->cv_done.wait(lk, [&]() { return self->done_bg == kBg; });
+                self->task_fn  = nullptr;
+                self->task_ctx = nullptr;
+            }
+        }
+    } pool_ctx;
+    auto real_mt_pfor = &Deterministic4TPool::cb;
 
     for (const auto& w : dec_wits) {
         WH3_REQUIRE(w.pkt_ids.size() == static_cast<size_t>(w.K + w.extra_needed));
@@ -5271,8 +5368,10 @@ void test_mined_rare_failure_witnesses() {
             } else if (std::strcmp(w.cls, "class2_singular_pencil_32x32") == 0) {
                 // Full binary rank (f == h == 32), yet singular 32x32 GF(2^64) pencil!
                 WH3_REQUIRE(rk.free_f == rk.h && rk.r_bin == rk.n - rk.h && (rk.r_full - rk.r_bin) < rk.h);
-            } else if (std::strcmp(w.cls, "class3_double_need_more") == 0) {
+            } else if (std::strcmp(w.cls, "class3_double_needmore_k_plus_2") == 0) {
                 WH3_REQUIRE(rk.r_bin == rk.n - rk.free_f && (rk.free_f > rk.h || (rk.r_full - rk.r_bin) < rk.free_f));
+            } else {
+                WH3_REQUIRE(false);
             }
         }
         {
@@ -5337,13 +5436,16 @@ void test_mined_rare_failure_witnesses() {
 
                     if (mt_mode == 1) {
                         WirehairV3PlanOptions pop_mt = pop;
-                        pop_mt.prefix_repair_cache = 256u;
+                        pop_mt.prefix_repair_cache = 512u; // 4 tasks x 128 repairs across all 4 workers!
                         pop_mt.exec                = mt_exec;
                         WirehairV3PlanRequirements preq_mt{};
                         WH3_REQUIRE(wirehair_v3_plan_requirements(0ULL, w.K, w.seed, &pop_mt, &preq_mt) == WirehairV3_Success);
                         AlignedBuf pa_mt(static_cast<size_t>(preq_mt.arena_bytes));
                         WirehairV3EncoderPlan* plan_mt = nullptr;
+                        pool_ctx.reset();
                         WH3_REQUIRE(wirehair_v3_plan_init(0ULL, w.K, w.seed, &pop_mt, pa_mt.ptr, pa_mt.len, &plan_mt) == WirehairV3_Success);
+                        WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
 
                         WirehairV3EncoderOptions eo_mt = eo;
                         eo_mt.source_policy = WirehairV3Source_PreparedFast;
@@ -5352,15 +5454,17 @@ void test_mined_rare_failure_witnesses() {
                         WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan_mt, &desc, &eo_mt, &ereq_mt) == WirehairV3_Success);
                         AlignedBuf ea_mt(static_cast<size_t>(ereq_mt.arena_bytes));
                         WirehairV3Encoder* enc_mt = nullptr;
+                        pool_ctx.reset();
                         WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan_mt, &desc, msg.ptr, &eo_mt, ea_mt.ptr, ea_mt.len, &enc_mt) == WirehairV3_Success);
+                        WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+
                         AlignedBuf pkts_mt(npkts * S);
                         for (size_t i = 0u; i < npkts; ++i) {
                             WH3_REQUIRE(wirehair_v3_encoder_emit_packet(
                                 enc_mt, w.pkt_ids[i], pkts_mt.ptr + i * S, S, nullptr) == WirehairV3_Success);
                         }
                         WH3_REQUIRE(std::memcmp(ref_pkts.ptr, pkts_mt.ptr, npkts * S) == 0);
-                        WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
-                        WH3_REQUIRE(pool_ctx.multi_thread_tasks.load(std::memory_order_relaxed) > 0u);
                         pool_ctx.reset();
                     }
 
@@ -5409,7 +5513,7 @@ void test_mined_rare_failure_witnesses() {
                     }
                     if (mt_mode == 1) {
                         WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
-                        WH3_REQUIRE(pool_ctx.multi_thread_tasks.load(std::memory_order_relaxed) > 0u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
                     }
                 }
             }
@@ -5437,16 +5541,26 @@ void test_mined_rare_failure_witnesses() {
                 pop.struct_bytes    = sizeof(pop);
                 pop.options_version = WIREHAIR_V3_API_VERSION;
                 pop.isa_override    = isa.ov;
+                if (S >= 1216u) {
+                    pop.prefix_repair_cache = 512u;
+                    pop.exec.parallel_for   = real_mt_pfor;
+                    pop.exec.exec_ctx       = &pool_ctx;
+                    pop.exec.max_workers    = 4u;
+                }
                 WirehairV3PlanRequirements preq{};
                 WH3_REQUIRE(wirehair_v3_plan_requirements(0ULL, bw.K, bw.bad_seed, &pop, &preq) == WirehairV3_Success);
                 AlignedBuf pa(static_cast<size_t>(preq.arena_bytes));
                 WirehairV3EncoderPlan* plan = reinterpret_cast<WirehairV3EncoderPlan*>(0x1);
                 WH3_REQUIRE(wirehair_v3_plan_init(0ULL, bw.K, bw.bad_seed, &pop, pa.ptr, pa.len, &plan) == WirehairV3_BadSeed);
                 WH3_REQUIRE(plan == nullptr);
+                pool_ctx.reset();
                 WH3_REQUIRE(wirehair_v3_plan_init(0ULL, bw.K, bw.retry_seed, &pop, pa.ptr, pa.len, &plan) == WirehairV3_Success);
                 WH3_REQUIRE(plan != nullptr);
+                if (S >= 1216u) {
+                    WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
+                    WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                }
 
-                pool_ctx.reset();
                 WirehairV3EncoderOptions eo{};
                 eo.struct_bytes    = sizeof(eo);
                 eo.options_version = WIREHAIR_V3_API_VERSION;
@@ -5471,7 +5585,14 @@ void test_mined_rare_failure_witnesses() {
                 WH3_REQUIRE(wirehair_v3_encoder_init(&d_bad, msg.ptr, &eo, ea.ptr, ea.len, &enc) == WirehairV3_BadSeed);
                 WH3_REQUIRE(enc == nullptr);
 
+                pool_ctx.reset();
                 WH3_REQUIRE(wirehair_v3_encoder_init(&d_ok, msg.ptr, &eo, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+                if (S >= 1216u) {
+                    WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
+                    WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                }
+
+                pool_ctx.reset();
                 WirehairV3Decoder* dec = nullptr;
                 WH3_REQUIRE(wirehair_v3_decoder_init(&d_ok, &dop, da.ptr, da.len, &dec) == WirehairV3_Success);
                 AlignedBuf pkt(S);
@@ -5486,7 +5607,7 @@ void test_mined_rare_failure_witnesses() {
                 WH3_REQUIRE(std::memcmp(out.ptr, msg.ptr, msg.len) == 0);
                 if (S >= 1216u) {
                     WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
-                    WH3_REQUIRE(pool_ctx.multi_thread_tasks.load(std::memory_order_relaxed) > 0u);
+                    WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
                 }
             }
         }
@@ -5510,13 +5631,23 @@ void test_mined_rare_failure_witnesses() {
                 break;
             }
         }
+#if defined(WH3_REFERENCE_VECTORS_PATH)
+        WH3_REQUIRE(found_vec != nullptr);
+#endif
         if (found_vec != nullptr) {
+            std::string tmp_path_str;
 #if defined(__unix__) || defined(__APPLE__)
             char tmp_tpl[] = "/tmp/wh3_vec_verify_XXXXXX";
             const int fd = ::mkstemp(tmp_tpl);
             WH3_REQUIRE(fd >= 0);
             ::close(fd);
-            dump_reference_vectors_json(tmp_tpl);
+            tmp_path_str = tmp_tpl;
+#else
+            char tmp_buf[L_tmpnam]{};
+            WH3_REQUIRE(std::tmpnam(tmp_buf) != nullptr);
+            tmp_path_str = tmp_buf;
+#endif
+            dump_reference_vectors_json(tmp_path_str.c_str());
             auto read_all = [](const char* path) {
                 FILE* rf = std::fopen(path, "rb");
                 WH3_REQUIRE(rf != nullptr);
@@ -5530,11 +5661,10 @@ void test_mined_rare_failure_witnesses() {
                 return buf;
             };
             const std::string expected_json = read_all(found_vec);
-            const std::string actual_json   = read_all(tmp_tpl);
-            ::unlink(tmp_tpl);
+            const std::string actual_json   = read_all(tmp_path_str.c_str());
+            std::remove(tmp_path_str.c_str());
             WH3_REQUIRE(expected_json.size() == 12958u);
             WH3_REQUIRE(actual_json == expected_json);
-#endif
         }
     }
 }

@@ -188,7 +188,7 @@ ARM_Q_SP_SPILL_RE = re.compile(
 )
 ARM_Q_FP_SPILL_RE = re.compile(
     r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
-    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:x29|fp)\b(?!\s*\]\s*,)"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:x29|fp)\b"
 )
 ARM_FP_FROM_SP_RE = re.compile(r"^(?:mov|add|sub)\s+(?:x29|fp)\s*,\s*sp\b")
 ARM_FP_PROLOGUE_SAVE_RE = re.compile(r"^(?:stp|str|stur)\s+.*\b(?:x29|fp)\b.*\[sp\b")
@@ -198,7 +198,7 @@ ARM_FP_EPILOGUE_RESTORE_RE = re.compile(
 ARM_FP_NON_SP_WRITE_RE = re.compile(
     r"^(?:mov|movz|movk|movn|fmov|add|adds|sub|subs|adr|adrp|"
     r"ldr[bhsw]*|ldur[bhsw]*|ldp|madd|msub|orr|eor|and|ubfiz|sbfiz|ubfx|sbfx|lsl|lsr|asr)\s+"
-    r"(?:[xw]29|fp)\s*,\s*(?!sp\b)"
+    r"(?:[xw]29|fp)\s*,\s*(?!sp\b|(?:[xw]29|fp)\s*,\s*#)"
 )
 
 ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
@@ -615,6 +615,7 @@ def check_arm64_disassembly_rules(
             fp_from_sp = False
             fp_non_sp_write = False
         elif ARM_FP_NON_SP_WRITE_RE.match(line):
+            fp_from_sp = False
             fp_non_sp_write = True
 
         if check_q_spills:
@@ -978,6 +979,29 @@ def run_parser_selftest() -> None:
     cfp_m, cfp_a, _ = parse_disassembly_text(cross_fn_fp)
     expect(bool(check_arm64_disassembly_rules("cross_fn_fp", cfp_m, cfp_a, check_q_spills=True)),
            "x29 provenance leaked across ARM64 function boundary")
+
+    postidx_fp_spill = (
+        "0000000000000000 <postidx_fp_spill_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tx29, sp\n"
+        "   8:\t3c8107a0\tstr\tq0, [x29], #16\n"
+        "   c:\td65f03c0\tret\n"
+    )
+    pfps_m, pfps_a, _ = parse_disassembly_text(postidx_fp_spill)
+    expect(bool(check_arm64_disassembly_rules("postidx_fp_spill_fn", pfps_m, pfps_a, check_q_spills=True)),
+           "missed post-indexed [x29], #16 stack-derived Q-register spill")
+
+    repurposed_after_fp = (
+        "0000000000000000 <repurposed_after_fp_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tx29, sp\n"
+        "   8:\taa0803fd\tmov\tx29, x8\n"
+        "   c:\t3cc107a0\tldr\tq0, [x29], #16\n"
+        "  10:\td65f03c0\tret\n"
+    )
+    rafp_m, rafp_a, _ = parse_disassembly_text(repurposed_after_fp)
+    expect(not check_arm64_disassembly_rules("repurposed_after_fp_fn", rafp_m, rafp_a, check_q_spills=True),
+           "post-indexed [x29], #16 after non-SP x29 overwrite falsely flagged as Q-stack spill")
 
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (

@@ -132,13 +132,20 @@ uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
     ok
 }
 
-fn verify_arm64_baseline_no_leak(root: &Path, is_msvc: bool, baseline_flags: &[String]) -> bool {
+fn verify_arm64_baseline_no_leak(
+    root: &Path,
+    is_msvc: bool,
+    baseline_flags: &[String],
+    extra_flags: &[&str],
+    defines: &[&str],
+    is_core_tu: bool,
+) -> bool {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
     let src_path = out_dir.join("wh3_arm64_base_noleak_probe.cpp");
     let obj_path = out_dir.join("wh3_arm64_base_noleak_probe.o");
     let probe_src = r#"
-#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2)
-#error "ARMv8.0-A baseline leaked optional Crypto/PMULL/SHA/SVE feature macro"
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) ||     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2) || defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) ||     defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) ||     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#error "ARMv8.0-A baseline leaked optional post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 feature macro"
 #endif
 int wh3_rust_arm64_base_ok = 0;
 "#;
@@ -149,7 +156,13 @@ int wh3_rust_arm64_base_ok = 0;
     for f in baseline_flags {
         b.flag(f);
     }
-    apply_opt_pgo(&mut b, is_msvc, false);
+    for &ef in extra_flags {
+        b.flag(ef);
+    }
+    for &d in defines {
+        b.define(d, "1");
+    }
+    apply_opt_pgo(&mut b, is_msvc, is_core_tu);
     let comp = b.get_compiler();
     let ok = comp
         .to_command()
@@ -455,9 +468,9 @@ fn main() {
         if probe.is_flag_supported("-mno-outline-atomics").unwrap_or(false) {
             flags.push("-mno-outline-atomics".to_string());
         }
-        if !verify_arm64_baseline_no_leak(&root, is_msvc, &flags) {
+        if !verify_arm64_baseline_no_leak(&root, is_msvc, &flags, &[], &[], false) {
             panic!(
-                "Effective AArch64 baseline compiler flags leaked __ARM_FEATURE_CRYPTO/AES/PMULL/SHA3/SVE (check CXXFLAGS / target-cpu overrides)"
+                "Effective AArch64 baseline NEON flags leaked post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 macros (check CXXFLAGS / target-cpu overrides)"
             );
         }
         flags
@@ -568,11 +581,28 @@ fn main() {
     for f in &arm64_baseline_flags {
         core.flag(f);
     }
-    if !arm64_baseline_flags.is_empty() && !is_msvc {
-        core.flag_if_supported("-mgeneral-regs-only");
-    }
+    let leaf_defs: Vec<&str> = active_leaves.iter().map(|l| l.macro_name).collect();
     for leaf in &active_leaves {
         core.define(leaf.macro_name, "1");
+    }
+    if !arm64_baseline_flags.is_empty() && !is_msvc {
+        let mut arm64_core_extra: Vec<&str> = Vec::new();
+        if all_flags_supported(&root, is_msvc, &["-mgeneral-regs-only"]) {
+            core.flag("-mgeneral-regs-only");
+            arm64_core_extra.push("-mgeneral-regs-only");
+        }
+        if !verify_arm64_baseline_no_leak(
+            &root,
+            is_msvc,
+            &arm64_baseline_flags,
+            &arm64_core_extra,
+            &leaf_defs,
+            true,
+        ) {
+            panic!(
+                "Finalized AArch64 core baseline configuration leaked post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 macros (check CXXFLAGS / target-cpu overrides)"
+            );
+        }
     }
     apply_opt_pgo(&mut core, is_msvc, true);
     core.compile("wirehair_v3_core");

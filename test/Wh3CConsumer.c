@@ -170,9 +170,21 @@ int main(void)
         fprintf(stderr, "diagnostic API check failed\n");
         return 1;
     }
+    /* High-bit 32-bit enum pass-through across C99 / C++11+ ABI boundary (0x80000000u, UINT32_MAX). */
+    if (strcmp(wirehair_v3_result_string((WirehairV3Result)0x80000000u), "WirehairV3_Unknown") != 0 ||
+        strcmp(wirehair_v3_result_string((WirehairV3Result)0xFFFFFFFFu), "WirehairV3_Unknown") != 0 ||
+        wirehair_v3_active_isa_name((WirehairV3IsaOverride)0x80000000u) != NULL ||
+        wirehair_v3_active_isa_name((WirehairV3IsaOverride)0xFFFFFFFFu) != NULL) {
+        fprintf(stderr, "high-bit 32-bit enum pass-through check failed\n");
+        return 1;
+    }
+#ifndef WH3_TEST_COMPILED_NEON_PMULL
+# define WH3_TEST_COMPILED_NEON_PMULL 1
+#endif
 #if defined(__aarch64__) && defined(__linux__)
-    /* Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4). */
-    if ((getauxval(16UL) & (1UL << 4u)) != 0UL) {
+    /* Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4).
+       P1-R3-02: Require NEON_PMULL activation iff both compiled into library and hardware-present. */
+    if (WH3_TEST_COMPILED_NEON_PMULL && ((getauxval(16UL) & (1UL << 4u)) != 0UL)) {
         if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "NEON_PMULL") != 0 ||
             strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0) {
             fprintf(stderr, "ARM64 HWCAP_PMULL host failed to activate NEON_PMULL\n");

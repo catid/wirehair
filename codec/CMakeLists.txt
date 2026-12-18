@@ -25,6 +25,20 @@ target_include_directories(wirehair_v2_policy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(wirehair_v2_policy PUBLIC ${WIREHAIR_INTERNAL_LIBRARY})
 wirehair_apply_project_options(wirehair_v2_policy)
 
+set(WIREHAIR_V2_POLICY_FUZZ_LIBRARY wirehair_v2_policy)
+if (BUILD_TESTS AND WIREHAIR_ENABLE_LIBFUZZER)
+    add_library(wirehair_v2_policy_fuzz STATIC EXCLUDE_FROM_ALL
+        ${WIREHAIR_V2_POLICY_SOURCES})
+    target_include_directories(wirehair_v2_policy_fuzz
+        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(wirehair_v2_policy_fuzz
+        PUBLIC ${WIREHAIR_INTERNAL_LIBRARY})
+    wirehair_apply_project_options(wirehair_v2_policy_fuzz)
+    target_compile_options(wirehair_v2_policy_fuzz PRIVATE
+        -fsanitize=fuzzer-no-link)
+    set(WIREHAIR_V2_POLICY_FUZZ_LIBRARY wirehair_v2_policy_fuzz)
+endif()
+
 if (BUILD_TESTS)
     # Promotional timing binaries need exact benchmark equations, but must
     # never inherit the generic test hooks or their timed TLS counters.
@@ -171,7 +185,7 @@ if (BUILD_TESTS)
     target_compile_definitions(wirehair_v2_profile_fuzz PRIVATE
         "WIREHAIR_FUZZ_TARGET_NAME=\"profile\""
         "WIREHAIR_FUZZ_CORPUS_MANIFEST=\"${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/profile/manifest.txt\"")
-    target_link_libraries(wirehair_v2_profile_fuzz wirehair_v2_policy)
+    target_link_libraries(wirehair_v2_profile_fuzz ${WIREHAIR_V2_POLICY_FUZZ_LIBRARY})
     wirehair_apply_project_options(wirehair_v2_profile_fuzz)
 
     add_executable(wirehair_v2_stateful_fuzz
@@ -180,7 +194,7 @@ if (BUILD_TESTS)
     target_compile_definitions(wirehair_v2_stateful_fuzz PRIVATE
         "WIREHAIR_FUZZ_TARGET_NAME=\"stateful\""
         "WIREHAIR_FUZZ_CORPUS_MANIFEST=\"${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/stateful/manifest.txt\"")
-    target_link_libraries(wirehair_v2_stateful_fuzz wirehair_v2_policy)
+    target_link_libraries(wirehair_v2_stateful_fuzz ${WIREHAIR_V2_POLICY_FUZZ_LIBRARY})
     wirehair_apply_project_options(wirehair_v2_stateful_fuzz)
 
     add_executable(wirehair_v2_borrowed_facade_fuzz
@@ -220,8 +234,6 @@ if (BUILD_TESTS)
             message(FATAL_ERROR
                 "WIREHAIR_ENABLE_LIBFUZZER requires Clang")
         endif()
-        target_compile_options(wirehair_v2_policy PRIVATE
-            -fsanitize=fuzzer-no-link)
         foreach(_wirehair_v2_fuzz_target IN ITEMS
                 wirehair_v2_profile_fuzz wirehair_v2_stateful_fuzz
                 wirehair_v2_borrowed_facade_fuzz wirehair_v3_stateful_fuzz)

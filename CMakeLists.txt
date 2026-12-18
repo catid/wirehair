@@ -880,6 +880,8 @@ if (BUILD_TESTS)
     set_target_properties(wh3_c_consumer PROPERTIES
         LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     wirehair_apply_project_options(wh3_c_consumer)
+    target_compile_definitions(wh3_c_consumer PRIVATE
+        "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}")
     if(NOT MSVC)
         target_compile_options(wh3_c_consumer PRIVATE
             -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
@@ -892,6 +894,8 @@ if (BUILD_TESTS)
         set_target_properties(wh3_c_consumer_shared PROPERTIES
             LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
         wirehair_apply_project_options(wh3_c_consumer_shared)
+        target_compile_definitions(wh3_c_consumer_shared PRIVATE
+            "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}")
         if(NOT MSVC)
             target_compile_options(wh3_c_consumer_shared PRIVATE
                 -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
@@ -909,6 +913,7 @@ if (BUILD_TESTS)
         target_compile_options(test_wh3 PRIVATE /constexpr:steps1000000)
     endif()
     target_compile_definitions(test_wh3 PRIVATE
+        "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}"
         "WH3_REFERENCE_VECTORS_PATH=\"${PROJECT_SOURCE_DIR}/test/vectors/wirehair_v3_reference_vectors.json\"")
     target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
     add_test(NAME test_wh3 COMMAND test_wh3)

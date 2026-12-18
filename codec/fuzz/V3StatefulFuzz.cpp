@@ -223,10 +223,10 @@ bool FuzzV3StatefulCase(
         ? static_cast<uint32_t>(kInterestingKs[(k_sel >> 1u) & 15u])
         : (2u + (static_cast<uint32_t>(k_sel >> 1u) % 96u));
 
-    // Exercise all 7 unpadded tail widths (S mod 8 in 0..7) plus multi-strip sizes!
+    // Exercise all 8 unpadded tail residues (S mod 8 in 0..7, incl. 10..14) plus multi-strip sizes!
     static const uint16_t kInterestingSizes[16] = {
-        7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u,
-        33u, 63u, 64u, 65u, 127u, 128u, 192u, 257u
+        7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u,
+        15u, 16u, 17u, 31u, 63u, 64u, 65u, 195u
     };
     const uint32_t S = kInterestingSizes[input.U8() & 15u];
     const uint32_t final_bytes = 1u + (static_cast<uint32_t>(input.U16()) % S);
@@ -388,7 +388,8 @@ bool FuzzV3StatefulCase(
     {
         const bool big_batch = (S <= 64u) && ((input.U8() & 7u) == 0u);
         const uint32_t bcnt = big_batch ? 1029u : (1u + (input.U8() % 8u));
-        std::vector<uint8_t> flat(static_cast<size_t>(bcnt) * S);
+        // Allocate +S trailing slack so `rptrs[0] + (S / 2)` stays 100% inside `flat` even when rptrs[0] is slot bcnt-1!
+        std::vector<uint8_t> flat((static_cast<size_t>(bcnt) + 1u) * S);
         std::vector<uint32_t> rids(bcnt);
         std::vector<void*> rptrs(bcnt);
         for (uint32_t i = 0u; i < bcnt; ++i) {
@@ -507,10 +508,12 @@ bool FuzzV3StatefulCase(
                     return Fail(failure, "wrong-length push_packet was not rejected");
                 }
             } else {
-                // Flip 1 byte: taints algebraic consistency if accepted as a fresh packet
+                // Flip 1 byte: taints algebraic consistency iff accepted into the pool (`Success` or `NeedMore`)
                 pkt[0] ^= 0x80u;
-                tainted_by_corrupt_packet = true;
                 const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dec, pid, pkt.data(), out_len);
+                if (rc == WirehairV3_Success || rc == WirehairV3_NeedMore) {
+                    tainted_by_corrupt_packet = true;
+                }
                 if (rc == WirehairV3_Success) solved = true;
             }
         } else if (op == 6u) {
@@ -537,8 +540,17 @@ bool FuzzV3StatefulCase(
         (void)wirehair_v3_decoder_commit_slot(dec, held_slots[i].slot, 0u, 0u);
     }
 
-    // If not tainted and not poisoned, feed honest repairs to completion and verify byte-exactness!
+    // P1-R3-04: `commit_slot` stages packets without auto-solving when < K+extra or filling the pool,
+    // so run `try_decode` after releasing held reservations (and again if `push_packet` hits `PoolFull`)!
     if (!tainted_by_corrupt_packet && !decoder_poisoned) {
+        if (!solved) {
+            const WirehairV3Result trc = wirehair_v3_decoder_try_decode(dec);
+            if (trc == WirehairV3_Success) {
+                solved = true;
+            } else if (trc != WirehairV3_NeedMore) {
+                return Fail(failure, "unexpected try_decode status on honest pre-completion pool");
+            }
+        }
         uint32_t rid = K + 100u;
         for (uint32_t extra = 0u; !solved && extra < K + 16u; ++extra, ++rid) {
             if (wirehair_v3_encoder_emit_repair(enc, rid, pkt.data(), S, nullptr) != WirehairV3_Success) {
@@ -548,6 +560,10 @@ bool FuzzV3StatefulCase(
             if (rc == WirehairV3_Success) {
                 solved = true;
             } else if (rc == WirehairV3_PoolFull) {
+                const WirehairV3Result trc = wirehair_v3_decoder_try_decode(dec);
+                if (trc == WirehairV3_Success) {
+                    solved = true;
+                }
                 break;
             } else if (rc != WirehairV3_NeedMore) {
                 return Fail(failure, "unexpected status during honest completion");

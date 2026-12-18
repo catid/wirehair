@@ -41,7 +41,7 @@ where $`\mathrm{supp}(i)`$ is drawn deterministically from a domain-separated $`
 
 Evaluating $`A_{\mathrm{heavy}} D`$ and $`B_{\mathrm{heavy}} D`$ directly over $`h = 48`$ dense binary rows would cost $`O(h N)`$ payload updates. Wirehair V3 factors both binary matrices through **$`3 m \le 261`$ compact buckets** ($`m \in [21, 87]`$, satisfying $`N \lt m^3`$ across every band):
 
-- Each column $`j \in [0, N)`$ receives a collision-free triple $`(x_j, y_j, z_j) \in \{0, \dots, m - 1\}^3`$ via uniform open-addressed sampling ($`N \le 200`$) or a full-period base-$`m`$ odometer followed by a **5-round ($`200 \lt N \le 8{,}192`$) or 3-round ($`N \gt 8{,}192`$) Generalized Feistel modular-shear bijection** on $`(\mathbb{Z}/m\mathbb{Z})^3`$.
+- Each column $`j \in [0, N)`$ receives a collision-free triple $`(x_j, y_j, z_j) \in \{0, \dots, m - 1\}^3`$ via uniform collision-free sampling ($`N \le 200`$: exact 1,024-bit bitmap dedup for $`K \le 128`$ and open-addressed hash table for $`K \in [129, 132]`$) or a full-period base-$`m`$ odometer followed by a **5-round ($`200 \lt N \le 8{,}192`$) or 3-round ($`N \gt 8{,}192`$) Generalized Feistel modular-shear bijection** on $`(\mathbb{Z}/m\mathbb{Z})^3`$.
 - Each bucket $`b \in [0, 3m)`$ carries a $`2h`$-bit binary tag pair $`(a_b, b_b) \in \mathbb{F}_2^h \times \mathbb{F}_2^h`$, defining
 
 ```math

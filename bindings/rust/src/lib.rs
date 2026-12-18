@@ -2533,4 +2533,32 @@ mod tests {
             assert_eq!(det_cross.emit_packet(pid).unwrap(), ref_auto.emit_packet(pid).unwrap());
         }
     }
+
+    #[test]
+    fn plan_options_max_threads_alias_and_bounds() {
+        let opts = PlanOptions::default().with_max_threads(4);
+        assert_eq!(opts.max_threads(), 4);
+        assert_eq!(opts.workers, 4);
+        let plan = EncoderPlan::new(48, 7, opts).expect("4-thread plan init");
+        assert_eq!(plan.info().block_count, 48);
+
+        let zero_opts = PlanOptions::default().with_max_threads(0);
+        assert_eq!(zero_opts.max_threads(), 0);
+        assert!(EncoderPlan::new(48, 7, zero_opts).is_ok());
+
+        let max_ok = PlanOptions::default().with_max_threads(MAX_WORKERS);
+        assert_eq!(max_ok.max_threads(), MAX_WORKERS);
+        assert!(EncoderPlan::requirements(48, 7, max_ok).is_ok());
+
+        let bad_opts = PlanOptions::default().with_max_threads(MAX_WORKERS + 1);
+        assert_eq!(bad_opts.max_threads(), MAX_WORKERS + 1);
+        assert_eq!(
+            EncoderPlan::requirements(48, 7, bad_opts).unwrap_err(),
+            Error::InvalidInput
+        );
+        assert_eq!(
+            EncoderPlan::new(48, 7, bad_opts).unwrap_err(),
+            Error::InvalidInput
+        );
+    }
 }

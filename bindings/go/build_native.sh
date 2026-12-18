@@ -33,8 +33,14 @@ rm -rf "$OBJ_DIR"
 mkdir -p "$OUT_DIR/include/wirehair" "$OBJ_DIR"
 cp -f "$SRC_ROOT/include/wirehair/wirehair_v3.h" "$OUT_DIR/include/wirehair/wirehair_v3.h"
 
+EXTRA_CXXFLAGS=()
+if [[ -n "${CXXFLAGS:-}" ]]; then
+    read -r -a EXTRA_CXXFLAGS <<< "$CXXFLAGS"
+fi
+
 COMMON_FLAGS=(
     -std=c++20 -O3 -fPIC
+    "${EXTRA_CXXFLAGS[@]}"
     -fno-exceptions -fno-rtti -fno-lto
     -Wall -Wextra -Wvla -Werror=vla
     -DWIREHAIR_BUILDING=1 -DWIREHAIR_STATIC=1
@@ -44,13 +50,13 @@ COMMON_FLAGS=(
 )
 
 supports_flags() {
-    "$CXX" -std=c++20 -x c++ -fsyntax-only "$@" - <<< 'int main(){return 0;}' >/dev/null 2>&1
+    "$CXX" "${COMMON_FLAGS[@]}" -x c++ -fsyntax-only "$@" - <<< 'int main(){return 0;}' >/dev/null 2>&1
 }
 
 verifies_arm64_baseline_no_leak() {
     "$CXX" "${COMMON_FLAGS[@]}" "$@" -x c++ -fsyntax-only - >/dev/null 2>&1 << 'EOF'
-#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2)
-#error "ARMv8.0-A baseline flags leaked optional Crypto/PMULL/SHA/SVE feature macro"
+#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_PMULL) ||     defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) ||     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_SVE) ||     defined(__ARM_FEATURE_SVE2) || defined(__ARM_FEATURE_ATOMICS) || defined(__ARM_FEATURE_CRC32) ||     defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16) ||     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#error "ARMv8.0-A baseline flags leaked optional post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 feature macro"
 #endif
 int wh3_go_arm64_base_ok = 0;
 EOF
@@ -139,10 +145,6 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     if supports_flags -mno-outline-atomics; then
         BASELINE_FLAGS+=(-mno-outline-atomics)
     fi
-    if ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}"; then
-        echo "error: effective AArch64 baseline flags leaked Crypto/PMULL/SHA/SVE macros (check CXXFLAGS)" >&2
-        exit 1
-    fi
     if supports_flags -mgeneral-regs-only; then
         ARM_CORE_ONLY_FLAGS+=(-mgeneral-regs-only)
     fi
@@ -155,6 +157,10 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
             break
         fi
     done
+    if ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}" ||        ! verifies_arm64_baseline_no_leak "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}"; then
+        echo "error: finalized AArch64 baseline/core flags leaked post-v8.0/Crypto/SVE/LSE/CRC32/DotProd/FP16 macros (check CXX and CXXFLAGS)" >&2
+        exit 1
+    fi
 fi
 
 PIDS=()

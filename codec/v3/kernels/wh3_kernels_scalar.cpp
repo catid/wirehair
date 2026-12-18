@@ -1974,7 +1974,7 @@ namespace {
 uint32_t g_arm64_caps = 0u;
 
 bool detect_arm64_pmull_uncached() noexcept {
-#if !defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1)
+#if !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1))
 #if defined(__APPLE__)
     int val = 0;
     size_t len = sizeof(val);
