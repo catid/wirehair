@@ -12,6 +12,11 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 namespace {
@@ -325,15 +330,38 @@ void* RunAvalancheThread(void* opaque)
 
 int RunOnSmallStack(TestContext& context)
 {
+    long raw_page = sysconf(_SC_PAGESIZE);
+    const size_t page_bytes = (raw_page > 0) ? static_cast<size_t>(raw_page) : 4096u;
+    if ((kSmallStackBytes % page_bytes) != 0u) {
+        std::fprintf(stderr, "kSmallStackBytes %zu not aligned to page size %zu\n",
+            kSmallStackBytes, page_bytes);
+        return 1;
+    }
+    const size_t map_bytes = kSmallStackBytes + 2u * page_bytes;
+    void* mapping = mmap(nullptr, map_bytes, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        std::fprintf(stderr, "mmap(%zu) failed\n", map_bytes);
+        return 1;
+    }
+    uint8_t* stack_base = static_cast<uint8_t*>(mapping) + page_bytes;
+    if (mprotect(stack_base, kSmallStackBytes, PROT_READ | PROT_WRITE) != 0) {
+        std::fprintf(stderr, "mprotect(%zu) failed\n", kSmallStackBytes);
+        munmap(mapping, map_bytes);
+        return 1;
+    }
+
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0) {
         std::fprintf(stderr, "pthread_attr_init failed\n");
+        munmap(mapping, map_bytes);
         return 1;
     }
-    if (pthread_attr_setstacksize(&attributes, kSmallStackBytes) != 0) {
-        std::fprintf(stderr, "pthread_attr_setstacksize(%zu) failed\n",
+    if (pthread_attr_setstack(&attributes, stack_base, kSmallStackBytes) != 0) {
+        std::fprintf(stderr, "pthread_attr_setstack(%zu) failed\n",
             kSmallStackBytes);
         pthread_attr_destroy(&attributes);
+        munmap(mapping, map_bytes);
         return 1;
     }
 
@@ -343,12 +371,15 @@ int RunOnSmallStack(TestContext& context)
     pthread_attr_destroy(&attributes);
     if (create_result != 0) {
         std::fprintf(stderr, "pthread_create failed: %d\n", create_result);
+        munmap(mapping, map_bytes);
         return 1;
     }
     if (pthread_join(thread, nullptr) != 0) {
         std::fprintf(stderr, "pthread_join failed\n");
+        munmap(mapping, map_bytes);
         return 1;
     }
+    munmap(mapping, map_bytes);
     return context.Result;
 }
 #endif

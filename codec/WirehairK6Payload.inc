@@ -17,14 +17,77 @@ void Scalar(void* output, const void* const* sources, const std::uint8_t* scales
 }
 
 namespace {
-#if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
-
+#if (defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && defined(__aarch64__)) || \
+    (!defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI))
 inline std::uint16_t ReadWord(const void* source)
 {
     std::uint16_t word;
     std::memcpy(&word, source, sizeof(word));
     return word;
 }
+#endif
+
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && defined(__aarch64__)
+
+// Carryless 12-lane vmull_p8 + 16-byte register vqtbl1q_u8 reduction mod 0x14D
+// (0 B of 64 KiB GF256_MUL_TABLE touched, exact 2-byte per-source guard-page safe!).
+static void ApplyNeon64(
+    void* output, const void* const* sources, const std::uint8_t* scales)
+{
+    static const GF256_ALIGNED std::uint8_t kRedLo[16] = {
+        0x00, 0x4d, 0x9a, 0xd7, 0x79, 0x34, 0xe3, 0xae,
+        0xf2, 0xbf, 0x68, 0x25, 0x8b, 0xc6, 0x11, 0x5c
+    };
+    static const GF256_ALIGNED std::uint8_t kRedHi[16] = {
+        0x00, 0xa9, 0x1f, 0xb6, 0x3e, 0x97, 0x21, 0x88,
+        0x7c, 0xd5, 0x63, 0xca, 0x42, 0xeb, 0x5d, 0xf4
+    };
+
+    uint16x8_t d16 = vdupq_n_u16(0u);
+    d16 = vsetq_lane_u16(ReadWord(sources[0]), d16, 0);
+    d16 = vsetq_lane_u16(ReadWord(sources[1]), d16, 1);
+    d16 = vsetq_lane_u16(ReadWord(sources[2]), d16, 2);
+    d16 = vsetq_lane_u16(ReadWord(sources[3]), d16, 3);
+    d16 = vsetq_lane_u16(ReadWord(sources[4]), d16, 4);
+    d16 = vsetq_lane_u16(ReadWord(sources[5]), d16, 5);
+
+    std::uint32_t sc03 = 0u;
+    std::memcpy(&sc03, scales, sizeof(sc03));
+    const std::uint64_t sc64 = static_cast<std::uint64_t>(sc03) |
+                               (static_cast<std::uint64_t>(ReadWord(scales + 4)) << 32);
+    const uint8x8_t sc8 = vreinterpret_u8_u64(vcreate_u64(sc64));
+    const uint8x16_t coeff = vcombine_u8(vzip1_u8(sc8, sc8), vzip2_u8(sc8, sc8));
+    const uint8x16_t data = vreinterpretq_u8_u16(d16);
+
+    const uint16x8_t prod = veorq_u16(
+        vreinterpretq_u16_p16(vmull_p8(
+            vreinterpret_p8_u8(vget_low_u8(data)),
+            vreinterpret_p8_u8(vget_low_u8(coeff)))),
+        vreinterpretq_u16_p16(vmull_p8(
+            vreinterpret_p8_u8(vget_high_u8(data)),
+            vreinterpret_p8_u8(vget_high_u8(coeff)))));
+
+    const uint32x2_t p32 = vreinterpret_u32_u16(
+        veor_u16(vget_low_u16(prod), vget_high_u16(prod)));
+    const uint16x4_t red_pair = vreinterpret_u16_u32(
+        veor_u32(p32, vext_u32(p32, p32, 1)));
+    const uint8x16_t pbytes = vcombine_u8(
+        vreinterpret_u8_u16(red_pair), vdup_n_u8(0u));
+    const uint8x16_t hi_idx = vuzp2q_u8(pbytes, pbytes);
+    const uint8x16_t lo_bytes = vuzp1q_u8(pbytes, pbytes);
+    const uint8x16_t m0f = vdupq_n_u8(0x0fu);
+    const uint8x16_t out_v = veorq_u8(
+        lo_bytes,
+        veorq_u8(
+            vqtbl1q_u8(vld1q_u8(kRedLo), vandq_u8(hi_idx, m0f)),
+            vqtbl1q_u8(vld1q_u8(kRedHi), vshrq_n_u8(hi_idx, 4))));
+    const std::uint16_t result = vgetq_lane_u16(vreinterpretq_u16_u8(out_v), 0);
+    std::memcpy(output, &result, sizeof(result));
+}
+
+#endif
+
+#if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
 
 static GF256_GFNI_TARGET void ApplyTarget(
     void* output, const void* const* sources, const std::uint8_t* scales)
@@ -73,6 +136,12 @@ bool Available()
 
 void Apply(void* output, const void* const* sources, const std::uint8_t* scales)
 {
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && defined(__aarch64__)
+    if (CpuHasNeon) {
+        ApplyNeon64(output, sources, scales);
+        return;
+    }
+#endif
 #if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
     if (CpuHasTargetGFNI && CpuHasAVX2) {
         ApplyTarget(output, sources, scales);

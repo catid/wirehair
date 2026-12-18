@@ -265,6 +265,24 @@ inline bool isa_wants_panel_lut32(uint32_t isa_id) noexcept {
     return (isa_id == 2u || isa_id == 3u || isa_id == 5u || isa_id == 7u || isa_id == 8u);
 }
 
+inline constexpr bool isa_is_arm_neon(uint32_t isa_id) noexcept {
+    return (isa_id == static_cast<uint32_t>(WirehairV3Isa_NEON)) ||
+           (isa_id == static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
+}
+
+inline constexpr uint32_t choose_decoder_strip_group(uint32_t k,
+                                                     uint32_t num_strips_64,
+                                                     uint32_t max_strip_workers,
+                                                     bool has_inplace_w) noexcept {
+    if (!has_inplace_w || num_strips_64 < 64u) return 1u;
+    // For >= 16 KiB blocks (num_strips_64 >= 256), 4x d_stripe (2 solved + 2 staged = 128B cache line)
+    // enables staged_dec_ptrs across all K > 64 while using LESS RAM than 8x at K <= 512 and <= 1.6% at large K.
+    if (num_strips_64 >= 256u && k > 64u && max_strip_workers <= 2u) return 4u;
+    if (k <= 512u)  return 8u;
+    if (k <= 1024u) return 4u;
+    return 1u;
+}
+
 consteval uint64_t gf64_mul_consteval(uint64_t a, uint64_t b) noexcept {
     uint64_t p = 0ULL;
     for (uint32_t i = 0u; i < 64u; ++i) {
@@ -5760,6 +5778,15 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                                (ctx->miss_view->lo_cnt == 0u);
         const bool direct_idx =
             (ctx->kt->isa_id == static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI));
+        const uint64_t total_out_b = static_cast<uint64_t>(ctx->k) * ctx->block_bytes;
+        const uint64_t miss_out_b  = static_cast<uint64_t>(ctx->cached_miss) * ctx->block_bytes;
+        const bool allow_nt_grp =
+            !(ctx->num_workers > 1u && ctx->block_bytes >= 32768u && ctx->k <= 4096u);
+        const bool want_nt_grp = allow_nt_grp &&
+                                 ((ctx->block_bytes & 63u) == 0u) &&
+                                 (total_out_b > (32ULL << 20)) &&
+                                 ((ctx->block_bytes >= 32768u && miss_out_b >= (16ULL << 20)) ||
+                                  (ctx->d_stripe_bytes >= (4ULL << 20) && miss_out_b >= (32ULL << 20)));
         void* tile_ptrs[32];
 
         const uint32_t eff_grp  = (ctx->staged_ptrs != nullptr && ctx->strip_group == 4u) ? 2u : ctx->strip_group;
@@ -5845,6 +5872,7 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                     constexpr uint32_t kPktTile = 32u;
                     for (uint32_t bm = 0u; bm < ctx->cached_miss; bm += kPktTile) {
                         const uint32_t cnt = (ctx->cached_miss - bm < kPktTile) ? (ctx->cached_miss - bm) : kPktTile;
+                        const bool is_last_pkt_tile = (bm + cnt >= ctx->cached_miss) && (s + gc >= s_end);
                         const uint32_t* sub_ids = ctx->miss_view->miss_ids_u32 + bm;
                         const ColIdx*   sub_c   = flat_cols + static_cast<size_t>(bm) * ctx->max_supp_deg;
                         if (!direct_idx) {
@@ -5856,26 +5884,32 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                             const size_t off = static_cast<size_t>(s + g) * 64u;
                             const size_t rem = static_cast<size_t>(ctx->total_u64_bytes) - off;
                             const size_t sl  = (rem < 64u) ? rem : 64u;
+                            const bool is_final_nt = is_last_pkt_tile && (g + 1u == gc);
+                            const uint32_t deg_arg = (want_nt_grp && sl == 64u)
+                                ? (is_final_nt
+                                    ? (ctx->max_supp_deg | WH3_EMIT_FLAG_STREAM_NT)
+                                    : (ctx->max_supp_deg | WH3_EMIT_FLAG_STREAM_NT | WH3_EMIT_FLAG_STREAM_NT_NOFENCE))
+                                : ctx->max_supp_deg;
                             const uint8_t* dg = base + static_cast<size_t>(g) * ctx->d_stripe_bytes;
                             if (direct_idx) {
                                 if constexpr (sizeof(ColIdx) == 2u) {
                                     ctx->kt->emit_sparse_64_u16(
                                         dg, reinterpret_cast<const uint16_t*>(sub_c), sub_ids,
-                                        cnt, ctx->max_supp_deg, nullptr, ctx->output_blocks, ctx->block_bytes, off, sl);
+                                        cnt, deg_arg, nullptr, ctx->output_blocks, ctx->block_bytes, off, sl);
                                 } else {
                                     ctx->kt->emit_sparse_64_u32(
                                         dg, reinterpret_cast<const uint32_t*>(sub_c), sub_ids,
-                                        cnt, ctx->max_supp_deg, nullptr, ctx->output_blocks, ctx->block_bytes, off, sl);
+                                        cnt, deg_arg, nullptr, ctx->output_blocks, ctx->block_bytes, off, sl);
                                 }
                             } else {
                                 if constexpr (sizeof(ColIdx) == 2u) {
                                     ctx->kt->emit_sparse_64_u16(
                                         dg, reinterpret_cast<const uint16_t*>(sub_c), nullptr,
-                                        cnt, ctx->max_supp_deg, tile_ptrs, nullptr, 0u, off, sl);
+                                        cnt, deg_arg, tile_ptrs, nullptr, 0u, off, sl);
                                 } else {
                                     ctx->kt->emit_sparse_64_u32(
                                         dg, reinterpret_cast<const uint32_t*>(sub_c), nullptr,
-                                        cnt, ctx->max_supp_deg, tile_ptrs, nullptr, 0u, off, sl);
+                                        cnt, deg_arg, tile_ptrs, nullptr, 0u, off, sl);
                                 }
                             }
                         }
@@ -5958,10 +5992,11 @@ WirehairV3Result pc_encoder_compile_plan_impl(Wh3EncoderBase* enc) noexcept {
     Wh3BumpArena arena;
     arena.init(enc->plan_ws, enc->plan_ws_bytes);
     CompiledSystemT<ColIdx>* sys = nullptr;
-    const uint32_t enc_comp_lim =
-        (enc->num_strips_64 >= 64u ||
-         (enc->num_strips_64 >= 16u && (enc->max_strip_workers == 1u || enc->K > 256u)))
-            ? 1024u : 64u;
+    const uint32_t enc_comp_lim = isa_is_arm_neon(enc->kernels->isa_id)
+        ? 64u
+        : ((enc->num_strips_64 >= 64u ||
+            (enc->num_strips_64 >= 16u && (enc->max_strip_workers == 1u || enc->K > 256u)))
+               ? 1024u : 64u);
     const WirehairV3Result rc = compile_pc_system<ColIdx>(
         enc->pm, enc->keys, *enc->kernels, &enc->exec,
         enc->pm.default_ucap, nullptr, enc->K, (enc->num_strips_64 >= 2u),
@@ -7189,7 +7224,8 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
     const uint32_t nw = (num_strips_64 > 0u)
         ? ((dec->max_strip_workers < num_strips_64) ? dec->max_strip_workers : num_strips_64)
         : 1u;
-    const uint32_t dec_strip_grp = (num_strips_64 >= 64u && w_buf_b == 0u) ? ((pm.k <= 512u) ? 8u : ((pm.k <= 1024u) ? 4u : 1u)) : 1u;
+    const uint32_t dec_strip_grp = choose_decoder_strip_group(
+        pm.k, num_strips_64, dec->max_strip_workers, (w_buf_b == 0u));
     uint8_t* const stack_ab_1t = (nw == 1u) ? opt_stack_ab : nullptr;
     const size_t ab_buf_b      = (stack_ab_1t != nullptr) ? 0u : wh3_align_up_64(h2_blk * 512u);
     const size_t worker_full_stride = static_cast<size_t>(dec_strip_grp) * d_str_b + w_buf_b + shared_b + ab_buf_b;
@@ -8012,10 +8048,13 @@ WirehairV3Result pc_decoder_compile_impl(Wh3DecoderBase* dec,
         (isa_id == WirehairV3Isa_AVX512) ||
         (isa_id == WirehairV3Isa_AVX512_GFNI);
     const uint32_t min_wide_strips = fast_composed_isa ? 6u : 64u;
+    const uint32_t dec_comp_lim = isa_is_arm_neon(isa_id)
+        ? 64u
+        : ((dec_strips_64 >= min_wide_strips) ? 256u : 64u);
     const WirehairV3Result crc = compile_pc_system<ColIdx>(
         dec->pm, dec->keys, *dec->kernels, &dec->exec,
         dec->pm.default_ucap, dec->rx_ids, dec->committed_count, false,
-        ((dec_strips_64 >= min_wide_strips) ? 256u : 64u), &arena, &sys);
+        dec_comp_lim, &arena, &sys);
     if (crc != WirehairV3_Success) {
         return crc;
     }
@@ -8256,12 +8295,13 @@ WirehairV3Result pc_plan_compile_impl(Wh3EncoderPlanBase* plan,
     Wh3BumpArena arena;
     arena.init(plan->plan_ws, plan->plan_ws_bytes);
     CompiledSystemT<ColIdx>* sys = nullptr;
-    // Compile with `comp_k_lim = 1024u` & `allow_lut32 = true` so a single cached plan
-    // carries composed panels & compact lut32 across all block sizes S in [7 B .. 64 MiB]!
+    // Compile with `comp_k_lim = 1024u` (64u on non-GFNI ARM64 NEON where sparse peeling + small R_lut32 wins for K > 64)
+    // & `allow_lut32 = true` so a single cached plan works across all block sizes S in [7 B .. 64 MiB]!
+    const uint32_t plan_comp_lim = isa_is_arm_neon(plan->kernels->isa_id) ? 64u : 1024u;
     const WirehairV3Result rc = compile_pc_system<ColIdx>(
         plan->pm, plan->keys, *plan->kernels, opt_exec,
         plan->pm.default_ucap, nullptr, plan->K, true,
-        1024u, &arena, &sys);
+        plan_comp_lim, &arena, &sys);
     if (rc != WirehairV3_Success) {
         return (rc == WirehairV3_NeedMore) ? WirehairV3_BadSeed : rc;
     }
@@ -8333,7 +8373,7 @@ WirehairV3Result pc_plan_compile_impl(Wh3EncoderPlanBase* plan,
             arena.rewind(sys_end64);
 
             SolverBudget bud{};
-            if (!compute_solver_budget(pm, K, pm.default_ucap, false, 1024u, &bud, false)) {
+            if (!compute_solver_budget(pm, K, pm.default_ucap, false, plan_comp_lim, &bud, false)) {
                 return WirehairV3_InvalidSize;
             }
             uint8_t* id_blocks    = arena.alloc<uint8_t>(static_cast<size_t>(K) * 64u);
@@ -8732,7 +8772,8 @@ bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
         }
     }
 
-    const uint32_t dec_strip_grp = (num_strips_64 >= 64u && bud.decoder_w_buf_bytes == 0u) ? ((pm.k <= 512u) ? 8u : ((pm.k <= 1024u) ? 4u : 1u)) : 1u;
+    const uint32_t dec_strip_grp = choose_decoder_strip_group(
+        pm.k, num_strips_64, nw, (bud.decoder_w_buf_bytes == 0u));
     const size_t stage_ptrs_b    = (dec_strip_grp == 4u)
         ? wh3_align_up_64(static_cast<size_t>(max_pkts) * sizeof(const uint8_t*))
         : 0u;

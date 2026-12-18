@@ -89,6 +89,24 @@ static GF256_FORCE_INLINE void gf256_storeu32(void* p, uint32_t v)
 #include <fcntl.h>
 #include <elf.h>
 #include <linux/auxvec.h>
+#if defined(__aarch64__) && defined(__has_include)
+# if __has_include(<sys/auxv.h>)
+#  include <sys/auxv.h>
+#  define GF256_HAS_LINUX_GETAUXVAL 1
+# endif
+#endif
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <sys/sysctl.h>
+#endif
+
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && \
+    defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#define GF256_TRY_TARGET_NEON_SHA3 1
+#define GF256_NEON_SHA3_TARGET __attribute__((target("+sha3")))
+#define GF256_NEON_EOR3_U8(dst, a, b, c) \
+    __asm__("eor3 %0.16b, %1.16b, %2.16b, %3.16b" : "=w"(dst) : "w"(a), "w"(b), "w"(c))
 #endif
 
 //------------------------------------------------------------------------------
@@ -412,6 +430,9 @@ static bool CpuHasNeon = true;      // if AARCH64, then we have NEON for sure...
 static bool CpuHasNeon = false;     // if not, then we have to check at runtime.
 #  endif
 # endif
+# if defined(GF256_TRY_TARGET_NEON_SHA3)
+static bool CpuHasNeonSha3 = false;
+# endif
 #endif
 
 #if !defined(GF256_TARGET_MOBILE)
@@ -620,6 +641,25 @@ static void gf256_architecture_init()
 #if defined(LINUX_ARM)
     // Check for NEON support on other ARM/Linux platforms
     checkLinuxARMNeonCapabilities(CpuHasNeon);
+#endif
+
+#if defined(GF256_TRY_TARGET_NEON_SHA3)
+# if defined(__APPLE__)
+    {
+        int sha3_val = 0;
+        size_t sha3_len = sizeof(sha3_val);
+        if (sysctlbyname("hw.optional.arm.FEAT_SHA3", &sha3_val, &sha3_len, nullptr, 0) == 0 &&
+            sha3_len == sizeof(sha3_val))
+        {
+            CpuHasNeonSha3 = (sha3_val != 0);
+        }
+    }
+# elif defined(GF256_HAS_LINUX_GETAUXVAL)
+    {
+        const unsigned long kHwcapSha3 = (1UL << 17);
+        CpuHasNeonSha3 = (getauxval(AT_HWCAP) & kHwcapSha3) != 0UL;
+    }
+# endif
 #endif
 
 #endif //GF256_TRY_NEON
@@ -1668,6 +1708,51 @@ static __attribute__((noinline)) bool gf256_try_addset_multi_mem_avx2_target(
 
 #endif
 
+#if defined(GF256_TRY_TARGET_NEON_SHA3)
+static GF256_NEON_SHA3_TARGET int gf256_add2_mem_neon_sha3(
+    uint8_t* GF256_RESTRICT z,
+    const uint8_t* GF256_RESTRICT x,
+    const uint8_t* GF256_RESTRICT y,
+    int bytes)
+{
+    int offset = 0;
+    for (; offset + 64 <= bytes; offset += 64)
+    {
+        uint8x16_t r0, r1, r2, r3;
+        const uint8x16_t z0 = vld1q_u8(z + offset);
+        const uint8x16_t z1 = vld1q_u8(z + offset + 16);
+        const uint8x16_t z2 = vld1q_u8(z + offset + 32);
+        const uint8x16_t z3 = vld1q_u8(z + offset + 48);
+        const uint8x16_t x0 = vld1q_u8(x + offset);
+        const uint8x16_t x1 = vld1q_u8(x + offset + 16);
+        const uint8x16_t x2 = vld1q_u8(x + offset + 32);
+        const uint8x16_t x3 = vld1q_u8(x + offset + 48);
+        const uint8x16_t y0 = vld1q_u8(y + offset);
+        const uint8x16_t y1 = vld1q_u8(y + offset + 16);
+        const uint8x16_t y2 = vld1q_u8(y + offset + 32);
+        const uint8x16_t y3 = vld1q_u8(y + offset + 48);
+        GF256_NEON_EOR3_U8(r0, z0, x0, y0);
+        GF256_NEON_EOR3_U8(r1, z1, x1, y1);
+        GF256_NEON_EOR3_U8(r2, z2, x2, y2);
+        GF256_NEON_EOR3_U8(r3, z3, x3, y3);
+        vst1q_u8(z + offset,      r0);
+        vst1q_u8(z + offset + 16, r1);
+        vst1q_u8(z + offset + 32, r2);
+        vst1q_u8(z + offset + 48, r3);
+    }
+    for (; offset + 16 <= bytes; offset += 16)
+    {
+        uint8x16_t r0;
+        const uint8x16_t z0 = vld1q_u8(z + offset);
+        const uint8x16_t x0 = vld1q_u8(x + offset);
+        const uint8x16_t y0 = vld1q_u8(y + offset);
+        GF256_NEON_EOR3_U8(r0, z0, x0, y0);
+        vst1q_u8(z + offset, r0);
+    }
+    return offset;
+}
+#endif
+
 extern "C" void gf256_add2_mem(void * GF256_RESTRICT vz, const void * GF256_RESTRICT vx,
                                const void * GF256_RESTRICT vy, int bytes)
 {
@@ -1685,6 +1770,36 @@ extern "C" void gf256_add2_mem(void * GF256_RESTRICT vz, const void * GF256_REST
     // Handle multiples of 64 bytes
     if (CpuHasNeon)
     {
+#  if defined(GF256_TRY_TARGET_NEON_SHA3)
+        if (CpuHasNeonSha3 && bytes >= 16)
+        {
+            const int done = gf256_add2_mem_neon_sha3(
+                reinterpret_cast<uint8_t*>(z16),
+                reinterpret_cast<const uint8_t*>(x16),
+                reinterpret_cast<const uint8_t*>(y16),
+                bytes);
+            z16 += done / 16;
+            x16 += done / 16;
+            y16 += done / 16;
+            bytes -= done;
+        }
+#  endif
+        while (bytes >= 64)
+        {
+            const GF256_M128 z0 = vld1q_u8((const uint8_t*)(z16 + 0));
+            const GF256_M128 z1 = vld1q_u8((const uint8_t*)(z16 + 1));
+            const GF256_M128 z2 = vld1q_u8((const uint8_t*)(z16 + 2));
+            const GF256_M128 z3 = vld1q_u8((const uint8_t*)(z16 + 3));
+            const GF256_M128 xy0 = veorq_u8(vld1q_u8((const uint8_t*)(x16 + 0)), vld1q_u8((const uint8_t*)(y16 + 0)));
+            const GF256_M128 xy1 = veorq_u8(vld1q_u8((const uint8_t*)(x16 + 1)), vld1q_u8((const uint8_t*)(y16 + 1)));
+            const GF256_M128 xy2 = veorq_u8(vld1q_u8((const uint8_t*)(x16 + 2)), vld1q_u8((const uint8_t*)(y16 + 2)));
+            const GF256_M128 xy3 = veorq_u8(vld1q_u8((const uint8_t*)(x16 + 3)), vld1q_u8((const uint8_t*)(y16 + 3)));
+            vst1q_u8((uint8_t*)(z16 + 0), veorq_u8(z0, xy0));
+            vst1q_u8((uint8_t*)(z16 + 1), veorq_u8(z1, xy1));
+            vst1q_u8((uint8_t*)(z16 + 2), veorq_u8(z2, xy2));
+            vst1q_u8((uint8_t*)(z16 + 3), veorq_u8(z3, xy3));
+            bytes -= 64, x16 += 4, y16 += 4, z16 += 4;
+        }
         // Handle multiples of 16 bytes
         while (bytes >= 16)
         {
@@ -1847,6 +1962,32 @@ static GF256_FORCE_INLINE void gf256_xor_multi_fixed(
 # if defined(GF256_TRY_NEON)
     if (CpuHasNeon)
     {
+        while (bytes >= 64)
+        {
+            const uint8_t* const base0 = SetDestination ?
+                reinterpret_cast<const uint8_t*>(srcs[0]) + offset :
+                z + offset;
+            uint8x16_t acc0 = vld1q_u8(base0);
+            uint8x16_t acc1 = vld1q_u8(base0 + 16u);
+            uint8x16_t acc2 = vld1q_u8(base0 + 32u);
+            uint8x16_t acc3 = vld1q_u8(base0 + 48u);
+            const unsigned first_source = SetDestination ? 1u : 0u;
+            for (unsigned j = first_source; j < SrcCount; ++j)
+            {
+                const uint8_t* const sj =
+                    reinterpret_cast<const uint8_t*>(srcs[j]) + offset;
+                acc0 = veorq_u8(acc0, vld1q_u8(sj));
+                acc1 = veorq_u8(acc1, vld1q_u8(sj + 16u));
+                acc2 = veorq_u8(acc2, vld1q_u8(sj + 32u));
+                acc3 = veorq_u8(acc3, vld1q_u8(sj + 48u));
+            }
+            vst1q_u8(z + offset,       acc0);
+            vst1q_u8(z + offset + 16u, acc1);
+            vst1q_u8(z + offset + 32u, acc2);
+            vst1q_u8(z + offset + 48u, acc3);
+            offset += 64u;
+            bytes -= 64;
+        }
         while (bytes >= 16)
         {
             uint8x16_t acc = SetDestination ?
@@ -2016,6 +2157,45 @@ static GF256_FORCE_INLINE void gf256_xor_multi_generic(
 {
     unsigned offset = 0;
 
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON)
+    if (CpuHasNeon)
+    {
+        const int first_source = SetDestination ? 1 : 0;
+        while (bytes >= 64)
+        {
+            const uint8_t* const base0 = SetDestination ? (srcs[0] + offset) : (z + offset);
+            uint8x16_t acc0 = vld1q_u8(base0);
+            uint8x16_t acc1 = vld1q_u8(base0 + 16u);
+            uint8x16_t acc2 = vld1q_u8(base0 + 32u);
+            uint8x16_t acc3 = vld1q_u8(base0 + 48u);
+            for (int j = first_source; j < src_count; ++j)
+            {
+                const uint8_t* const sj = srcs[j] + offset;
+                acc0 = veorq_u8(acc0, vld1q_u8(sj));
+                acc1 = veorq_u8(acc1, vld1q_u8(sj + 16u));
+                acc2 = veorq_u8(acc2, vld1q_u8(sj + 32u));
+                acc3 = veorq_u8(acc3, vld1q_u8(sj + 48u));
+            }
+            vst1q_u8(z + offset,       acc0);
+            vst1q_u8(z + offset + 16u, acc1);
+            vst1q_u8(z + offset + 32u, acc2);
+            vst1q_u8(z + offset + 48u, acc3);
+            offset += 64u;
+            bytes -= 64;
+        }
+        while (bytes >= 16)
+        {
+            uint8x16_t acc = vld1q_u8(SetDestination ? (srcs[0] + offset) : (z + offset));
+            for (int j = first_source; j < src_count; ++j) {
+                acc = veorq_u8(acc, vld1q_u8(srcs[j] + offset));
+            }
+            vst1q_u8(z + offset, acc);
+            offset += 16u;
+            bytes -= 16;
+        }
+    }
+#endif
+
     while (bytes >= 8)
     {
         uint64_t acc = gf256_loadu64(
@@ -2104,7 +2284,13 @@ extern "C" void gf256_add_multi_mem(
         case 6:  gf256_xor_multi_fixed<6, false>(z, vsrcs, bytes);  return;
         case 7:  gf256_xor_multi_fixed<7, false>(z, vsrcs, bytes);  return;
         case 8:  gf256_xor_multi_fixed<8, false>(z, vsrcs, bytes);  return;
+        case 9:  gf256_xor_multi_fixed<9, false>(z, vsrcs, bytes);  return;
+        case 10: gf256_xor_multi_fixed<10, false>(z, vsrcs, bytes); return;
+        case 11: gf256_xor_multi_fixed<11, false>(z, vsrcs, bytes); return;
         case 12: gf256_xor_multi_fixed<12, false>(z, vsrcs, bytes); return;
+        case 13: gf256_xor_multi_fixed<13, false>(z, vsrcs, bytes); return;
+        case 14: gf256_xor_multi_fixed<14, false>(z, vsrcs, bytes); return;
+        case 15: gf256_xor_multi_fixed<15, false>(z, vsrcs, bytes); return;
         case 16: gf256_xor_multi_fixed<16, false>(z, vsrcs, bytes); return;
         default:
         {
@@ -2931,26 +3117,50 @@ extern "C" void gf256_mul_mem(void * vz, const void * vx, uint8_t y, int bytes)
     if (bytes >= 16 && CpuHasNeon)
     {
         // Partial product tables; see above
-        const GF256_M128 table_lo_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
-        const GF256_M128 table_hi_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
+        const GF256_M128 table_lo_y = vld1q_u8((const uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
+        const GF256_M128 table_hi_y = vld1q_u8((const uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
 
         // clr_mask = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
         const GF256_M128 clr_mask = vdupq_n_u8(0x0f);
 
-        // Handle multiples of 16 bytes
-        do
+        // Handle multiples of 64 bytes with 4 independent dependency chains
+        while (bytes >= 64)
         {
-            // See above comments for details
-            GF256_M128 x0 = vld1q_u8((uint8_t*)x16);
-            GF256_M128 l0 = vandq_u8(x0, clr_mask);
-            x0 = vshrq_n_u8(x0, 4);
-            GF256_M128 h0 = vandq_u8(x0, clr_mask);
-            l0 = vqtbl1q_u8(table_lo_y, l0);
-            h0 = vqtbl1q_u8(table_hi_y, h0);
+            const uint8_t* xp = reinterpret_cast<const uint8_t*>(x16);
+            uint8_t* zp = reinterpret_cast<uint8_t*>(z16);
+            const GF256_M128 x0 = vld1q_u8(xp + 0);
+            const GF256_M128 x1 = vld1q_u8(xp + 16);
+            const GF256_M128 x2 = vld1q_u8(xp + 32);
+            const GF256_M128 x3 = vld1q_u8(xp + 48);
+            const GF256_M128 p0 = veorq_u8(
+                vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask)),
+                vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4)));
+            const GF256_M128 p1 = veorq_u8(
+                vqtbl1q_u8(table_lo_y, vandq_u8(x1, clr_mask)),
+                vqtbl1q_u8(table_hi_y, vshrq_n_u8(x1, 4)));
+            const GF256_M128 p2 = veorq_u8(
+                vqtbl1q_u8(table_lo_y, vandq_u8(x2, clr_mask)),
+                vqtbl1q_u8(table_hi_y, vshrq_n_u8(x2, 4)));
+            const GF256_M128 p3 = veorq_u8(
+                vqtbl1q_u8(table_lo_y, vandq_u8(x3, clr_mask)),
+                vqtbl1q_u8(table_hi_y, vshrq_n_u8(x3, 4)));
+            vst1q_u8(zp + 0,  p0);
+            vst1q_u8(zp + 16, p1);
+            vst1q_u8(zp + 32, p2);
+            vst1q_u8(zp + 48, p3);
+            bytes -= 64, x16 += 4, z16 += 4;
+        }
+
+        // Handle multiples of 16 bytes
+        while (bytes >= 16)
+        {
+            const GF256_M128 x0 = vld1q_u8((const uint8_t*)x16);
+            const GF256_M128 l0 = vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask));
+            const GF256_M128 h0 = vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4));
             vst1q_u8((uint8_t*)z16, veorq_u8(l0, h0));
 
             bytes -= 16, ++x16, ++z16;
-        } while (bytes >= 16);
+        }
     }
 #endif
 #else
@@ -3095,6 +3305,372 @@ extern "C" void gf256_mul_mem(void * vz, const void * vx, uint8_t y, int bytes)
     }
 }
 
+#if defined(GF256_TRY_TARGET_NEON_SHA3)
+static GF256_NEON_SHA3_TARGET int gf256_muladd_mem_neon_sha3(
+    uint8_t* GF256_RESTRICT z,
+    const uint8_t* GF256_RESTRICT x,
+    uint8_t y,
+    int bytes)
+{
+    const uint8x16_t table_lo_y = vld1q_u8(
+        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + y));
+    const uint8x16_t table_hi_y = vld1q_u8(
+        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + y));
+    const uint8x16_t clr_mask = vdupq_n_u8(0x0f);
+    int offset = 0;
+
+    for (; offset + 64 <= bytes; offset += 64)
+    {
+        const uint8x16_t x0 = vld1q_u8(x + offset);
+        const uint8x16_t x1 = vld1q_u8(x + offset + 16);
+        const uint8x16_t x2 = vld1q_u8(x + offset + 32);
+        const uint8x16_t x3 = vld1q_u8(x + offset + 48);
+        const uint8x16_t z0 = vld1q_u8(z + offset);
+        const uint8x16_t z1 = vld1q_u8(z + offset + 16);
+        const uint8x16_t z2 = vld1q_u8(z + offset + 32);
+        const uint8x16_t z3 = vld1q_u8(z + offset + 48);
+        uint8x16_t r0, r1, r2, r3;
+        GF256_NEON_EOR3_U8(r0, z0,
+            vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask)),
+            vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4)));
+        GF256_NEON_EOR3_U8(r1, z1,
+            vqtbl1q_u8(table_lo_y, vandq_u8(x1, clr_mask)),
+            vqtbl1q_u8(table_hi_y, vshrq_n_u8(x1, 4)));
+        GF256_NEON_EOR3_U8(r2, z2,
+            vqtbl1q_u8(table_lo_y, vandq_u8(x2, clr_mask)),
+            vqtbl1q_u8(table_hi_y, vshrq_n_u8(x2, 4)));
+        GF256_NEON_EOR3_U8(r3, z3,
+            vqtbl1q_u8(table_lo_y, vandq_u8(x3, clr_mask)),
+            vqtbl1q_u8(table_hi_y, vshrq_n_u8(x3, 4)));
+        vst1q_u8(z + offset,      r0);
+        vst1q_u8(z + offset + 16, r1);
+        vst1q_u8(z + offset + 32, r2);
+        vst1q_u8(z + offset + 48, r3);
+    }
+    for (; offset + 16 <= bytes; offset += 16)
+    {
+        const uint8x16_t x0 = vld1q_u8(x + offset);
+        const uint8x16_t z0 = vld1q_u8(z + offset);
+        uint8x16_t r0;
+        GF256_NEON_EOR3_U8(r0, z0,
+            vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask)),
+            vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4)));
+        vst1q_u8(z + offset, r0);
+    }
+    return offset;
+}
+
+static GF256_NEON_SHA3_TARGET int gf256_muladd_multi_mem_neon_sha3(
+    void* const* GF256_RESTRICT destinations,
+    const uint8_t* GF256_RESTRICT scales,
+    int destination_count,
+    const uint8_t* GF256_RESTRICT x,
+    int bytes)
+{
+    const uint8x16_t clear_low = vdupq_n_u8(0x0f);
+    const int vector_end = bytes & ~15;
+    for (int base = 0; base < destination_count; base += 4)
+    {
+        const int group_count =
+            destination_count - base < 4 ? destination_count - base : 4;
+        uint8x16_t table_low[4];
+        uint8x16_t table_high[4];
+        bool any_nonzero = false;
+        for (int local = 0; local < group_count; ++local)
+        {
+            const uint8_t scale = scales[base + local];
+            if (scale != 0u) any_nonzero = true;
+            table_low[local] = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+            table_high[local] = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+        }
+        if (!any_nonzero) continue;
+
+        int vector_offset = 0;
+        for (; vector_offset + 64 <= vector_end; vector_offset += 64)
+        {
+            const uint8x16_t in0 = vld1q_u8(x + vector_offset);
+            const uint8x16_t in1 = vld1q_u8(x + vector_offset + 16);
+            const uint8x16_t in2 = vld1q_u8(x + vector_offset + 32);
+            const uint8x16_t in3 = vld1q_u8(x + vector_offset + 48);
+            const uint8x16_t lo0 = vandq_u8(in0, clear_low);
+            const uint8x16_t lo1 = vandq_u8(in1, clear_low);
+            const uint8x16_t lo2 = vandq_u8(in2, clear_low);
+            const uint8x16_t lo3 = vandq_u8(in3, clear_low);
+            const uint8x16_t hi0 = vshrq_n_u8(in0, 4);
+            const uint8x16_t hi1 = vshrq_n_u8(in1, 4);
+            const uint8x16_t hi2 = vshrq_n_u8(in2, 4);
+            const uint8x16_t hi3 = vshrq_n_u8(in3, 4);
+            for (int local = 0; local < group_count; ++local)
+            {
+                const uint8_t scale = scales[base + local];
+                if (scale == 0u) continue;
+                uint8_t* const dst =
+                    reinterpret_cast<uint8_t*>(destinations[base + local]) + vector_offset;
+                if (scale == 1u)
+                {
+                    vst1q_u8(dst,      veorq_u8(vld1q_u8(dst),      in0));
+                    vst1q_u8(dst + 16, veorq_u8(vld1q_u8(dst + 16), in1));
+                    vst1q_u8(dst + 32, veorq_u8(vld1q_u8(dst + 32), in2));
+                    vst1q_u8(dst + 48, veorq_u8(vld1q_u8(dst + 48), in3));
+                    continue;
+                }
+                const uint8x16_t tlo = table_low[local];
+                const uint8x16_t thi = table_high[local];
+                uint8x16_t r0, r1, r2, r3;
+                GF256_NEON_EOR3_U8(r0, vld1q_u8(dst),
+                    vqtbl1q_u8(tlo, lo0), vqtbl1q_u8(thi, hi0));
+                GF256_NEON_EOR3_U8(r1, vld1q_u8(dst + 16),
+                    vqtbl1q_u8(tlo, lo1), vqtbl1q_u8(thi, hi1));
+                GF256_NEON_EOR3_U8(r2, vld1q_u8(dst + 32),
+                    vqtbl1q_u8(tlo, lo2), vqtbl1q_u8(thi, hi2));
+                GF256_NEON_EOR3_U8(r3, vld1q_u8(dst + 48),
+                    vqtbl1q_u8(tlo, lo3), vqtbl1q_u8(thi, hi3));
+                vst1q_u8(dst,      r0);
+                vst1q_u8(dst + 16, r1);
+                vst1q_u8(dst + 32, r2);
+                vst1q_u8(dst + 48, r3);
+            }
+        }
+        for (; vector_offset < vector_end; vector_offset += 16)
+        {
+            const uint8x16_t input = vld1q_u8(x + vector_offset);
+            const uint8x16_t low = vandq_u8(input, clear_low);
+            const uint8x16_t high = vshrq_n_u8(input, 4);
+            for (int local = 0; local < group_count; ++local)
+            {
+                const uint8_t scale = scales[base + local];
+                if (scale == 0u) continue;
+                uint8_t* const dst =
+                    reinterpret_cast<uint8_t*>(destinations[base + local]) + vector_offset;
+                if (scale == 1u) {
+                    vst1q_u8(dst, veorq_u8(vld1q_u8(dst), input));
+                    continue;
+                }
+                uint8x16_t r0;
+                GF256_NEON_EOR3_U8(r0, vld1q_u8(dst),
+                    vqtbl1q_u8(table_low[local], low),
+                    vqtbl1q_u8(table_high[local], high));
+                vst1q_u8(dst, r0);
+            }
+        }
+    }
+    return vector_end;
+}
+
+static GF256_NEON_SHA3_TARGET int gf256_mulset_multi_mem_neon_sha3(
+    uint8_t* GF256_RESTRICT destination,
+    const void* const* GF256_RESTRICT sources,
+    const uint8_t* GF256_RESTRICT scales,
+    int source_count,
+    int bytes)
+{
+    const uint8x16_t clear_low = vdupq_n_u8(0x0f);
+    const uint8x16_t zero = vdupq_n_u8(0u);
+    const int vector_bytes = bytes & ~15;
+    int offset = 0;
+
+    // 128-byte outer strip (8 x 16B = 1 full Apple Silicon 128B cache line)
+    for (; offset + 128 <= vector_bytes; offset += 128)
+    {
+        uint8x16_t acc[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+        bool initialized = false;
+        for (int source = 0; source < source_count; ++source)
+        {
+            const uint8_t scale = scales[source];
+            if (scale == 0u) continue;
+            const uint8_t* const input =
+                reinterpret_cast<const uint8_t*>(sources[source]) + offset;
+            if (!initialized)
+            {
+                if (scale == 1u)
+                {
+                    for (int lane = 0; lane < 8; ++lane) {
+                        acc[lane] = vld1q_u8(input + lane * 16);
+                    }
+                }
+                else
+                {
+                    const uint8x16_t tlo = vld1q_u8(
+                        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+                    const uint8x16_t thi = vld1q_u8(
+                        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+                    for (int lane = 0; lane < 8; ++lane) {
+                        const uint8x16_t v = vld1q_u8(input + lane * 16);
+                        acc[lane] = veorq_u8(
+                            vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                            vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+                    }
+                }
+                initialized = true;
+                continue;
+            }
+            if (scale == 1u)
+            {
+                for (int lane = 0; lane < 8; ++lane) {
+                    acc[lane] = veorq_u8(acc[lane], vld1q_u8(input + lane * 16));
+                }
+                continue;
+            }
+            const uint8x16_t tlo = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+            const uint8x16_t thi = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+            for (int lane = 0; lane < 8; ++lane)
+            {
+                const uint8x16_t v = vld1q_u8(input + lane * 16);
+                uint8x16_t r;
+                GF256_NEON_EOR3_U8(r, acc[lane],
+                    vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                    vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+                acc[lane] = r;
+            }
+        }
+        for (int lane = 0; lane < 8; ++lane) {
+            vst1q_u8(destination + offset + lane * 16, acc[lane]);
+        }
+    }
+
+    for (; offset < vector_bytes; offset += 16)
+    {
+        uint8x16_t acc = zero;
+        bool initialized = false;
+        for (int source = 0; source < source_count; ++source)
+        {
+            const uint8_t scale = scales[source];
+            if (scale == 0u) continue;
+            const uint8x16_t v = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(sources[source]) + offset);
+            if (!initialized)
+            {
+                if (scale == 1u) {
+                    acc = v;
+                } else {
+                    const uint8x16_t tlo = vld1q_u8(
+                        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+                    const uint8x16_t thi = vld1q_u8(
+                        reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+                    acc = veorq_u8(
+                        vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                        vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+                }
+                initialized = true;
+                continue;
+            }
+            if (scale == 1u) {
+                acc = veorq_u8(acc, v);
+                continue;
+            }
+            const uint8x16_t tlo = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+            const uint8x16_t thi = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+            uint8x16_t r;
+            GF256_NEON_EOR3_U8(r, acc,
+                vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+            acc = r;
+        }
+        vst1q_u8(destination + offset, acc);
+    }
+    return vector_bytes;
+}
+#endif
+
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON)
+static int gf256_mulset_multi_mem_neon(
+    uint8_t* GF256_RESTRICT destination,
+    const void* const* GF256_RESTRICT sources,
+    const uint8_t* GF256_RESTRICT scales,
+    int source_count,
+    int bytes)
+{
+    const uint8x16_t clear_low = vdupq_n_u8(0x0f);
+    const uint8x16_t zero = vdupq_n_u8(0u);
+    const int vector_bytes = bytes & ~15;
+    int offset = 0;
+
+    for (; offset + 128 <= vector_bytes; offset += 128)
+    {
+        uint8x16_t acc[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+        bool initialized = false;
+        for (int source = 0; source < source_count; ++source)
+        {
+            const uint8_t scale = scales[source];
+            if (scale == 0u) continue;
+            const uint8_t* const input =
+                reinterpret_cast<const uint8_t*>(sources[source]) + offset;
+            if (scale == 1u)
+            {
+                if (!initialized) {
+                    for (int lane = 0; lane < 8; ++lane) acc[lane] = vld1q_u8(input + lane * 16);
+                    initialized = true;
+                } else {
+                    for (int lane = 0; lane < 8; ++lane) acc[lane] = veorq_u8(acc[lane], vld1q_u8(input + lane * 16));
+                }
+                continue;
+            }
+            const uint8x16_t tlo = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+            const uint8x16_t thi = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+            if (!initialized) {
+                for (int lane = 0; lane < 8; ++lane) {
+                    const uint8x16_t v = vld1q_u8(input + lane * 16);
+                    acc[lane] = veorq_u8(
+                        vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                        vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+                }
+                initialized = true;
+            } else {
+                for (int lane = 0; lane < 8; ++lane) {
+                    const uint8x16_t v = vld1q_u8(input + lane * 16);
+                    const uint8x16_t prod = veorq_u8(
+                        vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                        vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+                    acc[lane] = veorq_u8(acc[lane], prod);
+                }
+            }
+        }
+        for (int lane = 0; lane < 8; ++lane) {
+            vst1q_u8(destination + offset + lane * 16, acc[lane]);
+        }
+    }
+
+    for (; offset < vector_bytes; offset += 16)
+    {
+        uint8x16_t acc = zero;
+        bool initialized = false;
+        for (int source = 0; source < source_count; ++source)
+        {
+            const uint8_t scale = scales[source];
+            if (scale == 0u) continue;
+            const uint8x16_t v = vld1q_u8(
+                reinterpret_cast<const uint8_t*>(sources[source]) + offset);
+            uint8x16_t term = v;
+            if (scale != 1u) {
+                const uint8x16_t tlo = vld1q_u8(
+                    reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_LO_Y + scale));
+                const uint8x16_t thi = vld1q_u8(
+                    reinterpret_cast<const uint8_t*>(GF256Ctx.MM128.TABLE_HI_Y + scale));
+                term = veorq_u8(
+                    vqtbl1q_u8(tlo, vandq_u8(v, clear_low)),
+                    vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
+            }
+            if (!initialized) {
+                acc = term;
+                initialized = true;
+            } else {
+                acc = veorq_u8(acc, term);
+            }
+        }
+        vst1q_u8(destination + offset, acc);
+    }
+    return vector_bytes;
+}
+#endif
+
 extern "C" void gf256_muladd_mem(void * GF256_RESTRICT vz, uint8_t y,
                                  const void * GF256_RESTRICT vx, int bytes)
 {
@@ -3122,30 +3698,65 @@ extern "C" void gf256_muladd_mem(void * GF256_RESTRICT vz, uint8_t y,
 #if defined(GF256_TRY_NEON)
     if (bytes >= 16 && CpuHasNeon)
     {
-        // Partial product tables; see above
-        const GF256_M128 table_lo_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
-        const GF256_M128 table_hi_y = vld1q_u8((uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
-
-        // clr_mask = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
-        const GF256_M128 clr_mask = vdupq_n_u8(0x0f);
-
-        // Handle multiples of 16 bytes
-        do
+# if defined(GF256_TRY_TARGET_NEON_SHA3)
+        if (CpuHasNeonSha3)
         {
-            // See above comments for details
-            GF256_M128 x0 = vld1q_u8((uint8_t*)x16);
-            GF256_M128 l0 = vandq_u8(x0, clr_mask);
+            const int done = gf256_muladd_mem_neon_sha3(
+                reinterpret_cast<uint8_t*>(z16),
+                reinterpret_cast<const uint8_t*>(x16),
+                y, bytes);
+            z16 += done / 16;
+            x16 += done / 16;
+            bytes -= done;
+        }
+# endif
+        if (bytes >= 16)
+        {
+            // Partial product tables; see above
+            const GF256_M128 table_lo_y = vld1q_u8((const uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + y));
+            const GF256_M128 table_hi_y = vld1q_u8((const uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + y));
+            const GF256_M128 clr_mask = vdupq_n_u8(0x0f);
 
-            // x0 = vshrq_n_u8(x0, 4);
-            x0 = (GF256_M128)vshrq_n_u64( (uint64x2_t)x0, 4);
-            GF256_M128 h0 = vandq_u8(x0, clr_mask);
-            l0 = vqtbl1q_u8(table_lo_y, l0);
-            h0 = vqtbl1q_u8(table_hi_y, h0);
-            const GF256_M128 p0 = veorq_u8(l0, h0);
-            const GF256_M128 z0 = vld1q_u8((uint8_t*)z16);
-            vst1q_u8((uint8_t*)z16, veorq_u8(p0, z0));
-            bytes -= 16, ++x16, ++z16;
-        } while (bytes >= 16);
+            while (bytes >= 64)
+            {
+                const uint8_t* xp = reinterpret_cast<const uint8_t*>(x16);
+                uint8_t* zp = reinterpret_cast<uint8_t*>(z16);
+                const GF256_M128 x0 = vld1q_u8(xp + 0);
+                const GF256_M128 x1 = vld1q_u8(xp + 16);
+                const GF256_M128 x2 = vld1q_u8(xp + 32);
+                const GF256_M128 x3 = vld1q_u8(xp + 48);
+                const GF256_M128 z0 = vld1q_u8(zp + 0);
+                const GF256_M128 z1 = vld1q_u8(zp + 16);
+                const GF256_M128 z2 = vld1q_u8(zp + 32);
+                const GF256_M128 z3 = vld1q_u8(zp + 48);
+                const GF256_M128 p0 = veorq_u8(
+                    vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask)),
+                    vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4)));
+                const GF256_M128 p1 = veorq_u8(
+                    vqtbl1q_u8(table_lo_y, vandq_u8(x1, clr_mask)),
+                    vqtbl1q_u8(table_hi_y, vshrq_n_u8(x1, 4)));
+                const GF256_M128 p2 = veorq_u8(
+                    vqtbl1q_u8(table_lo_y, vandq_u8(x2, clr_mask)),
+                    vqtbl1q_u8(table_hi_y, vshrq_n_u8(x2, 4)));
+                const GF256_M128 p3 = veorq_u8(
+                    vqtbl1q_u8(table_lo_y, vandq_u8(x3, clr_mask)),
+                    vqtbl1q_u8(table_hi_y, vshrq_n_u8(x3, 4)));
+                vst1q_u8(zp + 0,  veorq_u8(z0, p0));
+                vst1q_u8(zp + 16, veorq_u8(z1, p1));
+                vst1q_u8(zp + 32, veorq_u8(z2, p2));
+                vst1q_u8(zp + 48, veorq_u8(z3, p3));
+                bytes -= 64, x16 += 4, z16 += 4;
+            }
+            while (bytes >= 16)
+            {
+                const GF256_M128 x0 = vld1q_u8((const uint8_t*)x16);
+                const GF256_M128 l0 = vqtbl1q_u8(table_lo_y, vandq_u8(x0, clr_mask));
+                const GF256_M128 h0 = vqtbl1q_u8(table_hi_y, vshrq_n_u8(x0, 4));
+                const GF256_M128 z0 = vld1q_u8((const uint8_t*)z16);
+                vst1q_u8((uint8_t*)z16, veorq_u8(z0, veorq_u8(l0, h0)));
+                bytes -= 16, ++x16, ++z16;
+            }
+        }
     }
 #endif
 #else // GF256_TARGET_MOBILE
@@ -3375,48 +3986,62 @@ extern "C" void gf256_muladd_multi_mem(
 # if defined(GF256_TRY_NEON)
     if (CpuHasNeon)
     {
-        const GF256_M128 clear_low = vdupq_n_u8(0x0f);
-        const int vector_end = bytes & ~15;
-        for (int base = 0; base < destination_count; base += 4)
+#  if defined(GF256_TRY_TARGET_NEON_SHA3)
+        if (CpuHasNeonSha3 && bytes >= 16)
         {
-            const int group_count =
-                destination_count - base < 4 ? destination_count - base : 4;
-            GF256_M128 table_low[4];
-            GF256_M128 table_high[4];
-            for (int local = 0; local < group_count; ++local)
+            offset = gf256_muladd_multi_mem_neon_sha3(
+                destinations, scales, destination_count, x, bytes);
+        }
+        else
+#  endif
+        {
+            const GF256_M128 clear_low = vdupq_n_u8(0x0f);
+            const int vector_end = bytes & ~15;
+            for (int base = 0; base < destination_count; base += 4)
             {
-                const uint8_t scale = scales[base + local];
-                table_low[local] = vld1q_u8(
-                    (const uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + scale));
-                table_high[local] = vld1q_u8(
-                    (const uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + scale));
-            }
-            for (int vector_offset = 0;
-                 vector_offset < vector_end;
-                 vector_offset += 16)
-            {
-                GF256_M128 input = vld1q_u8(x + vector_offset);
-                const GF256_M128 low = vandq_u8(input, clear_low);
-                input = (GF256_M128)vshrq_n_u64((uint64x2_t)input, 4);
-                const GF256_M128 high = vandq_u8(input, clear_low);
+                const int group_count =
+                    destination_count - base < 4 ? destination_count - base : 4;
+                GF256_M128 table_low[4];
+                GF256_M128 table_high[4];
                 for (int local = 0; local < group_count; ++local)
                 {
-                    if (scales[base + local] == 0u) {
-                        continue;
+                    const uint8_t scale = scales[base + local];
+                    table_low[local] = vld1q_u8(
+                        (const uint8_t*)(GF256Ctx.MM128.TABLE_LO_Y + scale));
+                    table_high[local] = vld1q_u8(
+                        (const uint8_t*)(GF256Ctx.MM128.TABLE_HI_Y + scale));
+                }
+                for (int vector_offset = 0;
+                     vector_offset < vector_end;
+                     vector_offset += 16)
+                {
+                    const GF256_M128 input = vld1q_u8(x + vector_offset);
+                    const GF256_M128 low = vandq_u8(input, clear_low);
+                    const GF256_M128 high = vshrq_n_u8(input, 4);
+                    for (int local = 0; local < group_count; ++local)
+                    {
+                        const uint8_t scale = scales[base + local];
+                        if (scale == 0u) {
+                            continue;
+                        }
+                        uint8_t* const destination =
+                            reinterpret_cast<uint8_t*>(
+                                destinations[base + local]) + vector_offset;
+                        if (scale == 1u) {
+                            vst1q_u8(destination, veorq_u8(vld1q_u8(destination), input));
+                            continue;
+                        }
+                        const GF256_M128 product = veorq_u8(
+                            vqtbl1q_u8(table_low[local], low),
+                            vqtbl1q_u8(table_high[local], high));
+                        vst1q_u8(
+                            destination,
+                            veorq_u8(vld1q_u8(destination), product));
                     }
-                    const GF256_M128 product = veorq_u8(
-                        vqtbl1q_u8(table_low[local], low),
-                        vqtbl1q_u8(table_high[local], high));
-                    uint8_t* const destination =
-                        reinterpret_cast<uint8_t*>(
-                            destinations[base + local]) + vector_offset;
-                    vst1q_u8(
-                        destination,
-                        veorq_u8(vld1q_u8(destination), product));
                 }
             }
+            offset = vector_end;
         }
-        offset = vector_end;
     }
 # endif
 #else
@@ -3583,6 +4208,20 @@ extern "C" void gf256_mulset_multi_mem(
 
     uint8_t* const output = reinterpret_cast<uint8_t*>(destination);
     int offset = 0;
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON)
+    if (CpuHasNeon && bytes >= 16) {
+# if defined(GF256_TRY_TARGET_NEON_SHA3)
+        if (CpuHasNeonSha3) {
+            offset = gf256_mulset_multi_mem_neon_sha3(
+                output, sources, scales, source_count, bytes);
+        } else
+# endif
+        {
+            offset = gf256_mulset_multi_mem_neon(
+                output, sources, scales, source_count, bytes);
+        }
+    }
+#endif
 #if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
     if (CpuHasTargetGFNI && bytes >= 64) {
         offset = gf256_mulset_multi_mem_gfni_target(
@@ -3631,6 +4270,44 @@ extern "C" void gf256_memswap(void * GF256_RESTRICT vx, void * GF256_RESTRICT vy
 #if defined(GF256_TARGET_MOBILE)
     uint8_t * GF256_RESTRICT x16 = reinterpret_cast<uint8_t *>(vx);
     uint8_t * GF256_RESTRICT y16 = reinterpret_cast<uint8_t *>(vy);
+
+# if defined(GF256_TRY_NEON)
+    if (CpuHasNeon)
+    {
+        while (bytes >= 64)
+        {
+            const uint8x16_t x0 = vld1q_u8(x16);
+            const uint8x16_t x1 = vld1q_u8(x16 + 16);
+            const uint8x16_t x2 = vld1q_u8(x16 + 32);
+            const uint8x16_t x3 = vld1q_u8(x16 + 48);
+            const uint8x16_t y0 = vld1q_u8(y16);
+            const uint8x16_t y1 = vld1q_u8(y16 + 16);
+            const uint8x16_t y2 = vld1q_u8(y16 + 32);
+            const uint8x16_t y3 = vld1q_u8(y16 + 48);
+            vst1q_u8(x16,      y0);
+            vst1q_u8(x16 + 16, y1);
+            vst1q_u8(x16 + 32, y2);
+            vst1q_u8(x16 + 48, y3);
+            vst1q_u8(y16,      x0);
+            vst1q_u8(y16 + 16, x1);
+            vst1q_u8(y16 + 32, x2);
+            vst1q_u8(y16 + 48, x3);
+            x16 += 64;
+            y16 += 64;
+            bytes -= 64;
+        }
+        while (bytes >= 16)
+        {
+            const uint8x16_t x0 = vld1q_u8(x16);
+            const uint8x16_t y0 = vld1q_u8(y16);
+            vst1q_u8(x16, y0);
+            vst1q_u8(y16, x0);
+            x16 += 16;
+            y16 += 16;
+            bytes -= 16;
+        }
+    }
+# endif
 
     const unsigned count = (unsigned)bytes / 8;
     for (unsigned ii = 0; ii < count; ++ii)

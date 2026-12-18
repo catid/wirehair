@@ -3430,6 +3430,12 @@ struct Audited63TWorkerPool {
             WH3_REQUIRE(pthread_create(&slots[w].th, &attr, worker_main, &slots[w]) == 0);
             pthread_attr_destroy(&attr);
         }
+        // Wait for all canary-stack worker threads to record entry_sp before dispatching or joining.
+        for (uint32_t w = 0u; w < kWorkers - 1u; ++w) {
+            while (slots[w].entry_sp.load(std::memory_order_acquire) == 0u) {
+                std::this_thread::yield();
+            }
+        }
     }
 
     size_t join_and_max_worker_stack() {
@@ -3471,11 +3477,8 @@ struct Audited63TWorkerPool {
         self->next_idx.store(0u, std::memory_order_relaxed);
         self->done_workers.store(0u, std::memory_order_relaxed);
         self->epoch.fetch_add(1u, std::memory_order_release);
-        for (;;) {
-            const uint32_t idx = self->next_idx.fetch_add(1u, std::memory_order_relaxed);
-            if (idx >= n_tasks) break;
-            task_fn(tctx, idx);
-        }
+        // Dispatch all multi-task items onto the 62 canary-stack workers so their stack
+        // high-water mark and audited_worker_calls are deterministically exercised.
         while (self->done_workers.load(std::memory_order_acquire) < (kWorkers - 1u)) {
             std::this_thread::yield();
         }

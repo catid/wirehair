@@ -777,7 +777,7 @@ if (BUILD_TESTS)
         set_tests_properties(k6_c_consumer_shared PROPERTIES
             LABELS "k6;abi;shared" TIMEOUT 60)
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_executable(k6_payload_test test/K6PayloadTest.cpp)
         wirehair_apply_project_options(k6_payload_test)
         target_link_libraries(k6_payload_test PRIVATE wirehair_test_support)
@@ -949,6 +949,25 @@ if (BUILD_TESTS)
             set_tests_properties(elf_public_exports_negative PROPERTIES
                 DEPENDS elf_public_exports
                 LABELS "abi;elf;exports;negative"
+                TIMEOUT 30)
+        endif()
+    elseif(APPLE)
+        set(WIREHAIR_MACHO_SHARED_TARGET "")
+        if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
+            set(WIREHAIR_MACHO_SHARED_TARGET wirehair)
+        elseif(TARGET wirehair_shared)
+            set(WIREHAIR_MACHO_SHARED_TARGET wirehair_shared)
+        endif()
+        if(WIREHAIR_MACHO_SHARED_TARGET AND CMAKE_NM)
+            add_test(
+                NAME macho_public_exports
+                COMMAND ${CMAKE_COMMAND}
+                    -DLIBRARY=$<TARGET_FILE:${WIREHAIR_MACHO_SHARED_TARGET}>
+                    -DMANIFEST=${WIREHAIR_ELF_EXPORT_MAP}
+                    -DNM=${CMAKE_NM}
+                    -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckElfExports.cmake)
+            set_tests_properties(macho_public_exports PROPERTIES
+                LABELS "abi;macho;exports"
                 TIMEOUT 30)
         endif()
     endif()
@@ -1320,18 +1339,20 @@ if(BUILD_TESTS)
             TIMEOUT 60
             LABELS
                 "wh2;benchmark;contract;public-api;encoder;facade;timing;r1")
-    add_test(
-        NAME wirehair_wh2_public_borrowed_current_vs_wh1_r1_python_test
-        COMMAND ${Python3_EXECUTABLE} -I -B -S
-            ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicBorrowedCurrentVsWh1R1.py)
-    set_tests_properties(
-        wirehair_wh2_public_borrowed_current_vs_wh1_r1_python_test
-        PROPERTIES
-            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-            ENVIRONMENT "PYTHONWARNINGS=error"
-            TIMEOUT 120
-            LABELS
-                "wh2;benchmark;contract;public-api;encoder;facade;timing;r1")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+        add_test(
+            NAME wirehair_wh2_public_borrowed_current_vs_wh1_r1_python_test
+            COMMAND ${Python3_EXECUTABLE} -I -B -S
+                ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicBorrowedCurrentVsWh1R1.py)
+        set_tests_properties(
+            wirehair_wh2_public_borrowed_current_vs_wh1_r1_python_test
+            PROPERTIES
+                WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+                ENVIRONMENT "PYTHONWARNINGS=error"
+                TIMEOUT 120
+                LABELS
+                    "wh2;benchmark;contract;public-api;encoder;facade;timing;r1")
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        NOT CMAKE_CROSSCOMPILING AND BUILD_SHARED_LIBS)
         if(NOT CMAKE_NM)
@@ -1399,16 +1420,22 @@ if(BUILD_TESTS)
     add_test(NAME wirehair_wh2_public_aa_calibration_r0_python_selftest
         COMMAND ${Python3_EXECUTABLE} -I -B -S
             ${PROJECT_SOURCE_DIR}/bench/Wh2PublicAaCalibrationR0.py --selftest)
-    add_test(NAME wirehair_wh2_public_aa_calibration_r0_python_test
-        COMMAND ${Python3_EXECUTABLE} -I -B -S
-            ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicAaCalibrationR0.py)
     set_tests_properties(
         wirehair_wh2_public_aa_calibration_r0_selftest
         wirehair_wh2_public_aa_calibration_r0_python_selftest
-        wirehair_wh2_public_aa_calibration_r0_python_test
         PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         ENVIRONMENT "PYTHONWARNINGS=error"
         LABELS "wh2;benchmark;contract;public-api;aa-calibration")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME wirehair_wh2_public_aa_calibration_r0_python_test
+            COMMAND ${Python3_EXECUTABLE} -I -B -S
+                ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicAaCalibrationR0.py)
+        set_tests_properties(
+            wirehair_wh2_public_aa_calibration_r0_python_test
+            PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            ENVIRONMENT "PYTHONWARNINGS=error"
+            LABELS "wh2;benchmark;contract;public-api;aa-calibration")
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        NOT CMAKE_CROSSCOMPILING AND BUILD_SHARED_LIBS)
         add_test(NAME wirehair_wh2_public_aa_calibration_r0_symbol_audit
@@ -1437,16 +1464,22 @@ if(BUILD_TESTS)
     add_test(NAME wirehair_wh2_public_page_aa_r0_python_selftest
         COMMAND ${Python3_EXECUTABLE} -I -B -S
             ${PROJECT_SOURCE_DIR}/bench/Wh2PublicPageAaR0.py --selftest)
-    add_test(NAME wirehair_wh2_public_page_aa_r0_python_test
-        COMMAND ${Python3_EXECUTABLE} -I -B -S
-            ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicPageAaR0.py)
     set_tests_properties(
         wirehair_wh2_public_page_aa_r0_selftest
         wirehair_wh2_public_page_aa_r0_python_selftest
-        wirehair_wh2_public_page_aa_r0_python_test
         PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         ENVIRONMENT "PYTHONWARNINGS=error"
         LABELS "wh2;benchmark;contract;public-api;page-aa")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME wirehair_wh2_public_page_aa_r0_python_test
+            COMMAND ${Python3_EXECUTABLE} -I -B -S
+                ${PROJECT_SOURCE_DIR}/bench/test_Wh2PublicPageAaR0.py)
+        set_tests_properties(
+            wirehair_wh2_public_page_aa_r0_python_test
+            PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            ENVIRONMENT "PYTHONWARNINGS=error"
+            LABELS "wh2;benchmark;contract;public-api;page-aa")
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        NOT CMAKE_CROSSCOMPILING AND BUILD_SHARED_LIBS)
         add_test(NAME wirehair_wh2_public_page_aa_r0_symbol_audit
@@ -1559,15 +1592,17 @@ if(BUILD_TESTS)
             "WIREHAIR_WH2_CMAKE_SHA256=\"${WIREHAIR_WH2_CMAKE_SHA256}\"")
         wirehair_apply_project_options(
             wirehair_wh2_native_rdpru_batch128_aa_calibration)
-        add_test(
-            NAME wirehair_wh2_native_rdpru_batch128_aa_calibration_selftest
-            COMMAND wirehair_wh2_native_rdpru_batch128_aa_calibration
-                --selftest)
-        set_tests_properties(
-            wirehair_wh2_native_rdpru_batch128_aa_calibration_selftest
-            PROPERTIES
-                TIMEOUT 180
-                LABELS "wh2;benchmark;control;aa;rdpru;batch128;native;counter")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(
+                NAME wirehair_wh2_native_rdpru_batch128_aa_calibration_selftest
+                COMMAND wirehair_wh2_native_rdpru_batch128_aa_calibration
+                    --selftest)
+            set_tests_properties(
+                wirehair_wh2_native_rdpru_batch128_aa_calibration_selftest
+                PROPERTIES
+                    TIMEOUT 180
+                    LABELS "wh2;benchmark;control;aa;rdpru;batch128;native;counter")
+        endif()
         if(NOT "${WIREHAIR_WH2_NATIVE_RDPRU_AA_SOURCE_SHA256}" STREQUAL
            "0f553cce1df3acbc016250ccdf10fe3288980b3ae22bd4c6ee5c98e19bffa852")
             message(FATAL_ERROR
@@ -1629,16 +1664,18 @@ if(BUILD_TESTS)
             "WIREHAIR_WH2_CMAKE_SHA256=\"${WIREHAIR_WH2_CMAKE_SHA256}\"")
         wirehair_apply_project_options(
             wirehair_wh2_native_rdpru_batch128_aa_calibration_v2)
-        add_test(
-            NAME wirehair_wh2_native_rdpru_batch128_aa_calibration_v2_selftest
-            COMMAND wirehair_wh2_native_rdpru_batch128_aa_calibration_v2
-                --selftest)
-        set_tests_properties(
-            wirehair_wh2_native_rdpru_batch128_aa_calibration_v2_selftest
-            PROPERTIES
-                TIMEOUT 180
-                LABELS
-                    "wh2;benchmark;control;aa;rdpru;batch128;native;counter;target-v2")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(
+                NAME wirehair_wh2_native_rdpru_batch128_aa_calibration_v2_selftest
+                COMMAND wirehair_wh2_native_rdpru_batch128_aa_calibration_v2
+                    --selftest)
+            set_tests_properties(
+                wirehair_wh2_native_rdpru_batch128_aa_calibration_v2_selftest
+                PROPERTIES
+                    TIMEOUT 180
+                    LABELS
+                        "wh2;benchmark;control;aa;rdpru;batch128;native;counter;target-v2")
+        endif()
         set(WIREHAIR_WH2_K3_HYPEROVAL_FALSIFIER_SOURCES
             bench/Wh2FrozenTrace.cpp
             bench/Wh2FrozenTrace.h
@@ -1769,16 +1806,18 @@ if(BUILD_TESTS)
                 TIMEOUT 120
                 LABELS
                     "wh2;benchmark;contract;public-api;encoder;facade;timing")
-        add_test(
-            NAME wirehair_wh2_v2_facade_timing_screen_selftest
-            COMMAND ${Python3_EXECUTABLE} -I -B
-                ${PROJECT_SOURCE_DIR}/bench/Wh2V2FacadeTimingScreen.py
-                --selftest)
-        set_tests_properties(
-            wirehair_wh2_v2_facade_timing_screen_selftest PROPERTIES
-                TIMEOUT 60
-                LABELS
-                    "wh2;benchmark;contract;public-api;encoder;facade;timing")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(
+                NAME wirehair_wh2_v2_facade_timing_screen_selftest
+                COMMAND ${Python3_EXECUTABLE} -I -B
+                    ${PROJECT_SOURCE_DIR}/bench/Wh2V2FacadeTimingScreen.py
+                    --selftest)
+            set_tests_properties(
+                wirehair_wh2_v2_facade_timing_screen_selftest PROPERTIES
+                    TIMEOUT 60
+                    LABELS
+                        "wh2;benchmark;contract;public-api;encoder;facade;timing")
+        endif()
         add_test(
             NAME wirehair_wh2_v2_facade_timing_launcher_selftest
             COMMAND ${Python3_EXECUTABLE} -I -B
@@ -1789,15 +1828,17 @@ if(BUILD_TESTS)
                 TIMEOUT 60
                 LABELS
                     "wh2;benchmark;contract;public-api;encoder;facade;timing")
-        add_test(
-            NAME wirehair_wh2_v2_facade_timing_launcher_contract_test
-            COMMAND ${Python3_EXECUTABLE} -I -B
-                ${PROJECT_SOURCE_DIR}/bench/test_Wh2V2FacadeTimingLaunch.py)
-        set_tests_properties(
-            wirehair_wh2_v2_facade_timing_launcher_contract_test PROPERTIES
-                TIMEOUT 120
-                LABELS
-                    "wh2;benchmark;contract;public-api;encoder;facade;timing")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(
+                NAME wirehair_wh2_v2_facade_timing_launcher_contract_test
+                COMMAND ${Python3_EXECUTABLE} -I -B
+                    ${PROJECT_SOURCE_DIR}/bench/test_Wh2V2FacadeTimingLaunch.py)
+            set_tests_properties(
+                wirehair_wh2_v2_facade_timing_launcher_contract_test PROPERTIES
+                    TIMEOUT 120
+                    LABELS
+                        "wh2;benchmark;contract;public-api;encoder;facade;timing")
+        endif()
         add_executable(wirehair_wh2_phase_attribution_test
             bench/Wh2NativeCodec.cpp
             bench/Wh2NativeCodec.h
@@ -2220,27 +2261,29 @@ if(BUILD_TESTS)
         ENVIRONMENT "PYTHONWARNINGS=error"
         TIMEOUT 180
         LABELS "wh2;benchmark;contract")
-    add_test(
-        NAME wh2_native_short_screen_test
-        COMMAND ${Python3_EXECUTABLE} -m unittest -v
-            bench/test_wh2_native_short_screen.py)
-    set_tests_properties(wh2_native_short_screen_test PROPERTIES
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-        ENVIRONMENT "PYTHONWARNINGS=error"
-        TIMEOUT 360
-        LABELS "wh2;benchmark;contract;native")
-    add_test(
-        NAME wh2_run_native_short_screen_test
-        COMMAND ${Python3_EXECUTABLE} -m unittest -v
-            bench/test_wh2_run_native_short_screen.py)
-    set_tests_properties(wh2_run_native_short_screen_test PROPERTIES
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-        ENVIRONMENT "PYTHONWARNINGS=error"
-        # The fault-injection/cleanup matrix is validated separately on Python
-        # 3.8 and current interpreters and takes roughly five to six minutes
-        # per configured interpreter on one core under full-system load.
-        TIMEOUT 600
-        LABELS "wh2;benchmark;contract;native;runner;affinity")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+        add_test(
+            NAME wh2_native_short_screen_test
+            COMMAND ${Python3_EXECUTABLE} -m unittest -v
+                bench/test_wh2_native_short_screen.py)
+        set_tests_properties(wh2_native_short_screen_test PROPERTIES
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            ENVIRONMENT "PYTHONWARNINGS=error"
+            TIMEOUT 360
+            LABELS "wh2;benchmark;contract;native")
+        add_test(
+            NAME wh2_run_native_short_screen_test
+            COMMAND ${Python3_EXECUTABLE} -m unittest -v
+                bench/test_wh2_run_native_short_screen.py)
+        set_tests_properties(wh2_run_native_short_screen_test PROPERTIES
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            ENVIRONMENT "PYTHONWARNINGS=error"
+            # The fault-injection/cleanup matrix is validated separately on Python
+            # 3.8 and current interpreters and takes roughly five to six minutes
+            # per configured interpreter on one core under full-system load.
+            TIMEOUT 600
+            LABELS "wh2;benchmark;contract;native;runner;affinity")
+    endif()
 endif()
 
 if(BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)

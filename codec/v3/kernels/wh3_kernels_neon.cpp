@@ -205,6 +205,21 @@ WH3_NEON_ALWAYS_INLINE void strip64_storeu(uint8_t* p, Strip64 v) noexcept {
     neon_st1q_u8(p + 48u, v.v3);
 }
 
+WH3_NEON_ALWAYS_INLINE void strip64_store_nt(uint8_t* p, Strip64 v) noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__OpenBSD__) && !defined(__STRICT_ALIGNMENT__)
+    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+        __asm__ volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]"
+            :
+            : "w"(v.v0), "w"(v.v1), "w"(v.v2), "w"(v.v3), "r"(p)
+            : "memory");
+        return;
+    }
+#endif
+    strip64_storeu(p, v);
+}
+
 WH3_NEON_ALWAYS_INLINE Strip64 strip64_xor(Strip64 a, Strip64 b) noexcept {
     return {
         neon_xor128(a.v0, b.v0), neon_xor128(a.v1, b.v1),
@@ -402,7 +417,6 @@ uint64_t neon_or_reduce_64(const uint8_t* src64) noexcept {
 inline void neon_transpose_8x16_slice(uint8_t* base) noexcept {
     const uint8x16_t m55 = vdupq_n_u8(0x55u);
     const uint8x16_t m33 = vdupq_n_u8(0x33u);
-    const uint8x16_t m0F = vdupq_n_u8(0x0Fu);
 
     uint8x16_t r0 = neon_ld1q_u8(base + 0u * 64u);
     uint8x16_t r1 = neon_ld1q_u8(base + 1u * 64u);
@@ -414,25 +428,25 @@ inline void neon_transpose_8x16_slice(uint8_t* base) noexcept {
     uint8x16_t r7 = neon_ld1q_u8(base + 7u * 64u);
 
     {
-        uint8x16_t t;
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r0, 1), r1), m55); r1 = neon_xor128(r1, t); r0 = neon_xor128(r0, vshlq_n_u8(t, 1));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r2, 1), r3), m55); r3 = neon_xor128(r3, t); r2 = neon_xor128(r2, vshlq_n_u8(t, 1));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r4, 1), r5), m55); r5 = neon_xor128(r5, t); r4 = neon_xor128(r4, vshlq_n_u8(t, 1));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r6, 1), r7), m55); r7 = neon_xor128(r7, t); r6 = neon_xor128(r6, vshlq_n_u8(t, 1));
+        uint8x16_t a, b;
+        a = r0; b = r1; r0 = vbslq_u8(m55, a, vshlq_n_u8(b, 1)); r1 = vbslq_u8(m55, vshrq_n_u8(a, 1), b);
+        a = r2; b = r3; r2 = vbslq_u8(m55, a, vshlq_n_u8(b, 1)); r3 = vbslq_u8(m55, vshrq_n_u8(a, 1), b);
+        a = r4; b = r5; r4 = vbslq_u8(m55, a, vshlq_n_u8(b, 1)); r5 = vbslq_u8(m55, vshrq_n_u8(a, 1), b);
+        a = r6; b = r7; r6 = vbslq_u8(m55, a, vshlq_n_u8(b, 1)); r7 = vbslq_u8(m55, vshrq_n_u8(a, 1), b);
     }
     {
-        uint8x16_t t;
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r0, 2), r2), m33); r2 = neon_xor128(r2, t); r0 = neon_xor128(r0, vshlq_n_u8(t, 2));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r1, 2), r3), m33); r3 = neon_xor128(r3, t); r1 = neon_xor128(r1, vshlq_n_u8(t, 2));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r4, 2), r6), m33); r6 = neon_xor128(r6, t); r4 = neon_xor128(r4, vshlq_n_u8(t, 2));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r5, 2), r7), m33); r7 = neon_xor128(r7, t); r5 = neon_xor128(r5, vshlq_n_u8(t, 2));
+        uint8x16_t a, b;
+        a = r0; b = r2; r0 = vbslq_u8(m33, a, vshlq_n_u8(b, 2)); r2 = vbslq_u8(m33, vshrq_n_u8(a, 2), b);
+        a = r1; b = r3; r1 = vbslq_u8(m33, a, vshlq_n_u8(b, 2)); r3 = vbslq_u8(m33, vshrq_n_u8(a, 2), b);
+        a = r4; b = r6; r4 = vbslq_u8(m33, a, vshlq_n_u8(b, 2)); r6 = vbslq_u8(m33, vshrq_n_u8(a, 2), b);
+        a = r5; b = r7; r5 = vbslq_u8(m33, a, vshlq_n_u8(b, 2)); r7 = vbslq_u8(m33, vshrq_n_u8(a, 2), b);
     }
     {
-        uint8x16_t t;
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r0, 4), r4), m0F); r4 = neon_xor128(r4, t); r0 = neon_xor128(r0, vshlq_n_u8(t, 4));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r1, 4), r5), m0F); r5 = neon_xor128(r5, t); r1 = neon_xor128(r1, vshlq_n_u8(t, 4));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r2, 4), r6), m0F); r6 = neon_xor128(r6, t); r2 = neon_xor128(r2, vshlq_n_u8(t, 4));
-        t = vandq_u8(neon_xor128(vshrq_n_u8(r3, 4), r7), m0F); r7 = neon_xor128(r7, t); r3 = neon_xor128(r3, vshlq_n_u8(t, 4));
+        uint8x16_t a, b;
+        a = r0; b = r4; r0 = vsliq_n_u8(a, b, 4); r4 = vsriq_n_u8(b, a, 4);
+        a = r1; b = r5; r1 = vsliq_n_u8(a, b, 4); r5 = vsriq_n_u8(b, a, 4);
+        a = r2; b = r6; r2 = vsliq_n_u8(a, b, 4); r6 = vsriq_n_u8(b, a, 4);
+        a = r3; b = r7; r3 = vsliq_n_u8(a, b, 4); r7 = vsriq_n_u8(b, a, 4);
     }
 
     neon_st1q_u8(base + 0u * 64u, r0);
@@ -558,10 +572,8 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                             const uint8x16_t v  = neon_ld1q_u8(s_base + off_b + d);
                             const uint8x16_t lo = vandq_u8(v, m0F);
                             const uint8x16_t hi = vshrq_n_u8(v, 4);
-                            aa = neon_xor128(aa, vqtbl1q_u8(tlo0, lo));
-                            aa = neon_xor128(aa, vqtbl1q_u8(thi0, hi));
-                            bb = neon_xor128(bb, vqtbl1q_u8(tlo1, lo));
-                            bb = neon_xor128(bb, vqtbl1q_u8(thi1, hi));
+                            aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo0, lo), vqtbl1q_u8(thi0, hi)));
+                            bb = neon_xor128(bb, neon_xor128(vqtbl1q_u8(tlo1, lo), vqtbl1q_u8(thi1, hi)));
                         };
                         step_pair(a0, b0, 0u);  step_pair(a1, b1, 16u);
                         step_pair(a2, b2, 32u); step_pair(a3, b3, 48u);
@@ -582,8 +594,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                             const uint8x16_t v  = neon_ld1q_u8(s_base + off_b + d);
                             const uint8x16_t lo = vandq_u8(v, m0F);
                             const uint8x16_t hi = vshrq_n_u8(v, 4);
-                            aa = neon_xor128(aa, vqtbl1q_u8(tlo0, lo));
-                            aa = neon_xor128(aa, vqtbl1q_u8(thi0, hi));
+                            aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo0, lo), vqtbl1q_u8(thi0, hi)));
                         };
                         step_one(a0, 0u); step_one(a1, 16u); step_one(a2, 32u); step_one(a3, 48u);
                         neon_st1q_u8(dst0 + off_b + 0u,  a0); neon_st1q_u8(dst0 + off_b + 16u, a1);
@@ -601,8 +612,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                             const uint8x16_t v  = neon_ld1q_u8(s_base + off_b + d);
                             const uint8x16_t lo = vandq_u8(v, m0F);
                             const uint8x16_t hi = vshrq_n_u8(v, 4);
-                            bb = neon_xor128(bb, vqtbl1q_u8(tlo1, lo));
-                            bb = neon_xor128(bb, vqtbl1q_u8(thi1, hi));
+                            bb = neon_xor128(bb, neon_xor128(vqtbl1q_u8(tlo1, lo), vqtbl1q_u8(thi1, hi)));
                         };
                         step_one(b0, 0u); step_one(b1, 16u); step_one(b2, 32u); step_one(b3, 48u);
                         neon_st1q_u8(dst1 + off_b + 0u,  b0); neon_st1q_u8(dst1 + off_b + 16u, b1);
@@ -636,8 +646,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                         const uint8x16_t v  = neon_ld1q_u8(s_base + off_b + d);
                         const uint8x16_t lo = vandq_u8(v, m0F);
                         const uint8x16_t hi = vshrq_n_u8(v, 4);
-                        aa = neon_xor128(aa, vqtbl1q_u8(tlo, lo));
-                        aa = neon_xor128(aa, vqtbl1q_u8(thi, hi));
+                        aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo, lo), vqtbl1q_u8(thi, hi)));
                     };
                     step(a0, 0u);  step(a1, 16u); step(a2, 32u); step(a3, 48u);
                     step(a4, 64u); step(a5, 80u); step(a6, 96u); step(a7, 112u);
@@ -689,10 +698,8 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                         const uint8x16_t v  = neon_ld1q_u8(sb + d);
                         const uint8x16_t lo = vandq_u8(v, m0F);
                         const uint8x16_t hi = vshrq_n_u8(v, 4);
-                        aa = neon_xor128(aa, vqtbl1q_u8(tlo0, lo));
-                        aa = neon_xor128(aa, vqtbl1q_u8(thi0, hi));
-                        bb = neon_xor128(bb, vqtbl1q_u8(tlo1, lo));
-                        bb = neon_xor128(bb, vqtbl1q_u8(thi1, hi));
+                        aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo0, lo), vqtbl1q_u8(thi0, hi)));
+                        bb = neon_xor128(bb, neon_xor128(vqtbl1q_u8(tlo1, lo), vqtbl1q_u8(thi1, hi)));
                     };
                     step_pair(a0, b0, 0u);  step_pair(a1, b1, 16u);
                     step_pair(a2, b2, 32u); step_pair(a3, b3, 48u);
@@ -705,8 +712,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                         const uint8x16_t v  = neon_ld1q_u8(sb + d);
                         const uint8x16_t lo = vandq_u8(v, m0F);
                         const uint8x16_t hi = vshrq_n_u8(v, 4);
-                        aa = neon_xor128(aa, vqtbl1q_u8(tlo0, lo));
-                        aa = neon_xor128(aa, vqtbl1q_u8(thi0, hi));
+                        aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo0, lo), vqtbl1q_u8(thi0, hi)));
                     };
                     step_one(a0, 0u);  step_one(a1, 16u); step_one(a2, 32u); step_one(a3, 48u);
                 } else if (m1 != 0u) {
@@ -718,8 +724,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                         const uint8x16_t v  = neon_ld1q_u8(sb + d);
                         const uint8x16_t lo = vandq_u8(v, m0F);
                         const uint8x16_t hi = vshrq_n_u8(v, 4);
-                        bb = neon_xor128(bb, vqtbl1q_u8(tlo1, lo));
-                        bb = neon_xor128(bb, vqtbl1q_u8(thi1, hi));
+                        bb = neon_xor128(bb, neon_xor128(vqtbl1q_u8(tlo1, lo), vqtbl1q_u8(thi1, hi)));
                     };
                     step_one(b0, 0u);  step_one(b1, 16u); step_one(b2, 32u); step_one(b3, 48u);
                 }
@@ -755,8 +760,7 @@ WH3_NEON_NOINLINE void neon_panel_matvec_t(uint8_t* dst_transposed,
                     const uint8x16_t v  = neon_ld1q_u8(sb + d);
                     const uint8x16_t lo = vandq_u8(v, m0F);
                     const uint8x16_t hi = vshrq_n_u8(v, 4);
-                    aa = neon_xor128(aa, vqtbl1q_u8(tlo, lo));
-                    aa = neon_xor128(aa, vqtbl1q_u8(thi, hi));
+                    aa = neon_xor128(aa, neon_xor128(vqtbl1q_u8(tlo, lo), vqtbl1q_u8(thi, hi)));
                 };
                 step(a0, 0u);  step(a1, 16u); step(a2, 32u); step(a3, 48u);
                 step(a4, 64u); step(a5, 80u); step(a6, 96u); step(a7, 112u);
@@ -2710,8 +2714,26 @@ template <typename ColIdx>
 void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, const uint32_t* dst_indices,
                               size_t count, uint32_t max_supp_deg, void* const* dst_ptrs,
                               uint8_t* dst_base, size_t dst_stride, size_t off, size_t strip_len) noexcept {
-    // P2-OPT-05: Strip high flag bits (WH3_EMIT_FLAG_STREAM_NT); baseline ARMv8.0-A uses normal stores.
-    const uint32_t deg = max_supp_deg & 0xFFu;
+    const uint32_t deg       = max_supp_deg & 0xFFu;
+    const bool     stream_nt = (max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0u;
+    const bool     need_dmb  = stream_nt && ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT_NOFENCE) == 0u);
+    auto finish_nt = [&]() noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        if (need_dmb) {
+            __asm__ volatile("dmb ishst" ::: "memory");
+        }
+#else
+        (void)need_dmb;
+#endif
+    };
+    auto store64 = [&](uint8_t* p, Strip64 v) noexcept {
+        if (stream_nt) {
+            strip64_store_nt(p, v);
+        } else {
+            strip64_storeu(p, v);
+        }
+    };
+
     if (strip_len == 64u && deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr) {
         size_t i = 0u;
         for (; i + 1u < count; i += 2u) {
@@ -2722,13 +2744,13 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
                                            strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[2]) * 64u),
                                                        strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[3]) * 64u),
                                                                    strip64_loadu(d_stripe + static_cast<size_t>(c0[4]) * 64u))));
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, a0);
+            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, a0);
             const Strip64 a1 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[0]) * 64u),
                                                        strip64_loadu(d_stripe + static_cast<size_t>(c1[1]) * 64u)),
                                            strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[2]) * 64u),
                                                        strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[3]) * 64u),
                                                                    strip64_loadu(d_stripe + static_cast<size_t>(c1[4]) * 64u))));
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i + 1u]) + off, a1);
+            store64(static_cast<uint8_t*>(dst_ptrs[i + 1u]) + off, a1);
         }
         if (i < count) {
             const ColIdx* cs = emit_cols + i * 5u;
@@ -2737,8 +2759,41 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
                                                                   strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, a);
+            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, a);
         }
+        finish_nt();
+        return;
+    }
+
+    if (strip_len == 64u && deg == 5u && dst_ptrs == nullptr && dst_indices != nullptr) {
+        uint8_t* const base_off = dst_base + off;
+        size_t i = 0u;
+        for (; i + 1u < count; i += 2u) {
+            const ColIdx* c0 = emit_cols + i * 5u;
+            const ColIdx* c1 = c0 + 5u;
+            const Strip64 a0 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[0]) * 64u),
+                                                       strip64_loadu(d_stripe + static_cast<size_t>(c0[1]) * 64u)),
+                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[2]) * 64u),
+                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[3]) * 64u),
+                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c0[4]) * 64u))));
+            store64(base_off + static_cast<size_t>(dst_indices[i]) * dst_stride, a0);
+            const Strip64 a1 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[0]) * 64u),
+                                                       strip64_loadu(d_stripe + static_cast<size_t>(c1[1]) * 64u)),
+                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[2]) * 64u),
+                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[3]) * 64u),
+                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c1[4]) * 64u))));
+            store64(base_off + static_cast<size_t>(dst_indices[i + 1u]) * dst_stride, a1);
+        }
+        if (i < count) {
+            const ColIdx* cs = emit_cols + i * 5u;
+            const Strip64 a = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
+                                                      strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
+                                          strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
+                                                      strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
+                                                                  strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
+            store64(base_off + static_cast<size_t>(dst_indices[i]) * dst_stride, a);
+        }
+        finish_nt();
         return;
     }
 
@@ -2753,8 +2808,9 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
             if (cs[5] != col_sentinel<ColIdx>()) {
                 acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
             }
-            strip64_storeu(static_cast<uint8_t*>(dst_ptrs[i]) + off, acc);
+            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, acc);
         }
+        finish_nt();
         return;
     }
 
@@ -2770,8 +2826,13 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
         }
         const size_t slot = (dst_indices != nullptr) ? static_cast<size_t>(dst_indices[i]) : i;
         uint8_t* dst = (dst_ptrs != nullptr) ? static_cast<uint8_t*>(dst_ptrs[slot]) : (dst_base + slot * dst_stride);
-        store_strip_len(dst + off, acc, strip_len);
+        if (strip_len == 64u && stream_nt) {
+            strip64_store_nt(dst + off, acc);
+        } else {
+            store_strip_len(dst + off, acc, strip_len);
+        }
     }
+    finish_nt();
 }
 
 void neon_emit_sparse_64_u16(const uint8_t* d_stripe, const uint16_t* emit_cols, const uint32_t* dst_indices,
