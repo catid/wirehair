@@ -284,6 +284,11 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
         if supports_flags ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag" && supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag"; then
             CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
             LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|$pm_flag")
+            sha3_flag=-march=armv8-a+simd+aes+sha3+nosve+nolse
+            if supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$sha3_flag"; then
+                CORE_DEFS+=(-DWH3_COMPILED_NEON_SHA3=1)
+                LEAF_JOBS+=("neon_sha3|kernels/wh3_kernels_neon_sha3.cpp|$sha3_flag")
+            fi
             break
         fi
     done
@@ -317,7 +322,7 @@ for entry in ${LEAF_JOBS[@]+"${LEAF_JOBS[@]}"}; do
     if [[ -n "$flags" ]]; then
         read -r -a leaf_arr <<< "$flags"
     fi
-    if [[ "$name" == "neon_pmull" ]]; then
+    if [[ "$name" == "neon_pmull" || "$name" == "neon_sha3" ]]; then
         compile_bg "$OBJ_DIR/wh3_isa_${name}.o" ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} ${leaf_arr[@]+"${leaf_arr[@]}"} "$SRC_ROOT/codec/v3/$rel"
     else
         compile_bg "$OBJ_DIR/wh3_isa_${name}.o" ${BASELINE_FLAGS[@]+"${BASELINE_FLAGS[@]}"} ${leaf_arr[@]+"${leaf_arr[@]}"} "$SRC_ROOT/codec/v3/$rel"

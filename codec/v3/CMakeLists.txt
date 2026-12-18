@@ -134,6 +134,15 @@ int main(){ poly64x2_t a=vdupq_n_p64(3); poly128_t r=vmull_p64(vgetq_lane_p64(a,
         set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts}")
         if(_wh3_arm64_pmull_intrinsics_ok)
             set(_wh3_arm64_pmull_flags ${_wh3_cand_pmull})
+            # Keep the architecture at v8.0, enabling only the extensions
+            # required by this leaf. SHA3 does not imply PMULL in HWCAP.
+            set(_wh3_sha3_arch "-march=armv8-a+simd+aes+sha3+nosve+nolse")
+            set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts} -mcpu=generic ${_wh3_sha3_arch}")
+            check_cxx_source_compiles(
+                "#include <arm_neon.h>
+int main(){ uint8x16_t a=vdupq_n_u8(1); return vgetq_lane_u8(veor3q_u8(a,a,a),0); }"
+                _wh3_arm64_sha3_ok)
+            set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts}")
         endif()
     endif()
 elseif(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
@@ -280,6 +289,14 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
             endif()
             target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON_PMULL=1)
             list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_tp}>")
+            if(_wh3_arm64_sha3_ok)
+                set(_ts "wirehair_v3_isa_neon_sha3${suffix}")
+                add_library(${_ts} OBJECT kernels/wh3_kernels_neon_sha3.cpp)
+                wirehair_v3_configure_object(${_ts} "${export_def}" ${pic_flag})
+                target_compile_options(${_ts} PRIVATE -mcpu=generic ${_wh3_sha3_arch})
+                target_compile_definitions(${_core_tgt} PRIVATE WH3_COMPILED_NEON_SHA3=1)
+                list(APPEND _obj_exprs "$<TARGET_OBJECTS:${_ts}>")
+            endif()
         endif()
     endif()
 
@@ -331,3 +348,4 @@ set(WIREHAIR_V3_OBJECT_EXPRESSIONS "${_wh3_primary_exprs}" PARENT_SCOPE)
 set(WIREHAIR_V3_SHARED_OBJECT_EXPRESSIONS "${_wh3_shared_exprs}" PARENT_SCOPE)
 set(WIREHAIR_V3_STATIC_OBJECT_EXPRESSIONS "${_wh3_static_exprs}" PARENT_SCOPE)
 set(WIREHAIR_V3_FUZZ_OBJECT_EXPRESSIONS "${_wh3_fuzz_exprs}" PARENT_SCOPE)
+set(WIREHAIR_V3_HAS_COMPILED_NEON_SHA3 "${_wh3_arm64_sha3_ok}" PARENT_SCOPE)

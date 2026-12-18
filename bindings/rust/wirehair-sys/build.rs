@@ -425,6 +425,7 @@ fn main() {
         "codec/v3/kernels/wh3_kernels_avx512_gfni.cpp",
         "codec/v3/kernels/wh3_kernels_neon.cpp",
         "codec/v3/kernels/wh3_kernels_neon_pmull.cpp",
+        "codec/v3/kernels/wh3_kernels_neon_sha3.cpp",
     ];
     for rel in watch_files {
         let p = root.join(rel);
@@ -609,6 +610,19 @@ fn main() {
                     file: "kernels/wh3_kernels_neon_pmull.cpp",
                     flags: pf,
                 });
+                let sha3 = &["-march=armv8-a+simd+aes+sha3+nosve+nolse"];
+                let mut flags = arm64_pmull_base_flags.clone();
+                flags.extend_from_slice(sha3);
+                if all_flags_supported(&root, is_msvc, &flags)
+                    && probe_pmull_intrinsic(&root, is_msvc, &flags)
+                {
+                    active_leaves.push(SimdLeaf {
+                        lib_name: "wirehair_v3_isa_neon_sha3",
+                        macro_name: "WH3_COMPILED_NEON_SHA3",
+                        file: "kernels/wh3_kernels_neon_sha3.cpp",
+                        flags: sha3,
+                    });
+                }
                 break;
             }
         }
@@ -660,7 +674,7 @@ fn main() {
         for f in &x86_baseline_flags {
             lb.flag(f);
         }
-        if leaf.lib_name != "wirehair_v3_isa_neon_pmull" {
+        if !matches!(leaf.lib_name, "wirehair_v3_isa_neon_pmull" | "wirehair_v3_isa_neon_sha3") {
             for f in &arm64_baseline_flags {
                 lb.flag(f);
             }

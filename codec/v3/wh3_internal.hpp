@@ -63,6 +63,8 @@ static inline uint32_t wh3_ctz64(uint64_t x) noexcept {
     uint64_t r = 0u;
     __asm__("{bsfq %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r);
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    return static_cast<uint32_t>(__builtin_ctzll(x));
 #else
     static constexpr uint8_t kDeBruijn64[64] = {
          0u,  1u, 48u,  2u, 57u, 49u, 28u,  3u,
@@ -86,6 +88,8 @@ static inline uint32_t wh3_bit_length64(uint64_t x) noexcept {
     uint64_t r = 0u;
     __asm__("{bsrq %1, %0|bsr %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r) + 1u;
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    return static_cast<uint32_t>(64u - __builtin_clzll(x));
 #else
     uint32_t n = 1u;
     if ((x >> 32u) != 0ULL) { n += 32u; x >>= 32u; }

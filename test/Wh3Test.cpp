@@ -444,6 +444,20 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
             WH3_REQUIRE(std::strcmp(pmull_kt->name, "NEON_PMULL") == 0);
             WH3_REQUIRE(pmull_kt != neon_kt && pmull_th != neon_th);
             WH3_REQUIRE(auto_kt == pmull_kt);
+#if WH3_TEST_COMPILED_NEON_SHA3
+            if (getauxval(AT_HWCAP) & (1UL << 17u)) {
+                WH3_REQUIRE(pmull_kt == get_wh3_kernels_neon_sha3());
+                WH3_REQUIRE(pmull_th == get_wh3_test_hooks_neon_sha3());
+                // Exercise the PMULL-only leaf in the same differential
+                // kernel tests even on machines with both extensions.
+                out.push_back(LiveIsaEntry{WirehairV3Isa_NEON_PMULL,
+                    get_wh3_kernels_neon_pmull(), get_wh3_test_hooks_neon_pmull()});
+            } else
+#endif
+            {
+                WH3_REQUIRE(pmull_kt == get_wh3_kernels_neon_pmull());
+                WH3_REQUIRE(pmull_th == get_wh3_test_hooks_neon_pmull());
+            }
         } else {
             WH3_REQUIRE(pmull_kt != nullptr && pmull_kt->isa_id == static_cast<uint32_t>(WirehairV3Isa_Scalar));
             WH3_REQUIRE(auto_kt == neon_kt);
@@ -529,6 +543,14 @@ void test_all_isa_kernels_differential() {
     WH3_REQUIRE(select_wh3_kernels(99u) == nullptr);
     WH3_REQUIRE(select_wh3_test_hooks(99u) == nullptr);
     WH3_REQUIRE(wirehair_v3_active_isa_name(static_cast<WirehairV3IsaOverride>(99)) == nullptr);
+
+    WH3_REQUIRE(wirehair::v3::wh3_ctz64(0u) == 64u);
+    WH3_REQUIRE(wirehair::v3::wh3_bit_length64(0u) == 0u);
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        const uint64_t x = uint64_t{1} << bit;
+        WH3_REQUIRE(wirehair::v3::wh3_ctz64(x) == bit);
+        WH3_REQUIRE(wirehair::v3::wh3_bit_length64(x) == bit + 1u);
+    }
 
     // 1a. xor_row, xor_row_copy (arbitrary unaligned sizes + guard canaries), xor_64, or_reduce_64
     {
@@ -3298,6 +3320,12 @@ void test_exact_size_canary_arenas() {
 // Suite [8/12]: Audited63TWorkerPool Stack-Budget Audit & Starved Executors
 // ============================================================================
 #if !defined(WH3_TEST_SANITIZED) && (defined(__linux__) || defined(__APPLE__))
+size_t stack_page_size() {
+    const long page = sysconf(_SC_PAGESIZE);
+    WH3_REQUIRE(page > 0);
+    return static_cast<size_t>(page);
+}
+
 struct CustomStackProbeCtx {
     uintptr_t entry_sp = 0;
     void    (*body)(void*) = nullptr;
@@ -3318,7 +3346,7 @@ size_t measure_on_custom_pthread_stack(void (*body)(void*), void* body_arg, size
     }
 #endif
     void* stack_mem = nullptr;
-    WH3_REQUIRE(posix_memalign(&stack_mem, 4096u, stack_bytes) == 0 && stack_mem != nullptr);
+    WH3_REQUIRE(posix_memalign(&stack_mem, stack_page_size(), stack_bytes) == 0 && stack_mem != nullptr);
     constexpr uint8_t kCanary = 0xA5u;
     std::memset(stack_mem, kCanary, stack_bytes);
 
@@ -3422,7 +3450,7 @@ struct Audited63TWorkerPool {
         for (uint32_t w = 0u; w < kWorkers - 1u; ++w) {
             slots[w].owner = this;
             slots[w].wid   = w + 1u;
-            WH3_REQUIRE(posix_memalign(&slots[w].stack_mem, 4096u, kStackBytes) == 0);
+            WH3_REQUIRE(posix_memalign(&slots[w].stack_mem, stack_page_size(), kStackBytes) == 0);
             std::memset(slots[w].stack_mem, kCanary, kStackBytes);
             pthread_attr_t attr;
             WH3_REQUIRE(pthread_attr_init(&attr) == 0);
@@ -4766,7 +4794,8 @@ void test_reusable_plan_direct_w_and_1t_mt_parity() {
     // 13c. Hardware PROT_READ mmap enforcement on WirehairV3EncoderPlan across 8 concurrent threads!
     {
         const long pg_raw = ::sysconf(_SC_PAGESIZE);
-        const size_t pg = (pg_raw > 0) ? static_cast<size_t>(pg_raw) : 4096u;
+        WH3_REQUIRE(pg_raw > 0);
+        const size_t pg = static_cast<size_t>(pg_raw);
         for (uint32_t K : {2u, 16u, 32u, 64u, 256u}) {
             WirehairV3PlanRequirements preq{};
             WH3_REQUIRE(wirehair_v3_plan_requirements(0ULL, K, 0x777u + K, nullptr, &preq) == WirehairV3_Success);

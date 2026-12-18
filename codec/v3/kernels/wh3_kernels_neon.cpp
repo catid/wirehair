@@ -80,9 +80,11 @@ inline uint32_t parity64_fast(uint64_t x) noexcept {
 // Baseline ARMv8.0-A Barriers (Zero SHA3 `eor3`/`xar`/`rax1`/`bcax`, Zero SVE)
 // ============================================================================
 
+// The isolated SHA3 build leaves XOR chains visible to the optimizer so
+// adjacent lookups and multi-source strips can use three-input EOR3.
 inline uint8x16_t neon_xor128(uint8x16_t a, uint8x16_t b) noexcept {
     uint8x16_t r = veorq_u8(a, b);
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(WH3_NEON_SHA3_TU) && (defined(__GNUC__) || defined(__clang__))
     __asm__("" : "+w"(r));
 #endif
     return r;
@@ -90,7 +92,7 @@ inline uint8x16_t neon_xor128(uint8x16_t a, uint8x16_t b) noexcept {
 
 inline uint64x2_t neon_xor_u64x2(uint64x2_t a, uint64x2_t b) noexcept {
     uint64x2_t r = veorq_u64(a, b);
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(WH3_NEON_SHA3_TU) && (defined(__GNUC__) || defined(__clang__))
     __asm__("" : "+w"(r));
 #endif
     return r;
@@ -399,6 +401,11 @@ uint64_t neon_or_reduce_64(const uint8_t* src64) noexcept {
 // 2. 8x64 Bit-Transpose & 2x Output-Block Tiled vqtbl1q_u8 Panel Matvec
 // ============================================================================
 
+#if defined(__clang__) && defined(WH3_NEON_SHA3_TU)
+// With unbarriered XORs Clang interleaves all four slices and spills Q
+// registers. Limit the live set to one 8-row butterfly at a time.
+WH3_NEON_NOINLINE
+#endif
 inline void neon_transpose_8x16_slice(uint8_t* base) noexcept {
     const uint8x16_t m55 = vdupq_n_u8(0x55u);
     const uint8x16_t m33 = vdupq_n_u8(0x33u);
@@ -2227,12 +2234,35 @@ bool neon_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 // 6. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
 // ============================================================================
 
+// The pivot tape gathers input packets in peel order. Stay within the
+// current run: the next O entry may be a precode row with no input slot.
+template <typename ColIdx>
+WH3_NEON_ALWAYS_INLINE void neon_prefetch_input(const uint8_t* const* input_ptrs,
+                                                const ColIdx* order, uint32_t step,
+                                                uint32_t end_step, size_t off) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    constexpr uint32_t distance = 12u;
+    if (end_step - step > distance) {
+        const uint8_t* future = input_ptrs[order[step + distance]];
+        if (future != nullptr) __builtin_prefetch(future + off, 0, 3);
+    }
+#else
+    (void)input_ptrs; (void)order; (void)step; (void)end_step; (void)off;
+#endif
+}
+
 template <typename ColIdx>
 void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                             const uint8_t* const* WH3_RESTRICT input_ptrs,
                             size_t off, size_t strip_len,
                             uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
+    // Staged strips already stream at cache-line stride. Sampling the first
+    // pair is only a prefetch hint: all loads still follow the pivot order,
+    // even if just these two packet addresses happen to be adjacent.
+    const bool gather = pkt_count >= 2u &&
+        reinterpret_cast<uintptr_t>(input_ptrs[1]) -
+        reinterpret_cast<uintptr_t>(input_ptrs[0]) != 64u;
     const bool reidx = (plan.reindexed_d_stripe != 0u);
     uint8_t* WH3_RESTRICT b0 = buckets_opt;
     uint8_t* WH3_RESTRICT b1 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(plan.m) * 64u) : nullptr;
@@ -2253,6 +2283,7 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
             for (uint32_t run = 0u; run < num_runs; ++run) {
                 const uint32_t end_step = step + runs[run];
                 for (; step < end_step; ++step) {
+                    if (gather) neon_prefetch_input(input_ptrs, O, step, end_step, off);
                     const uint8_t* sp = input_ptrs[O[step]];
                     const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
                     uint32_t c0, c1, c2, c3;
@@ -2298,6 +2329,7 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         for (uint32_t run = 0u; run < num_runs; ++run) {
             const uint32_t end_step = step + runs[run];
             for (; step < end_step; ++step) {
+                if (gather) neon_prefetch_input(input_ptrs, O, step, end_step, off);
                 const uint8_t* sp = input_ptrs[O[step]];
                 const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
                 uint32_t c0, c1, c2, c3;
@@ -2395,6 +2427,7 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
             for (uint32_t run = 0u; run < num_runs; ++run) {
                 const uint32_t end_step = step + runs[run];
                 for (; step < end_step; ++step) {
+                    if (gather) neon_prefetch_input(input_ptrs, O, step, end_step, off);
                     const uint8_t* sp = input_ptrs[O[step]];
                     const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
                     const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p5[0]) * 64u),
@@ -2440,6 +2473,7 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         for (uint32_t run = 0u; run < num_runs; ++run) {
             const uint32_t end_step = step + runs[run];
             for (; step < end_step; ++step) {
+                if (gather) neon_prefetch_input(input_ptrs, O, step, end_step, off);
                 const uint8_t* sp = input_ptrs[O[step]];
                 const Strip64 vin = (sp != nullptr) ? strip64_loadu(sp + off) : strip64_zero();
                 const Strip64 t01 = strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(p5[0]) * 64u),
@@ -2838,7 +2872,15 @@ const Wh3IsaTestHooks kNeonTestHooks = {
 
 }  // namespace
 
-#if defined(WH3_NEON_PMULL_TU)
+#if defined(WH3_NEON_SHA3_TU)
+const Wh3KernelTable* get_wh3_kernels_neon_sha3() noexcept {
+    return &kNeonTable;
+}
+
+const Wh3IsaTestHooks* get_wh3_test_hooks_neon_sha3() noexcept {
+    return &kNeonTestHooks;
+}
+#elif defined(WH3_NEON_PMULL_TU)
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs,
                                   const uint8_t* const* src_ptrs,
                                   uint32_t k,
