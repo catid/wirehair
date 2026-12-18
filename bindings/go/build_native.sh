@@ -19,7 +19,13 @@ fi
 
 CXX="${CXX:-c++}"
 AR="${AR:-ar}"
-ARCH="$(uname -m)"
+TARGET_TRIPLE="$("$CXX" -dumpmachine 2>/dev/null || uname -m)"
+case "$TARGET_TRIPLE" in
+    aarch64*|arm64*) ARCH="aarch64" ;;
+    x86_64*|amd64*)  ARCH="x86_64" ;;
+    i*86*)           ARCH="i686" ;;
+    *)               ARCH="$(uname -m)" ;;
+esac
 
 OUT_DIR="$SCRIPT_DIR/native"
 OBJ_DIR="$OUT_DIR/obj"
@@ -41,7 +47,28 @@ supports_flags() {
     "$CXX" -std=c++20 -x c++ -fsyntax-only "$@" - <<< 'int main(){return 0;}' >/dev/null 2>&1
 }
 
+supports_arm64_pmull() {
+    local probe_obj="$OBJ_DIR/pmull_probe.o"
+    local ok=1
+    if "$CXX" -std=c++20 -x c++ "$@" -c -o "$probe_obj" - >/dev/null 2>&1 << 'EOF'
+#include <arm_neon.h>
+#include <cstdint>
+uint64_t wh3_pmull_probe(uint64_t a, uint64_t b) noexcept {
+    poly64x2_t v = vdupq_n_p64(static_cast<poly64_t>(a));
+    poly128_t p = vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b));
+    poly128_t h = vmull_high_p64(v, v);
+    return vgetq_lane_u64(veorq_u64(vreinterpretq_u64_p128(p), vreinterpretq_u64_p128(h)), 0);
+}
+EOF
+    then
+        ok=0
+    fi
+    rm -f "$probe_obj"
+    return "$ok"
+}
+
 BASELINE_FLAGS=()
+ARM_CORE_ONLY_FLAGS=()
 CORE_DEFS=()
 LEAF_JOBS=()
 
@@ -90,27 +117,31 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
         BASELINE_FLAGS+=(-march=armv8-a+simd+nosve+nosha3+nocrypto+nolse)
     elif supports_flags -march=armv8-a+simd+nosve+nosha3+nocrypto; then
         BASELINE_FLAGS+=(-march=armv8-a+simd+nosve+nosha3+nocrypto)
-    elif supports_flags -march=armv8-a+simd; then
-        BASELINE_FLAGS+=(-march=armv8-a+simd)
-        if "$CXX" --version 2>&1 | grep -qi clang; then
-            BASELINE_FLAGS+=(-Xclang -target-feature -Xclang -sha3
-                            -Xclang -target-feature -Xclang -crypto
-                            -Xclang -target-feature -Xclang -sve
-                            -Xclang -target-feature -Xclang -lse)
-        fi
+    elif "$CXX" --version 2>&1 | grep -qi clang && supports_flags -march=armv8-a+simd; then
+        BASELINE_FLAGS+=(-march=armv8-a+simd
+                         -Xclang -target-feature -Xclang -sha3
+                         -Xclang -target-feature -Xclang -crypto
+                         -Xclang -target-feature -Xclang -sve
+                         -Xclang -target-feature -Xclang -lse)
+    else
+        echo "error: refusing to build AArch64 baseline without verified +nocrypto/+nosve/+nosha3 isolation" >&2
+        exit 1
+    fi
+    if supports_flags -mno-outline-atomics; then
+        BASELINE_FLAGS+=(-mno-outline-atomics)
+    fi
+    if supports_flags -mgeneral-regs-only; then
+        ARM_CORE_ONLY_FLAGS+=(-mgeneral-regs-only)
     fi
     CORE_DEFS+=(-DWH3_COMPILED_NEON=1)
     LEAF_JOBS+=("neon|kernels/wh3_kernels_neon.cpp|")
-    if supports_flags -march=armv8-a+simd+aes+nosve+nosha3+nolse; then
-        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
-        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+aes+nosve+nosha3+nolse")
-    elif supports_flags -march=armv8-a+simd+aes+nosve+nosha3; then
-        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
-        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+aes+nosve+nosha3")
-    elif supports_flags -march=armv8-a+simd+crypto; then
-        CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
-        LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|-march=armv8-a+simd+crypto")
-    fi
+    for pm_flag in -march=armv8-a+simd+aes+nosve+nosha3+nolse                    -march=armv8-a+simd+aes+nosve+nosha3                    -march=armv8-a+simd+crypto; do
+        if supports_flags "$pm_flag" && supports_arm64_pmull "$pm_flag"; then
+            CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
+            LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|$pm_flag")
+            break
+        fi
+    done
 fi
 
 PIDS=()
@@ -125,10 +156,10 @@ compile_bg() {
 }
 
 # Core baseline TUs + Go bridge (strict baseline ISA flags, max 10 concurrent compiles <= -j16).
-compile_bg "$OBJ_DIR/wh3_c_api.o" "${BASELINE_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_c_api.cpp"
-compile_bg "$OBJ_DIR/wh3_prf.o" "${BASELINE_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_prf.cpp"
-compile_bg "$OBJ_DIR/wh3_pencil_solver.o" "${BASELINE_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_pencil_solver.cpp"
-compile_bg "$OBJ_DIR/wh3_kernels_scalar.o" "${BASELINE_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/kernels/wh3_kernels_scalar.cpp"
+compile_bg "$OBJ_DIR/wh3_c_api.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_c_api.cpp"
+compile_bg "$OBJ_DIR/wh3_prf.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_prf.cpp"
+compile_bg "$OBJ_DIR/wh3_pencil_solver.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/wh3_pencil_solver.cpp"
+compile_bg "$OBJ_DIR/wh3_kernels_scalar.o" "${BASELINE_FLAGS[@]}" "${ARM_CORE_ONLY_FLAGS[@]}" "${CORE_DEFS[@]}" "$SRC_ROOT/codec/v3/kernels/wh3_kernels_scalar.cpp"
 compile_bg "$OBJ_DIR/wh3_go_bridge.o" "${BASELINE_FLAGS[@]}" "$SCRIPT_DIR/native_src/wh3_go_bridge.cpp"
 
 for entry in "${LEAF_JOBS[@]}"; do

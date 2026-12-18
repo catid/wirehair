@@ -169,7 +169,10 @@ At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
 
 ## 3.6 Full $`h`$-Row Residual Verification
 
-When $`f = h`$, $`q_{\mathrm{chk}} = 0`$, and $`m_c + \nu = h`$, the $`h \times h`$ pencil $`A_h \oplus \theta B_h`$ is a proven nonsingular linear bijection over $`\mathbb{F}_{2^{64}}`$, so `orig_A`/`orig_B` panels and residual verification are skipped completely (`2 * 36` active LUT cells instead of `4 * 36`). Whenever $`m_c + \nu \lt h`$ or the system is overdetermined ($`f \lt h`$ or $`q_{\mathrm{chk}} \gt 0`$), solving the square $`m_c \times m_c`$ core yields the unique candidate $`D_{\mathrm{free}}`$, which is checked against all $`h`$ original rows:
+Two distinct consistency checks govern overdetermined or rank-reduced systems:
+
+1. **Binary residual check ($`q_{\mathrm{chk}} \gt 0`$):** Whenever $`q_{\mathrm{chk}} = q - r \gt 0`$ redundant binary equations remain after M4RI RREF (for example, duplicate-support packets even when $`f = h`$), Phase 2 read-only prevalidation ([Ch. 4, Sec. 4.3](04-unpadded-tail-and-parallel.md)) verifies $`Q_{\mathrm{bot}} Y_{\mathrm{res}} = 0`$ across every strip and tail lane independently of the heavy pencil.
+2. **Heavy $`h`$-row pencil residual check ($`f \lt h`$ or $`m_c + \nu \lt h`$):** When $`f = h`$ and $`m_c + \nu = h`$, the square $`h \times h`$ pencil $`A_h \oplus \theta B_h`$ is a proven nonsingular linear bijection over $`\mathbb{F}_{2^{64}}`$, so heavy `orig_A`/`orig_B` panels and heavy residual verification are skipped unconditionally (`2 * 36` active LUT cells instead of `4 * 36`). Otherwise ($`f \lt h`$ or $`m_c + \nu \lt h`$), solving the square $`m_c \times m_c`$ core yields the unique candidate $`D_{\mathrm{free}}`$, which is checked against all $`h`$ original heavy rows:
 
 ```math
 \Delta_r = \mathrm{rhs}_r \;\oplus\; \bigoplus_{j : A_f[r, j] = 1} D_{\mathrm{free}}[j] \;\oplus\; \theta \Bigl(\bigoplus_{j : B_f[r, j] = 1} D_{\mathrm{free}}[j]\Bigr) \qquad (0 \le r \lt h).

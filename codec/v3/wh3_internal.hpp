@@ -406,7 +406,8 @@ static inline WirehairV3Regime wh3_select_regime(uint32_t k) noexcept {
 }
 
 static inline bool wh3_use_u32_indices(const Wh3PcParams& pm, uint32_t max_extra_repairs) noexcept {
-    return (pm.n > 65533u) ||
+    return (wh3_select_regime(pm.k) == WirehairV3Regime_Pc32) ||
+           (pm.n > 65533u) ||
            (static_cast<uint64_t>(pm.k) + static_cast<uint64_t>(max_extra_repairs) +
                 static_cast<uint64_t>(pm.s) > 65533ULL);
 }
@@ -557,6 +558,13 @@ struct Wh3EncoderBase {
     mutable std::atomic<uint32_t> emit_scratch_claim;
 };
 
+enum Wh3PrevalStackMode : uint8_t {
+    Wh3Preval_Arena     = 0u,
+    Wh3Preval_SmallPtrs = 1u,
+    Wh3Preval_Shared    = 2u,
+    Wh3Preval_C2S       = 3u,
+};
+
 struct Wh3DecoderBase {
     uint32_t               magic;
     WirehairV3Regime       regime;
@@ -580,7 +588,8 @@ struct Wh3DecoderBase {
     bool                   use_u32;
     bool                   decoded_ready;
     bool                   repair_hash_initialized;
-    uint8_t                pad_flags[3];
+    uint8_t                preval_stack_mode;
+    uint8_t                pad_flags[2];
 
     // Per-systematic-ID state, 1-bit free-slot bitmap & 2-bit slot state
     uint64_t*              sys_received_bits;
@@ -712,6 +721,7 @@ bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
 
 WirehairV3Result wh3_pc_encoder_compile_plan(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_pc_encoder_encode(Wh3EncoderBase* enc) noexcept;
+void wh3_pc_encoder_scrub_temp_ptrs(Wh3EncoderBase* enc) noexcept;
 
 WirehairV3Result wh3_pc_encoder_emit_single(const Wh3EncoderBase* enc,
                                             uint32_t packet_id,

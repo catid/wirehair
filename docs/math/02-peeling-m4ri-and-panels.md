@@ -100,7 +100,7 @@ Each binary projection matrix is tiled into **`8x8` bit-blocks** applied to 8-ro
 
 1. **8x64 bit-transpose:** Every group of 8 rows is bit-transposed within each byte column so byte $`b`$ packs vertical bits $`(v_{0, b}, \dots, v_{7, b})`$.
 2. **GFNI `8x8` affine multiply:** Each `8x8` binary submatrix packs into one `uint64_t`. Multiplying a transposed `8 x 64 B` (`512 B`) input block by an `8x8` submatrix executes **8 `VGF2P8AFFINEQB` instructions** on `AVX-512+GFNI` (64 B/insn) or **16 instructions** on `AVX2+GFNI` (32 B/insn).
-3. **Opportunistic 4-bit nibble-LUT fallback (non-GFNI SIMD):** On `AVX-512`, `AVX2`, `SSSE3`, and baseline `ARMv8.0-A` NEON, when strip count, arena slack, and a `64 KiB` cache cap permit, `8x8` blocks precompile into pairs of 16-byte nibble lookup tables (`lo_lut[16]`, `hi_lut[16]`, `32 B` per block), executing via `VPSHUFB` / `VQTBL1Q_U8` shuffles + XOR with zero byte-field arithmetic.
+3. **Opportunistic 4-bit nibble-LUT fallback (non-GFNI SIMD):** On `AVX-512`, `AVX2`, `SSSE3`, `ARMv8+Crypto` `NEON_PMULL`, and baseline `ARMv8.0-A` `NEON`, when strip count, arena slack, and a `64 KiB` cache cap permit, `8x8` blocks precompile into pairs of 16-byte nibble lookup tables (`lo_lut[16]`, `hi_lut[16]`, `32 B` per block), executing via `VPSHUFB` / `VQTBL1Q_U8` shuffles + XOR with zero byte-field arithmetic.
 
 ---
 

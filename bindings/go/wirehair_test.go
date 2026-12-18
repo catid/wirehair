@@ -3,8 +3,10 @@ package wirehair
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 func makePayload(n int, salt uint64) []byte {
@@ -43,7 +45,7 @@ func roundtripCase(t *testing.T, k, blockBytes, finalBytes, dropEvery, workers u
 		t.Fatalf("EncoderRequirements: %v", err)
 	}
 	wantRegime := RegimePc16
-	if k > 60000 {
+	if k > 58368 {
 		wantRegime = RegimePc32
 	}
 	if encReq.Regime != wantRegime {
@@ -575,5 +577,131 @@ func TestEncoderPlanDirectWAndEarlyPlanCloseSafety(t *testing.T) {
 			_ = planEnc.Close()
 		}
 		_ = plan.Close()
+	}
+}
+
+func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
+	if ResultString(-1) != "WirehairV3_Unknown" || ResultString(9999) != "WirehairV3_Unknown" {
+		t.Fatalf("unexpected ResultString for out-of-range code")
+	}
+
+	// P0-09: exact Pc16 <= 58,368 -> Pc32 >= 58,369 boundary across plan/encoder/decoder (E=16 & E=1024).
+	for _, tc := range []struct {
+		k    uint32
+		want Regime
+	}{
+		{58368, RegimePc16},
+		{58369, RegimePc32},
+		{60000, RegimePc32},
+		{60001, RegimePc32},
+	} {
+		desc, err := NewDescriptor(uint64(tc.k)*64, 64, 1)
+		if err != nil {
+			t.Fatalf("NewDescriptor(K=%d): %v", tc.k, err)
+		}
+		pr, err := QueryPlanRequirements(ProfileDefault, tc.k, 1, PlanOptions{})
+		if err != nil || pr.Regime != tc.want {
+			t.Fatalf("K=%d plan regime=%v err=%v want=%v", tc.k, pr.Regime, err, tc.want)
+		}
+		er, err := EncoderRequirements(desc, EncoderOptions{})
+		if err != nil || er.Regime != tc.want {
+			t.Fatalf("K=%d enc regime=%v err=%v want=%v", tc.k, er.Regime, err, tc.want)
+		}
+		dr16, err := DecoderRequirements(desc, DecoderOptions{MaxExtraRepairs: 16})
+		if err != nil || dr16.Regime != tc.want {
+			t.Fatalf("K=%d dec16 regime=%v err=%v want=%v", tc.k, dr16.Regime, err, tc.want)
+		}
+		dr1024, err := DecoderRequirements(desc, DecoderOptions{MaxExtraRepairs: 1024})
+		if err != nil || dr1024.Regime != tc.want {
+			t.Fatalf("K=%d dec1024 regime=%v err=%v want=%v", tc.k, dr1024.Regime, err, tc.want)
+		}
+	}
+
+	// P0-03 & P1-07 & P2-12: value-copied Plan + cross-ISA + 1B final block + multiple retained encoders + C arena Go-pointer scan!
+	for _, k := range []uint32{16, 64} {
+		for _, s := range []uint32{63, 65} {
+			msgLen := int(k-1)*int(s) + 1
+			msg := makePayload(msgLen, uint64(k*1000+s))
+			lo := uintptr(unsafe.Pointer(&msg[0]))
+			hi := lo + uintptr(len(msg))
+			desc, err := NewDescriptor(uint64(msgLen), s, 0)
+			if err != nil {
+				t.Fatalf("NewDescriptor: %v", err)
+			}
+
+			plan, err := NewPlan(k, 0, PlanOptions{ISAOverride: ISAScalar})
+			if err != nil {
+				t.Fatalf("NewPlan: %v", err)
+			}
+			planValCopy := *plan
+
+			encStand, err := NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourcePreparedFast})
+			if err != nil {
+				t.Fatalf("NewEncoder standalone: %v", err)
+			}
+			encPlanPrep, err := planValCopy.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourcePreparedFast, ISAOverride: ISAAuto})
+			if err != nil {
+				t.Fatalf("planValCopy.NewEncoder PreparedFast: %v", err)
+			}
+			encPlanOwn, err := plan.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourceOwnedCopy, ISAOverride: ISAAuto})
+			if err != nil {
+				t.Fatalf("plan.NewEncoder OwnedCopy: %v", err)
+			}
+			encPlanBor, err := plan.NewEncoder(desc, msg, EncoderOptions{UseBorrowedImmutable: true, ISAOverride: ISAAuto})
+			if err != nil {
+				t.Fatalf("plan.NewEncoder Borrowed: %v", err)
+			}
+
+			if err := planValCopy.Close(); err != nil {
+				t.Fatalf("planValCopy.Close: %v", err)
+			}
+			if err := plan.Close(); err != nil {
+				t.Fatalf("plan.Close: %v", err)
+			}
+
+			if err := encPlanBor.DetachInput(); err != nil {
+				t.Fatalf("DetachInput: %v", err)
+			}
+			if err := encPlanBor.DetachInput(); err != nil {
+				t.Fatalf("repeat DetachInput: %v", err)
+			}
+
+			for i := range msg {
+				msg[i] ^= 0xFF
+			}
+			runtime.GC()
+			for name, e := range map[string]*Encoder{
+				"standalone": encStand,
+				"planPrep":   encPlanPrep,
+				"planOwn":    encPlanOwn,
+				"planBor":    encPlanBor,
+			} {
+				if e.arenaContainsGoRange(lo, hi) {
+					t.Fatalf("%s encoder C arena still retains Go slice pointer in [%#x, %#x)!", name, lo, hi)
+				}
+			}
+
+			for _, pid := range []uint32{0, k - 1, k, k + 1, k + 33} {
+				want, err := encStand.EmitPacket(pid)
+				if err != nil {
+					t.Fatalf("encStand.EmitPacket(%d): %v", pid, err)
+				}
+				for name, e := range map[string]*Encoder{
+					"planPrep": encPlanPrep,
+					"planOwn":  encPlanOwn,
+					"planBor":  encPlanBor,
+				} {
+					got, err := e.EmitPacket(pid)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("K=%d S=%d %s pid=%d mismatch (err=%v)", k, s, name, pid, err)
+					}
+				}
+			}
+
+			_ = encStand.Close()
+			_ = encPlanPrep.Close()
+			_ = encPlanOwn.Close()
+			_ = encPlanBor.Close()
+		}
 	}
 }

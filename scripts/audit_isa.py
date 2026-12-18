@@ -181,10 +181,24 @@ ARM_FP16_OPERAND_RE = re.compile(r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])
 FORBIDDEN_ARM_SVE_REG_RE = re.compile(
     r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za(?:\d+)?|zt0|ffr)\b"
 )
-# P2A-P1-28: include stnp/ldnp and vector struct loads/stores targeting sp/x29/fp!
-ARM_Q_STACK_SPILL_RE = re.compile(
+# P2A-P1-28 + P2-05: separate unconditional [sp] Q-spills from frame-pointer-provenance [x29|fp] Q-spills!
+ARM_Q_SP_SPILL_RE = re.compile(
     r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
-    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:sp|x29|fp)\b"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[sp\b"
+)
+ARM_Q_FP_SPILL_RE = re.compile(
+    r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:x29|fp)\b(?!\s*\]\s*,)"
+)
+ARM_FP_FROM_SP_RE = re.compile(r"^(?:mov|add|sub)\s+(?:x29|fp)\s*,\s*sp\b")
+ARM_FP_PROLOGUE_SAVE_RE = re.compile(r"^(?:stp|str|stur)\s+.*\b(?:x29|fp)\b.*\[sp\b")
+ARM_FP_EPILOGUE_RESTORE_RE = re.compile(
+    r"^ldp\s+(?:(?:x29|fp)\s*,\s*(?:x30|lr)|(?:x30|lr)\s*,\s*(?:x29|fp))\s*,\s*\[sp\b"
+)
+ARM_FP_NON_SP_WRITE_RE = re.compile(
+    r"^(?:mov|movz|movk|movn|fmov|add|adds|sub|subs|adr|adrp|"
+    r"ldr[bhsw]*|ldur[bhsw]*|ldp|madd|msub|orr|eor|and|ubfiz|sbfiz|ubfx|sbfx|lsl|lsr|asr)\s+"
+    r"(?:[xw]29|fp)\s*,\s*(?!sp\b)"
 )
 
 ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
@@ -207,6 +221,8 @@ HOT_AVX512_ZMM_FUNC_TAGS = (
     "emit_direct_w",
     "panel_matvec",
     "m4ri_rref",
+    "m4ri_strip_le8",
+    "sample_pc_support",
     "symbolic_f_and_h",
     "reverse_tag_prop",
 )
@@ -301,8 +317,8 @@ def scan_avx512_hot_loop_zmm_spills(
                 zmm_compute_ops = sum(
                     1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
                 )
-                # Audit any loop with >= 2 ZMM compute ops OR any hot-fn loop containing a call + ZMM stack access!
-                if zmm_compute_ops < 2 and not (is_hot_fn and has_call):
+                # P1-21: Audit any innermost loop with >= 1 ZMM compute op OR any hot-fn loop with a call!
+                if zmm_compute_ops < 1 and not (is_hot_fn and has_call):
                     continue
                 for ins in body:
                     addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
@@ -315,9 +331,8 @@ def scan_avx512_hot_loop_zmm_spills(
                         seen_addrs.add(addr)
                         spills.append((fn_name, orig))
 
-        # 2. Function-wide ZMM stack-spill check on designated hot AVX-512 functions (C-BUG-04):
-        # Note: skip prologue/epilogue only? No — SysV x86-64 ABI has ZERO callee-saved ZMM registers!
-        # Any %zmm load/store to (%rsp)/(%rbp) in a hot strip/pencil/panel/M4RI kernel is either a spill or stack scratch.
+        # 2. P1-21: Unconditional complete-body ZMM stack-spill check across ALL designated hot AVX-512 functions
+        # (including straight-line / unrolled / outlined helpers with 0 back-edges):
         if is_hot_fn:
             for ins in insns:
                 addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
@@ -326,22 +341,22 @@ def scan_avx512_hot_loop_zmm_spills(
                 is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
                     has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
                 )
-                if "%zmm" in code and is_stack_op:
-                    # Only flag register spill/reload moves (exclude stack-local array loads/stores inside non-loop tail
-                    # helpers ONLY if outside any loop? Wait: check on real TU — if 0 hits TU-wide on hot fns, keep strict!)
-                    if ZMM_MOVE_MNEM_RE.match(mnem):
-                        # Distinguish intentional stack buffer outside loops vs inside any loop or across calls:
-                        in_any_loop = any(lo <= addr <= hi for lo, hi in loops)
-                        if in_any_loop:
-                            seen_addrs.add(addr)
-                            spills.append((fn_name, orig))
+                if "%zmm" in code and is_stack_op and ZMM_MOVE_MNEM_RE.match(mnem):
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
 
     if require_hot_funcs:
         fn_names = [fn for fn, _ in func_insns]
         if matched_hot == 0:
             spills.append(("<coverage>", "0 expected hot AVX-512 kernel functions matched in disassembly"))
         else:
-            for req_tag in ("solve_strip_64", "execute_pencil_64_panels", "emit_sparse_64"):
+            for req_tag in (
+                "solve_strip_64",
+                "execute_pencil_64_panels",
+                "emit_sparse_64",
+                "m4ri_rref",
+                "m4ri_strip_le8",
+            ):
                 if not any(req_tag in fn for fn in fn_names):
                     spills.append(("<coverage>", f"missing expected hot AVX-512 function matching '{req_tag}'"))
     return spills
@@ -515,7 +530,37 @@ def check_arm64_disassembly_rules(
         if FORBIDDEN_ARM_NEON_MNEMONIC.match(ml):
             errors.append(f"{label}: forbidden non-ARMv8.0-A instruction '{m}'")
             break
-    for raw_line in asm.splitlines():
+    asm_lines = asm.splitlines()
+    # Pre-scan prologue-saved x29 regions so rotated loop latches before the loop body
+    # in frame-pointer-omitted functions (where x29 is saved, never set from sp, and written
+    # with non-sp pointers/data) do not false-positive on Windows/ELF ARM64 (P2-05).
+    fn_repurposed_fp: List[bool] = [False] * len(asm_lines)
+    reg_start: Optional[int] = None
+    reg_has_sp = False
+    reg_has_non_sp = False
+
+    def flush_region(end_idx: int) -> None:
+        if reg_start is not None and (not reg_has_sp) and reg_has_non_sp:
+            for k in range(reg_start, end_idx):
+                fn_repurposed_fp[k] = True
+
+    for idx_ln, rln in enumerate(asm_lines):
+        lln = rln.lower()
+        if ARM_FP_PROLOGUE_SAVE_RE.match(lln):
+            flush_region(idx_ln)
+            reg_start = idx_ln
+            reg_has_sp = False
+            reg_has_non_sp = False
+        elif reg_start is not None:
+            if ARM_FP_FROM_SP_RE.match(lln):
+                reg_has_sp = True
+            elif ARM_FP_NON_SP_WRITE_RE.match(lln):
+                reg_has_non_sp = True
+    flush_region(len(asm_lines))
+
+    fp_from_sp = False
+    fp_non_sp_write = False
+    for idx_ln, raw_line in enumerate(asm_lines):
         line = raw_line.lower()
         toks = line.split(None, 1)
         if not toks:
@@ -549,9 +594,26 @@ def check_arm64_disassembly_rules(
         if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
             errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
             break
-        if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
-            errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
-            break
+        if ARM_FP_PROLOGUE_SAVE_RE.match(line):
+            fp_from_sp = False
+            fp_non_sp_write = False
+        elif ARM_FP_FROM_SP_RE.match(line):
+            fp_from_sp = True
+            fp_non_sp_write = False
+        elif ARM_FP_EPILOGUE_RESTORE_RE.match(line) or base_m in ("ret", "retaa", "retab"):
+            fp_from_sp = False
+            fp_non_sp_write = False
+        elif ARM_FP_NON_SP_WRITE_RE.match(line):
+            fp_non_sp_write = True
+
+        if check_q_spills:
+            is_sp_spill = bool(ARM_Q_SP_SPILL_RE.match(line))
+            is_fp_spill = bool(ARM_Q_FP_SPILL_RE.match(line)) and (
+                fp_from_sp or (not fp_non_sp_write and not fn_repurposed_fp[idx_ln])
+            )
+            if is_sp_spill or is_fp_spill:
+                errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
+                break
     return errors
 
 
@@ -561,7 +623,7 @@ def audit_arm64_neon_obj(
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
-    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump")
     hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
     fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr.stdout, re.IGNORECASE)
     fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
@@ -579,8 +641,8 @@ def audit_arm64_neon_obj(
 
 def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     errors: List[str] = []
-    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump") if use_llvm else "objdump"
-    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm") if use_llvm else "nm"
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump") if use_llvm else "objdump"
+    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm", "aarch64-linux-gnu-nm") if use_llvm else "nm"
 
     sec = subprocess.run(
         [objdump_bin, "-h", str(obj_path)],
@@ -596,7 +658,7 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     # P2A-P1-29: Fail closed if readelf is missing on an ELF object!
     raw_magic = obj_path.read_bytes()[:4]
     if raw_magic == b"\x7fELF":
-        readelf_bin = shutil.which("readelf")
+        readelf_bin = (shutil.which("readelf") or shutil.which("aarch64-linux-gnu-readelf"))
         if not readelf_bin:
             errors.append(f"{obj_path}: 'readelf' tool not found; cannot verify ELF COMDAT / weak-FUNC hygiene")
         else:
@@ -625,7 +687,7 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
 
 
 def disassemble_obj(obj_path: Path, use_llvm: bool = False) -> Tuple[List[str], str, Dict[str, List[str]]]:
-    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump") if use_llvm else "objdump"
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump") if use_llvm else "objdump"
     res = subprocess.run(
         [objdump_bin, "-d", str(obj_path)],
         check=True,
@@ -854,6 +916,45 @@ def run_parser_selftest() -> None:
     expect(bool(check_arm64_disassembly_rules("neon_pmull_eor3", pm_eor3_m, pm_eor3_a, allow_pmull64=True)),
            "neon_pmull failed to reject SHA3 eor3")
 
+    # P2-05: Windows GNU ARM64 repurposed x29 pointer cursor must not false-positive, whereas real x29=sp frame spill must fail!
+    mingw_x29_ptr = (
+        "0000000000000000 <wh3_emit_direct_w_neon>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\taa0403fd\tmov\tx29, x4\n"
+        "   8:\t3dc007a0\tldr\tq0, [x29, #16]\n"
+        "   c:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+        "  10:\ta8c47bfd\tldp\tx29, x30, [sp], #64\n"
+        "  14:\td65f03c0\tret\n"
+    )
+    mw_m, mw_a, _ = parse_disassembly_text(mingw_x29_ptr)
+    expect(not check_arm64_disassembly_rules("mingw_x29_ptr", mw_m, mw_a, check_q_spills=True),
+           "Windows GNU ARM64 repurposed x29 pointer falsely flagged as Q-stack spill")
+
+    mingw_rot_x29 = (
+        "0000000000000000 <neon_emit_sparse_64_u16>:\n"
+        "   0:\ta90177fe\tstp\tx30, x29, [sp, #0x10]\n"
+        "   4:\t14000003\tb\t0x10\n"
+        "   8:\tad000ba3\tstp\tq3, q2, [x29]\n"
+        "   c:\td65f03c0\tret\n"
+        "  10:\t7940003d\tldrh\tw29, [x1]\n"
+        "  14:\t8b0801bd\tadd\tx29, x13, x8\n"
+        "  18:\t17fffffc\tb\t0x8\n"
+    )
+    mr_m, mr_a, _ = parse_disassembly_text(mingw_rot_x29)
+    expect(not check_arm64_disassembly_rules("mingw_rot_x29", mr_m, mr_a, check_q_spills=True),
+           "Windows ARM64 rotated-latch repurposed x29 pointer falsely flagged as Q-stack spill")
+
+    real_fp_spill = (
+        "0000000000000000 <real_fp_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tx29, sp\n"
+        "   8:\t3d8007a0\tstr\tq0, [x29, #16]\n"
+        "   c:\td65f03c0\tret\n"
+    )
+    rfp_m, rfp_a, _ = parse_disassembly_text(real_fp_spill)
+    expect(bool(check_arm64_disassembly_rules("real_fp_fn", rfp_m, rfp_a, check_q_spills=True)),
+           "missed real x29=sp frame-pointer Q-stack spill")
+
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (
         "0000000000000000 <avx512_gfni_solve_krylov_chains>:\n"
@@ -971,6 +1072,35 @@ def run_parser_selftest() -> None:
         )
     ]
     expect(not scan_avx512_hot_loop_zmm_spills(non_fp_rbp_fixture), "callee-save rbp pointer store falsely flagged")
+
+    # P1-21: 1-XOR innermost loop spill AND straight-line (0 back-edge) hot-function spill fixtures!
+    one_xor_loop_spill = [
+        (
+            "helper_1xor_loop",
+            [
+                (0x10, "vpxorq", "vpxorq %zmm1,%zmm2,%zmm0", "vpxorq %zmm1,%zmm2,%zmm0", "10: xor_only", "62 f1"),
+                (0x18, "vmovdqa64", "vmovdqa64 %zmm0,0x40(%rsp)", "vmovdqa64 %zmm0,0x40(%rsp)", "18: spill", "62 f1"),
+                (0x20, "jne", "jne 10", "jne 10 <helper_1xor_loop>", "20: backedge", "75 ee"),
+            ],
+        )
+    ]
+    expect(bool(scan_avx512_hot_loop_zmm_spills(one_xor_loop_spill, require_hot_funcs=False)),
+           "missed ZMM spill in 1-XOR innermost loop (P1-21)")
+
+    straight_line_hot_spill = [
+        (
+            "avx512_m4ri_strip_le8",
+            [
+                (0x00, "vpxorq", "vpxorq %zmm1,%zmm2,%zmm0", "vpxorq %zmm1,%zmm2,%zmm0", "00: xor", "62 f1"),
+                (0x08, "vmovdqa64", "vmovdqa64 %zmm0,0x80(%rsp)", "vmovdqa64 %zmm0,0x80(%rsp)", "08: straight_spill", "62 f1"),
+                (0x10, "ret", "ret", "ret", "10: ret", "c3"),
+            ],
+        )
+    ]
+    expect(bool(scan_avx512_hot_loop_zmm_spills(straight_line_hot_spill, require_hot_funcs=False)),
+           "missed straight-line ZMM spill in m4ri_strip_le8 (P1-21)")
+    expect(any("m4ri_strip_le8" in m for _, m in cov_errs),
+           "missed m4ri_strip_le8 requirement in require_hot_funcs (P1-21)")
 
     # Pure-binary GF(2^8) GFNI ban fixture:
     expect(bool(FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8mulb")), "missed vgf2p8mulb")
@@ -1158,7 +1288,7 @@ def audit_objects(
     if not v3_objs:
         return 0, [f"No wh3_*.cpp.o object files found under {build_dir}"]
 
-    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump")
     for obj in v3_objs:
         name = obj.name
         if "neon_pmull" in name:
@@ -1227,7 +1357,7 @@ def parse_header_v3_exports(header_path: Path) -> Set[str]:
     return set(syms)
 
 
-def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tuple[int, int, List[str]]:
+def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tuple[int, int, List[str]]:
     errors: List[str] = []
     if not so_path.exists():
         return 0, 0, [f"Shared library {so_path} does not exist"]
@@ -1265,7 +1395,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
     raw_magic = so_path.read_bytes()[:4]
     is_macho = raw_magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
     if is_macho:
-        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm")
+        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm", "aarch64-linux-gnu-nm")
         res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
         got_all, mo_errs = parse_macho_nm_exports(res.stdout)
         errors.extend(f"{so_path}: {e}" for e in mo_errs)
@@ -1278,7 +1408,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 20) -> Tu
         return len(FROZEN_WIREHAIR_2_0_EXPORTS), len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
 
     res = subprocess.run(
-        ["nm", "-D", "--defined-only", "--extern-only", "--format=posix", str(so_path)],
+        [pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm"), "-D", "--defined-only", "--extern-only", "--format=posix", str(so_path)],
         check=True,
         capture_output=True,
         text=True,

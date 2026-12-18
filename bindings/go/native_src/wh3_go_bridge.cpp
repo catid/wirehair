@@ -13,8 +13,10 @@
 #include <cstring>
 #include <new>
 #include <pthread.h>
+#include <unistd.h>
 
 struct Wh3GoPool {
+    pid_t                 owner_pid;
     pthread_mutex_t       dispatch_mu;
     pthread_mutex_t       work_mu;
     pthread_cond_t        cv_work;
@@ -71,7 +73,7 @@ static void wh3_go_parallel_for(void* exec_ctx,
                                 void* task_ctx) {
     if (task_count == 0u || task_fn == nullptr) return;
     auto* p = static_cast<Wh3GoPool*>(exec_ctx);
-    if (p == nullptr || p->bg_count == 0u || task_count <= 1u) {
+    if (p == nullptr || p->bg_count == 0u || task_count <= 1u || getpid() != p->owner_pid) {
         for (uint32_t i = 0u; i < task_count; ++i) task_fn(task_ctx, i);
         return;
     }
@@ -120,6 +122,23 @@ void wh3_go_aligned_free(void* ptr) {
     std::free(ptr);
 }
 
+void* wh3_go_malloc(size_t size) {
+    if (size == 0u) return nullptr;
+    return std::malloc(size);
+}
+
+int wh3_go_arena_contains_range(const void* arena, size_t arena_bytes, uintptr_t lo, uintptr_t hi) {
+    if (arena == nullptr || lo >= hi) return 0;
+    const auto* base = static_cast<const uint8_t*>(arena);
+    const size_t step = alignof(uintptr_t);
+    for (size_t off = 0u; off + sizeof(uintptr_t) <= arena_bytes; off += step) {
+        uintptr_t v = 0u;
+        std::memcpy(&v, base + off, sizeof(uintptr_t));
+        if (v >= lo && v < hi) return 1;
+    }
+    return 0;
+}
+
 Wh3GoPool* wh3_go_pool_create(uint32_t max_workers) {
     if (max_workers < 2u || max_workers > WIREHAIR_V3_MAX_WORKERS) {
         return nullptr;
@@ -128,6 +147,7 @@ Wh3GoPool* wh3_go_pool_create(uint32_t max_workers) {
     if (p == nullptr) return nullptr;
     new (&p->next_idx) std::atomic<uint32_t>(0u);
 
+    p->owner_pid   = getpid();
     p->max_workers = max_workers;
     p->bg_count    = max_workers - 1u;
     p->threads     = static_cast<pthread_t*>(std::calloc(p->bg_count, sizeof(pthread_t)));
@@ -217,6 +237,11 @@ WirehairV3Exec wh3_go_probe_exec(uint32_t max_workers) {
 
 void wh3_go_pool_destroy(Wh3GoPool* pool) {
     if (pool == nullptr) return;
+    if (getpid() != pool->owner_pid) {
+        std::free(pool->threads);
+        std::free(pool);
+        return;
+    }
     pthread_mutex_lock(&pool->work_mu);
     pool->stop = true;
     pthread_cond_broadcast(&pool->cv_work);

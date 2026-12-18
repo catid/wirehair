@@ -2,8 +2,8 @@
 // BSD-3-Clause License.
 //
 // Thin -fno-exceptions -fno-rtti C/POSIX helper compiled into wirehair_v3's
-// native shared library alongside codec/v3/ (exports all 20 WIREHAIR_3.0 symbols
-// plus aligned arena allocator, GIL-free POSIX MT pool, and flat batch emitter).
+// native shared library alongside codec/v3/ (exports all 24 WIREHAIR_3.0 symbols
+// plus aligned arena allocator, fork-safe GIL-free POSIX MT pool, and flat batch emitter).
 
 #include "wirehair/wirehair_v3.h"
 
@@ -12,6 +12,7 @@
 #include <cstring>
 #include <new>
 #include <pthread.h>
+#include <unistd.h>
 
 struct Wh3PyPool {
     pthread_mutex_t       dispatch_mu;
@@ -19,6 +20,7 @@ struct Wh3PyPool {
     pthread_cond_t        cv_work;
     pthread_cond_t        cv_done;
     pthread_t*            threads;
+    pid_t                 owner_pid;
     uint32_t              bg_count;
     uint32_t              max_workers;
     uint64_t              epoch;
@@ -70,7 +72,10 @@ static void wh3_py_parallel_for(void* exec_ctx,
                                 void* task_ctx) {
     if (task_count == 0u || task_fn == nullptr) return;
     auto* p = static_cast<Wh3PyPool*>(exec_ctx);
-    if (p == nullptr || p->bg_count == 0u || task_count <= 1u) {
+    // P1-10: In a post-fork() child process (getpid() != p->owner_pid), parent
+    // worker pthreads do not exist and pthread mutexes/condvars may be locked;
+    // degrade cleanly to single-threaded execution on the calling thread.
+    if (p == nullptr || p->bg_count == 0u || task_count <= 1u || getpid() != p->owner_pid) {
         for (uint32_t i = 0u; i < task_count; ++i) task_fn(task_ctx, i);
         return;
     }
@@ -127,6 +132,7 @@ WIREHAIR_V3_EXPORT Wh3PyPool* wh3_py_pool_create(uint32_t max_workers) {
     if (p == nullptr) return nullptr;
     new (&p->next_idx) std::atomic<uint32_t>(0u);
 
+    p->owner_pid   = getpid();
     p->max_workers = max_workers;
     p->bg_count    = max_workers - 1u;
     p->threads     = static_cast<pthread_t*>(std::calloc(p->bg_count, sizeof(pthread_t)));
@@ -216,6 +222,14 @@ WIREHAIR_V3_EXPORT void wh3_py_probe_exec(uint32_t max_workers, WirehairV3Exec* 
 
 WIREHAIR_V3_EXPORT void wh3_py_pool_destroy(Wh3PyPool* pool) {
     if (pool == nullptr) return;
+    if (getpid() != pool->owner_pid) {
+        // P1-10: Post-fork() child process: worker pthreads do not exist in the
+        // child and pthread mutexes/condvars may be locked; reclaim duplicated
+        // heap blocks without locking or calling pthread_join on parent threads.
+        std::free(pool->threads);
+        std::free(pool);
+        return;
+    }
     pthread_mutex_lock(&pool->work_mu);
     pool->stop = true;
     pthread_cond_broadcast(&pool->cv_work);
@@ -242,6 +256,13 @@ WIREHAIR_V3_EXPORT WirehairV3Result wh3_py_emit_repair_batch_flat(
     if (count == 0u) return WirehairV3_Success;
     if (encoder == nullptr || repair_ids == nullptr || flat_out == nullptr) {
         return WirehairV3_InvalidInput;
+    }
+    if (static_cast<size_t>(count) > static_cast<size_t>(-1) / sizeof(void*)) {
+        return WirehairV3_InvalidSize;
+    }
+    if (stride_bytes != 0u &&
+        static_cast<size_t>(count) > static_cast<size_t>(-1) / static_cast<size_t>(stride_bytes)) {
+        return WirehairV3_InvalidSize;
     }
     void* stack_ptrs[64];
     void** ptrs = stack_ptrs;

@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import copy
+import gc
+import os
+import pickle
 import struct
+import threading
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import wirehair_v3 as wh3
@@ -39,7 +45,7 @@ def roundtrip_case(
 
     enc_req = wh3.Encoder.requirements(desc, workers=workers)
     tc.assertEqual(enc_req.arena_alignment, wh3.ARENA_ALIGNMENT)
-    tc.assertEqual(enc_req.regime, wh3.Regime.PC16 if k <= 60_000 else wh3.Regime.PC32)
+    tc.assertEqual(enc_req.regime, wh3.Regime.PC16 if k <= 58_368 else wh3.Regime.PC32)
 
     dec_req = wh3.Decoder.requirements(
         desc,
@@ -48,6 +54,7 @@ def roundtrip_case(
         use_external_output=use_external,
     )
     tc.assertEqual(dec_req.block_count, k)
+    tc.assertEqual(dec_req.regime, enc_req.regime)
 
     with (
         wh3.Encoder(desc, msg, workers=workers) as enc,
@@ -98,8 +105,13 @@ class TestWirehairV3(unittest.TestCase):
     def test_diagnostics_and_descriptor_roundtrip(self) -> None:
         self.assertEqual(wh3.result_string(wh3.Result.SUCCESS), "WirehairV3_Success")
         self.assertEqual(wh3.result_string(wh3.Result.POOL_FULL), "WirehairV3_PoolFull")
+        self.assertEqual(wh3.result_string(-1), "WirehairV3_Unknown")
+        self.assertEqual(wh3.result_string(99), "WirehairV3_Unknown")
+        self.assertEqual(wh3.result_string(2**40), "WirehairV3_Unknown")
         self.assertTrue(wh3.active_isa_name(wh3.IsaOverride.AUTO))
         self.assertEqual(wh3.active_isa_name(wh3.IsaOverride.SCALAR), "Scalar")
+        self.assertIsNone(wh3.active_isa_name(-1))  # type: ignore[arg-type]
+        self.assertIsNone(wh3.active_isa_name(2**32))  # type: ignore[arg-type]
 
         desc = wh3.Descriptor(123_456, 1408, seed=42)
         wire = desc.serialize()
@@ -126,11 +138,15 @@ class TestWirehairV3(unittest.TestCase):
         roundtrip_case(self, 2, 7, 7, 2, 1, False)
         roundtrip_case(self, 3, 13, 5, 3, 1, False)
         roundtrip_case(self, 7, 37, 11, 2, 1, True)
+        roundtrip_case(self, 16, 63, 1, 3, 1, False)
+        roundtrip_case(self, 16, 65, 1, 3, 1, True)
         roundtrip_case(self, 64, 1408, 777, 5, 1, False)
         roundtrip_case(self, 512, 1024, 333, 4, 1, True)
         roundtrip_case(self, 4096, 1408, 999, 10, 1, False)
 
     def test_roundtrip_large_pc32_and_max_k_262144(self) -> None:
+        roundtrip_case(self, 58_368, 16, 11, 500, 1, True)
+        roundtrip_case(self, 58_369, 16, 11, 500, 1, True)
         roundtrip_case(self, 65_536, 16, 11, 100, 1, True)
         roundtrip_case(self, 262_144, 16, 13, 250, 1, True)
         roundtrip_case(self, 262_144, 16, 13, 250, 4, True)
@@ -139,18 +155,41 @@ class TestWirehairV3(unittest.TestCase):
         roundtrip_case(self, 2048, 2048, 1234, 4, 4, False)
         roundtrip_case(self, 4096, 4096, 2049, 5, 4, True)
 
+    def test_regime_cutover_58368_58369_and_60000(self) -> None:
+        for k, want in (
+            (58_368, wh3.Regime.PC16),
+            (58_369, wh3.Regime.PC32),
+            (60_000, wh3.Regime.PC32),
+            (60_001, wh3.Regime.PC32),
+        ):
+            plan_req = wh3.EncoderPlan.requirements(k, seed=0)
+            self.assertEqual(plan_req.regime, want, f"plan regime mismatch at K={k}")
+            desc = wh3.Descriptor(k * 16, 16, seed=0)
+            enc_req = wh3.Encoder.requirements(desc)
+            self.assertEqual(enc_req.regime, want, f"enc regime mismatch at K={k}")
+            for extra in (16, 32, 1024):
+                dec_req = wh3.Decoder.requirements(desc, max_extra_repairs=extra)
+                self.assertEqual(
+                    dec_req.regime, want, f"dec regime mismatch at K={k}, E={extra}"
+                )
+
     def test_borrowed_encode_detach_and_batch_emit(self) -> None:
         k = 64
         block_bytes = 512
-        msg = make_payload(k * block_bytes, 999)
-        desc = wh3.Descriptor(len(msg), block_bytes, seed=7)
+        msg_ba = bytearray(make_payload(k * block_bytes, 999))
+        msg_ref = bytes(msg_ba)
+        desc = wh3.Descriptor(len(msg_ba), block_bytes, seed=7)
 
         with wh3.Encoder(
-            desc, msg, source_policy=wh3.SourcePolicy.BORROWED_IMMUTABLE
+            desc, msg_ba, source_policy=wh3.SourcePolicy.BORROWED_IMMUTABLE
         ) as enc:
+            # Mutating caller's bytearray after init must not corrupt C's internal copy.
+            msg_ba[0] ^= 0xFF
             enc.encode_block()
             rep_before = enc.emit_repair(k + 3)
 
+            enc.detach_input()
+            # Idempotent second detach_input() must succeed cleanly.
             enc.detach_input()
             with self.assertRaises(wh3.WirehairError) as cm:
                 enc.encode_block()
@@ -159,12 +198,15 @@ class TestWirehairV3(unittest.TestCase):
             rep_after = enc.emit_repair(k + 3)
             self.assertEqual(rep_before, rep_after)
 
-            ids = list(range(k, k + 16))
-            batch = enc.emit_repair_batch(ids)
-            for rid, pkt in zip(ids, batch):
+            # P1-06: > 1,024 shuffled repair batch must succeed cleanly.
+            ids = list(range(k, k + 1025))
+            ids_shuffled = ids[513:] + ids[:513]
+            batch = enc.emit_repair_batch(ids_shuffled)
+            self.assertEqual(len(batch), 1025)
+            for rid, pkt in zip((ids_shuffled[0], ids_shuffled[512], ids_shuffled[-1]), (batch[0], batch[512], batch[-1])):
                 self.assertEqual(pkt, enc.emit_repair(rid))
 
-        with wh3.Encoder(desc, msg, source_policy=wh3.SourcePolicy.OWNED_COPY) as oc:
+        with wh3.Encoder(desc, msg_ref, source_policy=wh3.SourcePolicy.OWNED_COPY) as oc:
             self.assertEqual(oc.emit_repair(k + 3), rep_after)
 
     def test_zero_copy_reserve_commit_and_concurrent_emit(self) -> None:
@@ -180,12 +222,10 @@ class TestWirehairV3(unittest.TestCase):
             wh3.Encoder(desc, msg, isa_override=wh3.IsaOverride.SCALAR) as enc_scalar,
             wh3.Decoder(desc, max_extra_repairs=16, workers=4) as dec,
         ):
-            # Context manager releases uncommitted slots cleanly without leaking.
             for _ in range(32):
                 with dec.reserve_slot() as slot:
                     self.assertEqual(slot.capacity, block_bytes)
 
-            # Concurrent emit_repair_batch across Python threads (GIL released in C) + scalar parity.
             ids = list(range(k, k + 16))
             want = enc_scalar.emit_repair_batch(ids)
 
@@ -196,7 +236,6 @@ class TestWirehairV3(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as ex:
                 list(ex.map(worker, range(4)))
 
-            # Zero-copy reserve -> fill -> commit -> try_decode (drop first 8 systematic packets).
             pid = 8
             while True:
                 with dec.reserve_slot() as slot:
@@ -207,6 +246,270 @@ class TestWirehairV3(unittest.TestCase):
                 pid += 1
 
             self.assertEqual(dec.recover(), msg)
+
+    def test_reserved_slot_derived_view_lease_retry_and_gc_recycle(self) -> None:
+        k = 8
+        block_bytes = 128
+        msg = make_payload(k * block_bytes, 777)
+        desc = wh3.Descriptor(len(msg), block_bytes)
+
+        with wh3.Encoder(desc, msg) as enc:
+            dec = wh3.Decoder(desc, max_extra_repairs=1)
+            slot = dec.reserve_slot()
+            # Indexed byte reads/writes work directly on slot.payload (format 'B').
+            slot.payload[0] = 0x5A
+            self.assertEqual(slot.payload[0], 0x5A)
+
+            n0 = enc.emit_packet_into(0, slot.payload)
+
+            # P1-11: Invalid commit() arguments keep slot open and retryable.
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot.commit(-1, n0)
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot.commit(2**33, n0)
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot.commit(0, -1)
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_SIZE)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                slot.commit(0, block_bytes + 1)
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_SIZE)
+            with self.assertRaises(TypeError):
+                slot.commit(True, n0)  # type: ignore[arg-type]
+
+            # P0-06: Derived memoryview slice must block commit() and release() with BufferError.
+            mv_slice = slot.payload[4:20]
+            with self.assertRaises(BufferError):
+                slot.commit(0, n0)
+            with self.assertRaises(BufferError):
+                slot.release()
+            # Releasing derived slice allows commit() to succeed on the same slot!
+            mv_slice.release()
+            self.assertFalse(slot.commit(0, n0))
+
+            # P1-11: Abandoned uncommitted slots are recycled on GC without POOL_FULL.
+            for _ in range(24):
+                _dropped = dec.reserve_slot()
+                del _dropped
+            gc.collect()
+            s_ok = dec.reserve_slot()
+            s_ok.release()
+
+            # P0-06: If dec.close() is called while a derived memoryview is still open,
+            # native arena free is deferred until the derived view is released.
+            slot2 = dec.reserve_slot()
+            mv_hold = slot2.payload[0:16]
+            mv_hold[:4] = b"SAFE"
+            dec.close()
+            self.assertFalse(dec._freed)
+            self.assertEqual(bytes(mv_hold[:4]), b"SAFE")
+            with self.assertRaises(BufferError):
+                slot2.release()
+            self.assertFalse(dec._freed)
+            mv_hold.release()
+            slot2.release()
+            self.assertTrue(dec._freed)
+
+    def test_enum_and_integer_narrowing_guards(self) -> None:
+        desc = wh3.Descriptor(8 * 64, 64)
+        msg = make_payload(8 * 64, 123)
+
+        # P0-07: Out-of-range SourcePolicy (including 2**32 which truncates to 0 in c_int32)
+        # must be rejected before allocation or FFI conversion.
+        for bad_sp in (-1, 99, 2**32, 2**32 + 1):
+            with self.assertRaises(wh3.WirehairError) as cm:
+                wh3.Encoder(desc, msg, source_policy=bad_sp)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                wh3.Encoder.requirements(desc, source_policy=bad_sp)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+
+        for bad_isa in (-1, 99, 2**32):
+            with self.assertRaises(wh3.WirehairError) as cm:
+                wh3.Encoder(desc, msg, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                wh3.Decoder(desc, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as cm:
+                wh3.EncoderPlan(8, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
+
+        with self.assertRaises(TypeError):
+            wh3.Encoder(desc, msg, source_policy=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            wh3.Encoder(desc, msg, workers=True)  # type: ignore[arg-type]
+
+    def test_native_handles_reject_copy_deepcopy_and_pickle(self) -> None:
+        desc = wh3.Descriptor(8 * 64, 64)
+        msg = make_payload(8 * 64, 55)
+        with (
+            wh3.EncoderPlan(8) as plan,
+            wh3.Encoder(desc, msg) as enc,
+            wh3.Decoder(desc) as dec,
+        ):
+            with dec.reserve_slot() as slot:
+                for obj in (plan, enc, dec, slot):
+                    with self.assertRaises(TypeError):
+                        copy.copy(obj)
+                    with self.assertRaises(TypeError):
+                        copy.deepcopy(obj)
+                    with self.assertRaises(TypeError):
+                        pickle.dumps(obj)
+
+    def test_default_seed_plan_descriptor_and_cross_isa_plan(self) -> None:
+        # P1-13: Descriptor and EncoderPlan both default to seed=0 and compose directly.
+        k = 16
+        s = 65
+        msg = make_payload(k * s - 64, 901)  # 1-byte final block with odd 65B block size
+        desc = wh3.Descriptor(len(msg), s)
+        self.assertEqual(desc.seed, 0)
+        self.assertEqual(desc.final_block_bytes, 1)
+        with wh3.EncoderPlan(k, isa_override=wh3.IsaOverride.SCALAR, prefix_repair_cache=8) as plan:
+            self.assertEqual(plan.info.seed, 0)
+            with (
+                plan.new_encoder(desc, msg, isa_override=wh3.IsaOverride.AUTO) as enc_plan,
+                wh3.Encoder(desc, msg, isa_override=wh3.IsaOverride.SCALAR) as enc_ref,
+                wh3.Decoder(desc) as dec,
+            ):
+                for pid in (0, k - 1, k, k + 5, k + 20):
+                    self.assertEqual(enc_plan.emit_packet(pid), enc_ref.emit_packet(pid))
+                for pid in range(1, k):
+                    dec.push_packet(pid, enc_plan.emit_packet(pid))
+                self.assertTrue(dec.push_packet(k, enc_plan.emit_repair(k)))
+                self.assertEqual(dec.recover_block(k - 1), msg[-1:])
+                self.assertEqual(dec.recover(), msg)
+
+    def test_concurrent_plan_encoder_decoder_close_races(self) -> None:
+        # P0-04 & P0-05: Concurrent close() vs requirements / emit / push / reserve_slot.
+        k = 32
+        s = 256
+        msg = make_payload(k * s, 31415)
+        desc = wh3.Descriptor(len(msg), s)
+
+        for _ in range(16):
+            plan = wh3.EncoderPlan(k)
+            barrier = threading.Barrier(4)
+
+            def req_worker() -> None:
+                barrier.wait()
+                for _ in range(8):
+                    try:
+                        req = wh3.Encoder.requirements(desc, plan=plan)
+                        self.assertEqual(req.block_count, k)
+                    except wh3.WirehairError as exc:
+                        self.assertEqual(exc.result, wh3.Result.INVALID_INPUT)
+
+            def close_plan_worker() -> None:
+                barrier.wait()
+                plan.close()
+                plan.close()
+
+            threads = [threading.Thread(target=req_worker) for _ in range(3)] + [
+                threading.Thread(target=close_plan_worker)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        rep_pkt = wh3.Encoder(desc, msg).emit_repair(k)
+        for _ in range(16):
+            enc = wh3.Encoder(
+                desc, msg, source_policy=wh3.SourcePolicy.BORROWED_IMMUTABLE, workers=2
+            )
+            dec = wh3.Decoder(desc, workers=2)
+            barrier2 = threading.Barrier(5)
+
+            def enc_emit_worker() -> None:
+                barrier2.wait()
+                for rid in range(k, k + 8):
+                    try:
+                        enc.emit_repair(rid)
+                    except wh3.WirehairError as exc:
+                        self.assertIn(
+                            exc.result, (wh3.Result.INVALID_INPUT, wh3.Result.NOT_READY)
+                        )
+
+            def enc_detach_worker() -> None:
+                barrier2.wait()
+                try:
+                    enc.encode_block()
+                    enc.detach_input()
+                except wh3.WirehairError as exc:
+                    self.assertIn(
+                        exc.result, (wh3.Result.INVALID_INPUT, wh3.Result.NOT_READY)
+                    )
+
+            def dec_op_worker() -> None:
+                barrier2.wait()
+                for rid in range(k, k + 8):
+                    try:
+                        dec.push_packet(rid, rep_pkt)
+                    except wh3.WirehairError as exc:
+                        self.assertEqual(exc.result, wh3.Result.INVALID_INPUT)
+
+            def closer_worker() -> None:
+                barrier2.wait()
+                enc.close()
+                dec.close()
+
+            threads2 = [
+                threading.Thread(target=enc_emit_worker),
+                threading.Thread(target=enc_emit_worker),
+                threading.Thread(target=enc_detach_worker),
+                threading.Thread(target=dec_op_worker),
+                threading.Thread(target=closer_worker),
+            ]
+            for t in threads2:
+                t.start()
+            for t in threads2:
+                t.join()
+
+    def test_fork_safety_with_active_mt_pools(self) -> None:
+        # P1-10: Pooled handles inherited across os.fork() must degrade cleanly
+        # to single-threaded execution and close without deadlocking in pthread_join.
+        if not hasattr(os, "fork"):
+            self.skipTest("os.fork not available on this platform")
+
+        k = 64
+        s = 512
+        msg = make_payload(k * s, 2026)
+        desc = wh3.Descriptor(len(msg), s, seed=9)
+        enc = wh3.Encoder(desc, msg, workers=4)
+        dec = wh3.Decoder(desc, workers=4)
+        # Warm up background pthreads in parent before forking.
+        _ = enc.emit_repair_batch(range(k, k + 8))
+        for pid in range(1, k):
+            dec.push_packet(pid, enc.emit_packet(pid))
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            pid_child = os.fork()
+        if pid_child == 0:
+            rc_code = 1
+            try:
+                rep = enc.emit_repair(k)
+                ok = dec.push_packet(k, rep)
+                if ok and dec.recover() == msg:
+                    enc.close()
+                    dec.close()
+                    with wh3.Encoder(desc, msg, workers=2) as child_enc:
+                        if child_enc.emit_repair(k) == rep:
+                            rc_code = 0
+            except BaseException:
+                rc_code = 2
+            os._exit(rc_code)
+
+        try:
+            waited_pid, status = os.waitpid(pid_child, 0)
+            self.assertEqual(waited_pid, pid_child)
+            self.assertTrue(os.WIFEXITED(status), f"child abnormal status={status}")
+            self.assertEqual(os.WEXITSTATUS(status), 0)
+        finally:
+            enc.close()
+            dec.close()
 
     def test_error_paths(self) -> None:
         with self.assertRaises(wh3.WirehairError) as cm:
@@ -254,13 +557,17 @@ class TestWirehairV3(unittest.TestCase):
             # High 0xFFFFFFFF repair ID and embedded-NUL bytes roundtrip.
             self.assertEqual(enc.emit_packet(0xFFFFFFFF), enc.emit_repair(0xFFFFFFFF))
 
-        # Embedded NUL bytes payload roundtrip.
+        # Embedded NUL bytes payload and non-contiguous memoryview slice roundtrip.
         nul_msg = b"\x00" * 128 + b"\x00AB\x00CD\x00" + b"\x00" * (1024 - 135)
-        with wh3.Encoder(desc, nul_msg) as enc, wh3.Decoder(desc) as dec:
+        interleaved = bytearray(2048)
+        interleaved[0::2] = nul_msg
+        sliced_mv = memoryview(interleaved)[0::2]
+        with wh3.Encoder(desc, sliced_mv) as enc, wh3.Decoder(desc) as dec:
             for pid in range(1, desc.block_count):
                 dec.push_packet(pid, enc.emit_packet(pid))
             self.assertTrue(dec.push_packet(desc.block_count, enc.emit_repair(desc.block_count)))
             self.assertEqual(dec.recover(), nul_msg)
+        sliced_mv.release()
 
         # Double close & use-after-close must raise INVALID_INPUT cleanly.
         enc2 = wh3.Encoder(desc, msg)

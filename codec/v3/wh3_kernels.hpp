@@ -125,6 +125,8 @@ struct Wh3SparseStripPlanT {
     const ColIdx*   rx_supp;
     const uint32_t* rx_offsets;
     const ColIdx*   piv4_cols;
+    const uint16_t* piv4_lo16;   // P0-10: low-16 pivot cols when sizeof(ColIdx)==4 && (n<=65536 || (!enc && K<=60000))
+    const uint8_t*  piv4_hi4;    // P0-10: nullptr when n<=65536; bit-16 nibble when !enc && K<=60000 && n>65536
     const uint32_t* piv_run_lens;
     const ColIdx*   res5_cols;
     const uint8_t*  tag_coords_3;
@@ -171,6 +173,75 @@ struct Wh3SparseStripPlanT {
     const uint8_t*  R_lut32;
     const uint8_t*  Y_lut32;
     const uint8_t*  pencil_lut32;
+
+    constexpr bool has_piv4_tape() const noexcept {
+        if constexpr (sizeof(ColIdx) == 4u) {
+            return piv4_cols != nullptr || piv4_lo16 != nullptr;
+        } else {
+            return piv4_cols != nullptr;
+        }
+    }
+};
+
+template <typename ColIdx>
+struct Wh3Piv4Cursor {
+    const ColIdx* raw;
+    explicit constexpr Wh3Piv4Cursor(const Wh3SparseStripPlanT<ColIdx>& plan) noexcept
+        : raw(plan.piv4_cols) {}
+    constexpr Wh3Piv4Cursor(const ColIdx* r, const uint16_t* /*lo*/, const uint8_t* /*hi*/) noexcept
+        : raw(r) {}
+    inline void next4(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+        c0 = raw[0];
+        c1 = raw[1];
+        c2 = raw[2];
+        c3 = raw[3];
+        raw += 4u;
+    }
+};
+
+template <>
+struct Wh3Piv4Cursor<uint32_t> {
+    const uint32_t* raw;
+    const uint16_t* lo;
+    const uint8_t*  hi;
+    const uint8_t   mode;  // 0 = u32 raw, 1 = u16 lo, 2 = u17 lo+hi
+    explicit constexpr Wh3Piv4Cursor(const Wh3SparseStripPlanT<uint32_t>& plan) noexcept
+        : raw(plan.piv4_cols), lo(plan.piv4_lo16), hi(plan.piv4_hi4),
+          mode(plan.piv4_lo16 == nullptr ? 0u : (plan.piv4_hi4 == nullptr ? 1u : 2u)) {}
+    constexpr Wh3Piv4Cursor(const uint32_t* r, const uint16_t* l, const uint8_t* h) noexcept
+        : raw(r), lo(l), hi(h),
+          mode(l == nullptr ? 0u : (h == nullptr ? 1u : 2u)) {}
+    inline void next4(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+        if (mode == 1u) {
+            c0 = lo[0];
+            c1 = lo[1];
+            c2 = lo[2];
+            c3 = lo[3];
+            lo += 4u;
+        } else if (mode == 2u) {
+            const uint32_t h = *hi++;
+            c0 = lo[0];
+            c1 = lo[1];
+            c2 = lo[2];
+            c3 = lo[3];
+            lo += 4u;
+            if (h != 0u) [[unlikely]] {
+                c0 |= (h & 1u) << 16u;
+                c1 |= (h & 2u) << 15u;
+                c2 |= (h & 4u) << 14u;
+                c3 |= (h & 8u) << 13u;
+            }
+        } else {
+            c0 = raw[0];
+            c1 = raw[1];
+            c2 = raw[2];
+            c3 = raw[3];
+            raw += 4u;
+        }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__OpenBSD__) || defined(__STRICT_ALIGNMENT__))
+        __asm__("" : "+r"(c0), "+r"(c1));
+#endif
+    }
 };
 
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
@@ -200,7 +271,7 @@ struct Wh3KernelTable {
     void (*gf64_mul_64)(uint8_t* dst64, const uint8_t* src64, uint64_t scalar) noexcept;
     void (*gf64_xt_64)(uint8_t* dst64, const uint8_t* src64) noexcept;
 
-    // 3. Batched SipHash-2-4 & Retry-0 Support Samplers (u16 for K<=60000, u32 for K>60000)
+    // 3. Batched SipHash-2-4 & Retry-0 Support Samplers (u16 for Pc16 K<=58368, u32 for Pc32)
     // Contract for sample_pc_support_retry0_u{16,32} (P2A-P1-03):
     //   Kernel MUST validate `d_a <= a`, `d_p <= p`, `d_a + d_p <= max_supp_deg <= 6`,
     //   `0 < draw_w <= 24`, and `5u + max_deg * draw_w <= 128u` once before the batch loop;

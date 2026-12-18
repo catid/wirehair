@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 /* BUG-34 + Pass #2: Compile-time ABI struct size, alignment & offset guards (LP64 & ILP32, C99 & C11) */
 typedef struct { uint32_t v; } wh3_c_abi_u32_wrap_;
@@ -159,24 +162,60 @@ int main(void)
     }
     memcpy(msg_copy, msg, sizeof(msg));
 
-    /* 1-5: result_string, active_isa_name, descriptor_init, serialize, validate */
+    /* 1-5: result_string, active_isa_name (including NEON_PMULL), descriptor_init, serialize, validate */
     if (strcmp(wirehair_v3_result_string(WirehairV3_Success), "WirehairV3_Success") != 0 ||
         wirehair_v3_active_isa_name(WirehairV3Isa_Auto) == NULL ||
-        wirehair_v3_active_isa_name(WirehairV3Isa_Scalar) == NULL) {
+        wirehair_v3_active_isa_name(WirehairV3Isa_Scalar) == NULL ||
+        wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL) == NULL) {
         fprintf(stderr, "diagnostic API check failed\n");
         return 1;
     }
-    /* Bounds check: K = 262,145 must fail, K = 60,001 & K = 262,144 must report Pc32 */
+#if defined(__aarch64__) && defined(__linux__)
+    if ((getauxval(16UL) & (1UL << 5u)) != 0UL) {
+        if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "NEON_PMULL") != 0 ||
+            strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0) {
+            fprintf(stderr, "ARM64 HWCAP_PMULL host failed to activate NEON_PMULL\n");
+            return 1;
+        }
+    } else {
+        if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON") != 0 ||
+            strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "Scalar") != 0) {
+            fprintf(stderr, "ARM64 non-PMULL host failed baseline NEON / Scalar fallback check\n");
+            return 1;
+        }
+    }
+#endif
+    /* Bounds & regime cutover check: K = 262,145 fails; 58,368 is Pc16; 58,369 / 60,000 / 60,001 / 262,144 are Pc32 */
     if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)262145u * 64u, 64u, 1u) != WirehairV3_InvalidSize) {
         fprintf(stderr, "K=262145 should return WirehairV3_InvalidSize\n");
         return 1;
     }
-    if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)60001u * 64u, 64u, 7u) != WirehairV3_Success ||
-        wirehair_v3_decoder_requirements(&desc_pc32, NULL, &pc32_req) != WirehairV3_Success ||
-        pc32_req.regime != WirehairV3Regime_Pc32 ||
-        pc32_req.block_count != 60001u) {
-        fprintf(stderr, "Pc32 K=60001 requirements check failed\n");
-        return 1;
+    {
+        WirehairV3PlanRequirements preq_cut;
+        WirehairV3Requirements ereq_cut;
+        WirehairV3DecoderOptions dopts_1024;
+        const uint32_t cut_ks[4] = {58368u, 58369u, 60000u, 60001u};
+        size_t ck = 0u;
+        memset(&dopts_1024, 0, sizeof(dopts_1024));
+        dopts_1024.struct_bytes      = (uint32_t)sizeof(dopts_1024);
+        dopts_1024.options_version   = WIREHAIR_V3_API_VERSION;
+        dopts_1024.max_extra_repairs = 1024u;
+        for (ck = 0u; ck < 4u; ++ck) {
+            const uint32_t k_chk = cut_ks[ck];
+            const WirehairV3Regime want_reg = (k_chk <= 58368u) ? WirehairV3Regime_Pc16 : WirehairV3Regime_Pc32;
+            if (wirehair_v3_plan_requirements(0ULL, k_chk, 7u, NULL, &preq_cut) != WirehairV3_Success ||
+                preq_cut.regime != want_reg ||
+                wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)k_chk * 64u, 64u, 7u) != WirehairV3_Success ||
+                wirehair_v3_encoder_requirements(&desc_pc32, NULL, &ereq_cut) != WirehairV3_Success ||
+                ereq_cut.regime != want_reg ||
+                wirehair_v3_decoder_requirements(&desc_pc32, NULL, &pc32_req) != WirehairV3_Success ||
+                pc32_req.regime != want_reg ||
+                wirehair_v3_decoder_requirements(&desc_pc32, &dopts_1024, &pc32_req) != WirehairV3_Success ||
+                pc32_req.regime != want_reg) {
+                fprintf(stderr, "regime cutover mismatch at K=%u\n", k_chk);
+                return 1;
+            }
+        }
     }
     if (wirehair_v3_descriptor_init(&desc_pc32, 0ULL, (uint64_t)262144u * 64u, 64u, 9u) != WirehairV3_Success ||
         wirehair_v3_decoder_requirements(&desc_pc32, NULL, &pc32_req) != WirehairV3_Success ||
@@ -409,6 +448,60 @@ int main(void)
             memcmp(rp_plan, rp_unc, 64u) != 0) {
             fprintf(stderr, "Direct-W plan vs uncached repair mismatch\n");
             goto plan_cleanup;
+        }
+        /* P1-02..P1-05: C99 pointer-aliasing rejections */
+        {
+            uint8_t saved_msg8[8];
+            uint32_t good_rid = 16u;
+            void* bad_out_ptrs[1];
+            void* good_out_ptrs[1];
+            WirehairV3Encoder* enc_bad = (WirehairV3Encoder*)(void*)msg16;
+            memcpy(saved_msg8, msg16, 8u);
+            good_out_ptrs[0] = rp_plan;
+
+            if (wirehair_v3_plan_requirements(0ULL, 16u, 0xCAFEu, &popts, (WirehairV3PlanRequirements*)(void*)&popts) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_requirements(&d16, &eo16, (WirehairV3Requirements*)(void*)&d16) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_requirements_with_plan(plan16, &d16, &eo16, (WirehairV3Requirements*)plan_arena) != WirehairV3_InvalidInput ||
+                wirehair_v3_decoder_requirements(&d16, NULL, (WirehairV3Requirements*)(void*)&d16) != WirehairV3_InvalidInput) {
+                fprintf(stderr, "P1-03 requirements aliasing check failed\n");
+                goto plan_cleanup;
+            }
+            if (wirehair_v3_encoder_init(&d16, msg16, &eo16, ue_arena, (size_t)ue_req.arena_bytes,
+                                         (WirehairV3Encoder**)(void*)msg16) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_init(&d16, msg16, &eo16, NULL, 0u,
+                                         (WirehairV3Encoder**)(void*)msg16) != WirehairV3_InvalidInput ||
+                memcmp(saved_msg8, msg16, 8u) != 0) {
+                fprintf(stderr, "P1-05 encoder_out aliasing msg16 corrupted input\n");
+                goto plan_cleanup;
+            }
+            /* P1-04: Arena-resident options with Scalar override must be snapshotted before placement-new */
+            {
+                WirehairV3EncoderOptions eo_sc = eo16;
+                uint8_t rp_sc[64u];
+                eo_sc.isa_override = WirehairV3Isa_Scalar;
+                memcpy(ue_arena, &eo_sc, sizeof(eo_sc));
+                enc_bad = NULL;
+                if (wirehair_v3_encoder_init(&d16, msg16, (const WirehairV3EncoderOptions*)ue_arena,
+                                             ue_arena, (size_t)ue_req.arena_bytes, &enc_bad) != WirehairV3_Success ||
+                    enc_bad == NULL ||
+                    wirehair_v3_encoder_emit_repair(enc_bad, 16u, rp_sc, sizeof(rp_sc), NULL) != WirehairV3_Success ||
+                    memcmp(rp_sc, rp_plan, 64u) != 0) {
+                    fprintf(stderr, "P1-04 arena-resident options snapshot check failed\n");
+                    goto plan_cleanup;
+                }
+            }
+            bad_out_ptrs[0] = pe_arena;
+            if (wirehair_v3_encoder_emit_repair_batch(enc_p, (const uint32_t*)pe_arena, good_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_emit_repair_batch(enc_p, (const uint32_t*)plan_arena, good_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_emit_repair_batch(enc_p, &good_rid, bad_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput) {
+                fprintf(stderr, "P1-02 emit_repair_batch arena aliasing check failed\n");
+                goto plan_cleanup;
+            }
+            bad_out_ptrs[0] = plan_arena;
+            if (wirehair_v3_encoder_emit_repair_batch(enc_p, &good_rid, bad_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput) {
+                fprintf(stderr, "P1-02 emit_repair_batch plan_arena aliasing check failed\n");
+                goto plan_cleanup;
+            }
         }
         free(ue_raw);
         free(pe_raw);

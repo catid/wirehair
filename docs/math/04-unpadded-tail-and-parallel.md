@@ -2,7 +2,7 @@
 
 > **Navigation:** [Quick Overview](../../math.md) | [Chapter Index](../../math_details.md) | [Prev: Ch. 3](03-binary-pencil-and-krylov.md)
 
-Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all 7 ISA backends.
+Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all 8 ISA backends.
 
 ---
 
@@ -87,7 +87,7 @@ With $`\ell = (S - t) / 8`$ main 8-byte lanes, the number of 64-byte strips is *
 
 `wirehair_v3_{plan,encoder,decoder}_requirements` (and `_encoder_requirements_with_plan`) size a single 64-byte-aligned caller arena (`hot_alloc = 0`). At layout time, `Wh3LayoutPlanner` advances 5 per-phase watermark cursors in $`O(1)`$ per allocation across persistent (`WH3_PH_FSM_PERSIST`), hash/receive (`WH3_PH_FSM_HASH`), compilation (`WH3_PH_SOLVE_COMP`), prevalidation (`WH3_PH_SOLVE_PREVAL`), and execution (`WH3_PH_SOLVE_EXEC`) phases, overlapping disjoint phases safely in a single pass.
 
-For zero-copy decoding of message size $`B_{\mathrm{msg}}`$ (requiring external buffer $`K S \ge B_{\mathrm{msg}}`$), total live memory ratio is $`(K S + \mathrm{arena\_bytes}) / B_{\mathrm{msg}}`$. On `1T` with `32` extra repair slots, measured ratios stay strictly below **`1.10x`** for $`S = 1{,}408\,\text{B}`$ across **$`K = 4{,}096\text{..}262{,}144`$** (`1.090x` at `4K`, `1.085x` at `16K`, `1.082x` at `58,368`, `1.094x–1.095x` at `58,369–262K`, up to `369 MB` / `352 MiB` messages; higher at `K = 64–1,024`: `1.871x–1.125x`, and `1.44x–2.18x` in `8T/63T` MT mode), and **`1.004x–1.037x`** for `1T` bulk $`S = 65{,}536\,\text{B}`$ (`K = 1,024–16,384`).
+For zero-copy decoding of message size $`B_{\mathrm{msg}}`$ (requiring external buffer $`K S \ge B_{\mathrm{msg}}`$), total live memory ratio is $`(K S + \mathrm{arena\_bytes}) / B_{\mathrm{msg}}`$. On `1T` with `32` extra repair slots, measured ratios stay strictly below **`1.10x`** for $`S = 1{,}408\,\text{B}`$ across **$`K = 4{,}096\text{..}262{,}144`$** (`1.090x` at `4K`, `1.085x` at `16K`, `1.082x` at `58,368`, `1.090x` at `60,000` via 16/17-bit packed degree-5 pivot indices for $`K \le 60{,}000`$, and `1.090x–1.095x` at `60,001–262K`, up to `369 MB` / `352 MiB` messages; higher at `K = 64–1,024`: `1.871x–1.125x`, and `1.44x–2.18x` in `8T/63T` MT mode), and **`1.004x–1.037x`** for `1T` bulk $`S = 65{,}536\,\text{B}`$ (`K = 1,024–16,384`).
 
 ---
 

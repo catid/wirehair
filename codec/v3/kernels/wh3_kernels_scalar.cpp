@@ -1401,20 +1401,21 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         uint8_t* b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * m) * 64u) : nullptr;
         const uint8_t* tag_coords_3 = plan->tag_coords_3;
 
-        if (plan->piv4_cols != nullptr) {
-            const ColIdx* p4 = plan->piv4_cols;
+        if (plan->has_piv4_tape()) {
+            Wh3Piv4Cursor<ColIdx> p4(*plan);
             uint32_t step = 0u;
             for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
                 const uint32_t end_step = step + plan->piv_run_lens[run];
                 for (; step < end_step; ++step) {
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
                     const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
                     const uint32_t row = static_cast<uint32_t>(plan->O[step]);
                     const ScalarStrip64 vin = sstrip_load_rhs(input_ptrs, plan->pkt_count, row, off, strip_len);
-                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(p4[0]) * 64u),
-                                                         sstrip_load(d_stripe + static_cast<size_t>(p4[1]) * 64u));
-                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(p4[2]) * 64u),
-                                                         sstrip_load(d_stripe + static_cast<size_t>(p4[3]) * 64u));
-                    p4 += 4u;
+                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(c0) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(c1) * 64u));
+                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(c2) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(c3) * 64u));
                     const ScalarStrip64 acc = sstrip_xor(sstrip_xor(t01, t23), vin);
                     sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
                     if (buckets_opt != nullptr) {
@@ -1977,10 +1978,15 @@ bool detect_arm64_pmull_uncached() noexcept {
 #if defined(__APPLE__)
     int val = 0;
     size_t len = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &len, nullptr, 0) == 0) {
+    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &len, nullptr, 0) == 0 && len == sizeof(val)) {
         return val != 0;
     }
-    return true; // All 64-bit Apple Silicon CPUs ship FEAT_PMULL in base silicon.
+    val = 0;
+    len = sizeof(val);
+    if (sysctlbyname("hw.optional.arm.FEAT_AES", &val, &len, nullptr, 0) == 0 && len == sizeof(val)) {
+        return val != 0;
+    }
+    return false;
 #elif defined(WH3_HAS_SYS_AUXV)
     constexpr unsigned long kAtHwcap = 16UL;
     constexpr unsigned long kHwcapPmull = (1UL << 4u);
