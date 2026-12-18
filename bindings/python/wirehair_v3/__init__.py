@@ -9,6 +9,7 @@ execution (1..63 workers).
 from __future__ import annotations
 
 import ctypes
+import operator
 import os
 import sys
 import threading
@@ -114,15 +115,15 @@ class IsaOverride(IntEnum):
 def _check_nonbool_int(value: int) -> int:
     if isinstance(value, bool):
         raise TypeError("boolean value is not a valid integer parameter")
-    return int(value)
+    return operator.index(value)
 
 
 def result_string(code: int) -> str:
     if isinstance(code, bool):
         return "WirehairV3_Unknown"
     try:
-        ival = int(code)
-    except (TypeError, ValueError):
+        ival = operator.index(code)
+    except TypeError:
         return "WirehairV3_Unknown"
     if ival < int(Result.SUCCESS) or ival > int(Result.NOT_READY):
         return "WirehairV3_Unknown"
@@ -714,7 +715,6 @@ class Encoder(_NonCopyableNativeMixin):
             if not isinstance(plan, EncoderPlan):
                 raise TypeError("plan must be an EncoderPlan")
             _check_owner_pid(plan._owner_pid, "EncoderPlan")
-            _check_owner_pid(plan._owner_pid, "EncoderPlan")
 
         w_val = _check_workers(workers)
         sp_val = _normalize_source_policy(source_policy)
@@ -838,14 +838,16 @@ class Encoder(_NonCopyableNativeMixin):
     ) -> Requirements:
         if not isinstance(descriptor, Descriptor):
             raise TypeError("descriptor must be a Descriptor")
+        if plan is not None:
+            if not isinstance(plan, EncoderPlan):
+                raise TypeError("plan must be an EncoderPlan")
+            _check_owner_pid(plan._owner_pid, "EncoderPlan")
         w_val = _check_workers(workers)
         sp_val = _normalize_source_policy(source_policy)
         isa_val = _normalize_isa_override(isa_override)
         raw_opts = _make_encoder_options(sp_val, isa_val, None, probe_workers=w_val)
         raw_req = WirehairV3Requirements()
         if plan is not None:
-            if not isinstance(plan, EncoderPlan):
-                raise TypeError("plan must be an EncoderPlan")
             # P0-04: Retain plan across GIL-free FFI call so concurrent plan.close() cannot free it.
             plan_ptr = plan._retain()
             try:
@@ -1146,9 +1148,94 @@ def _free_decoder_native(
 
 
 class _SlotByteArray(bytearray):
-    """Python-owned staging exporter with exact C-level `ob_exports` tracking and weakref support."""
+    """Python-owned staging exporter with exact C-level `ob_exports` tracking, weakref support,
+    and permanent Python-level resize guards (`P1-R4-03`)."""
 
-    __slots__ = ("__weakref__",)
+    __slots__ = ("_initialized", "_revoked", "_resize_lock", "__weakref__")
+
+    def __init__(self, capacity: int) -> None:
+        if getattr(self, "_initialized", False):
+            self._deny_resize()
+        super().__init__(capacity)
+        self._resize_lock = threading.Lock()
+        self._revoked = False
+        self._initialized = True
+
+    @staticmethod
+    def _deny_resize() -> NoReturn:
+        raise BufferError("ReservedSlot staging buffer cannot be resized")
+
+    def clear(self) -> None:
+        self._deny_resize()
+
+    def append(self, item: object) -> None:  # type: ignore[override]
+        self._deny_resize()
+
+    def extend(self, iterable: object) -> None:  # type: ignore[override]
+        self._deny_resize()
+
+    def insert(self, index: object, item: object) -> None:  # type: ignore[override]
+        self._deny_resize()
+
+    def pop(self, index: object = -1) -> int:  # type: ignore[override]
+        self._deny_resize()
+
+    def remove(self, value: object) -> None:  # type: ignore[override]
+        self._deny_resize()
+
+    def __iadd__(self, value: object) -> "_SlotByteArray":  # type: ignore[override]
+        self._deny_resize()
+
+    def __imul__(self, value: object) -> "_SlotByteArray":  # type: ignore[override]
+        self._deny_resize()
+
+    def __delitem__(self, key: object) -> None:  # type: ignore[override]
+        self._deny_resize()
+
+    def __setitem__(self, key: object, value: object) -> None:  # type: ignore[override]
+        with self._resize_lock:
+            if self._revoked:
+                self._deny_resize()
+            if isinstance(key, slice):
+                expected_len = len(range(*key.indices(len(self))))
+                try:
+                    mv = memoryview(value)  # type: ignore[arg-type]
+                except TypeError:
+                    raw = bytes(value)  # type: ignore[arg-type]
+                    if len(raw) != expected_len:
+                        self._deny_resize()
+                    super().__setitem__(key, raw)
+                    return
+                try:
+                    if mv.nbytes != expected_len:
+                        self._deny_resize()
+                    if mv.ndim != 1 or mv.format != "B":
+                        mv_b = mv.cast("B")
+                        try:
+                            super().__setitem__(key, mv_b)
+                        finally:
+                            mv_b.release()
+                    else:
+                        super().__setitem__(key, mv)
+                finally:
+                    mv.release()
+            else:
+                super().__setitem__(key, value)  # type: ignore[arg-type]
+
+    def _revoke_views_atomic(
+        self, mv: memoryview, pin: memoryview
+    ) -> tuple[Optional[memoryview], Optional[memoryview]]:
+        with self._resize_lock:
+            mv.release()
+            pin.release()
+            try:
+                super().clear()
+            except BufferError:
+                new_pin = memoryview(self)
+                new_mv = memoryview(self)
+                return new_mv, new_pin
+            self._revoked = True
+            return None, None
 
 
 def _on_slot_arr_finalized(decoder: "Decoder", slot_id: int) -> None:
@@ -1226,16 +1313,13 @@ class ReservedSlot(_NonCopyableNativeMixin):
                 staged = bytes(self._arr[:dbytes])
                 if len(staged) != dbytes:
                     raise WirehairError(Result.INVALID_SIZE)
-                self._mv.release()
-                self._pin.release()
-                try:
-                    self._arr.clear()
-                except BufferError:
-                    self._pin = memoryview(self._arr)
-                    self._mv = memoryview(self._arr)
+                restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
+                if restored_pin is not None:
+                    self._pin = restored_pin
+                    self._mv = restored_mv
                     raise BufferError(
                         "cannot commit ReservedSlot while derived buffer exports remain open"
-                    ) from None
+                    )
                 self._finalizer.detach()
                 self._committed = True
                 self._pin = None
@@ -1270,16 +1354,13 @@ class ReservedSlot(_NonCopyableNativeMixin):
                 # atomically AFTER acquiring decoder exclusivity (or under _cond when closing).
                 if raw_ptr is None:
                     with self._decoder._cond:
-                        self._mv.release()
-                        self._pin.release()
-                        try:
-                            self._arr.clear()
-                        except BufferError:
-                            self._pin = memoryview(self._arr)
-                            self._mv = memoryview(self._arr)
+                        restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
+                        if restored_pin is not None:
+                            self._pin = restored_pin
+                            self._mv = restored_mv
                             raise BufferError(
                                 "cannot release ReservedSlot while derived buffer exports remain open"
-                            ) from None
+                            )
                         self._finalizer.detach()
                         self._committed = True
                         self._pin = None
@@ -1287,16 +1368,13 @@ class ReservedSlot(_NonCopyableNativeMixin):
                         self._arr = None
                         lease_released = True
                 else:
-                    self._mv.release()
-                    self._pin.release()
-                    try:
-                        self._arr.clear()
-                    except BufferError:
-                        self._pin = memoryview(self._arr)
-                        self._mv = memoryview(self._arr)
+                    restored_mv, restored_pin = self._arr._revoke_views_atomic(self._mv, self._pin)
+                    if restored_pin is not None:
+                        self._pin = restored_pin
+                        self._mv = restored_mv
                         raise BufferError(
                             "cannot release ReservedSlot while derived buffer exports remain open"
-                        ) from None
+                        )
                     self._finalizer.detach()
                     self._committed = True
                     self._pin = None

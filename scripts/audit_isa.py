@@ -195,10 +195,13 @@ ARM_FP_PROLOGUE_SAVE_RE = re.compile(r"^(?:stp|str|stur)\s+.*\b(?:x29|fp)\b.*\[s
 ARM_FP_EPILOGUE_RESTORE_RE = re.compile(
     r"^ldp\s+(?:(?:x29|fp)\s*,\s*(?:x30|lr)|(?:x30|lr)\s*,\s*(?:x29|fp))\s*,\s*\[sp\b"
 )
+ARM_FP_SELF_ADJ_RE = re.compile(
+    r"^(?:adds?|subs?)\s+(?:x29|fp)\s*,\s*(?:x29|fp)\s*,\s*#"
+)
 ARM_FP_NON_SP_WRITE_RE = re.compile(
     r"^(?:mov|movz|movk|movn|fmov|add|adds|sub|subs|adr|adrp|"
     r"ldr[bhsw]*|ldur[bhsw]*|ldp|madd|msub|orr|eor|and|ubfiz|sbfiz|ubfx|sbfx|lsl|lsr|asr)\s+"
-    r"(?:[xw]29|fp)\s*,\s*(?!sp\b|(?:[xw]29|fp)\s*,\s*#)"
+    r"(?:[xw]29|fp)\s*,\s*(?!\s)(?!sp\b)"
 )
 
 ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
@@ -561,6 +564,8 @@ def check_arm64_disassembly_rules(
         elif reg_start is not None:
             if ARM_FP_FROM_SP_RE.match(lln):
                 reg_has_sp = True
+            elif ARM_FP_SELF_ADJ_RE.match(lln):
+                pass
             elif ARM_FP_NON_SP_WRITE_RE.match(lln):
                 reg_has_non_sp = True
     flush_region(len(asm_lines))
@@ -614,6 +619,8 @@ def check_arm64_disassembly_rules(
         elif ARM_FP_EPILOGUE_RESTORE_RE.match(line) or base_m in ("ret", "retaa", "retab"):
             fp_from_sp = False
             fp_non_sp_write = False
+        elif ARM_FP_SELF_ADJ_RE.match(line):
+            pass
         elif ARM_FP_NON_SP_WRITE_RE.match(line):
             fp_from_sp = False
             fp_non_sp_write = True
@@ -1002,6 +1009,47 @@ def run_parser_selftest() -> None:
     rafp_m, rafp_a, _ = parse_disassembly_text(repurposed_after_fp)
     expect(not check_arm64_disassembly_rules("repurposed_after_fp_fn", rafp_m, rafp_a, check_q_spills=True),
            "post-indexed [x29], #16 after non-SP x29 overwrite falsely flagged as Q-stack spill")
+
+    # P1-R4-06: Constant self-adjustment `add x29, x29, #16` / `sub fp, fp, #32` MUST preserve
+    # stack provenance (catching post-index Q-spills) while preserving non-SP provenance after `mov x29, x8`!
+    expect(bool(ARM_FP_SELF_ADJ_RE.match("add x29, x29, #16")) and bool(ARM_FP_SELF_ADJ_RE.match("sub fp, fp, #32")),
+           "ARM_FP_SELF_ADJ_RE failed to match constant x29/fp self-adjustment")
+    self_adj_fp_spill = (
+        "0000000000000000 <self_adj_fp_spill_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tx29, sp\n"
+        "   8:\t910043bd\tadd\tx29, x29, #16\n"
+        "   c:\t3c8107a0\tstr\tq0, [x29], #16\n"
+        "  10:\td65f03c0\tret\n"
+    )
+    safp_m, safp_a, _ = parse_disassembly_text(self_adj_fp_spill)
+    expect(bool(check_arm64_disassembly_rules("self_adj_fp_spill_fn", safp_m, safp_a, check_q_spills=True)),
+           "missed post-indexed [x29], #16 stack spill after add x29, x29, #16")
+
+    sub_fp_spill = (
+        "0000000000000000 <sub_fp_spill_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tfp, lr, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tfp, sp\n"
+        "   8:\td10083bd\tsub\tfp, fp, #32\n"
+        "   c:\t3cc107a1\tldr\tq1, [fp], #16\n"
+        "  10:\td65f03c0\tret\n"
+    )
+    sfps_m, sfps_a, _ = parse_disassembly_text(sub_fp_spill)
+    expect(bool(check_arm64_disassembly_rules("sub_fp_spill_fn", sfps_m, sfps_a, check_q_spills=True)),
+           "missed post-indexed [fp], #16 stack spill after sub fp, fp, #32")
+
+    repurposed_self_adj = (
+        "0000000000000000 <repurposed_self_adj_fn>:\n"
+        "   0:\ta9bc7bfd\tstp\tx29, x30, [sp, #-64]!\n"
+        "   4:\t910003fd\tmov\tx29, sp\n"
+        "   8:\taa0803fd\tmov\tx29, x8\n"
+        "   c:\t910043bd\tadd\tx29, x29, #16\n"
+        "  10:\t3cc107a0\tldr\tq0, [x29], #16\n"
+        "  14:\td65f03c0\tret\n"
+    )
+    rsa_m, rsa_a, _ = parse_disassembly_text(repurposed_self_adj)
+    expect(not check_arm64_disassembly_rules("repurposed_self_adj_fn", rsa_m, rsa_a, check_q_spills=True),
+           "repurposed x29 + add x29, x29, #16 falsely flagged as Q-stack spill")
 
     # P2A-P0-12: LLVM x86 format parsing (inline bytes + 0x branch target) + C-BUG-04 solve_krylov_chains + outlined helper!
     llvm_x86_vpcl = (

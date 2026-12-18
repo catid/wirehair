@@ -21,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2487,6 +2488,27 @@ void test_descriptor_and_edge_contracts() {
             WH3_REQUIRE(wirehair_v3_decoder_init(
                 &d, &bad_dop, da_ovl.ptr, da_ovl.len,
                 reinterpret_cast<WirehairV3Decoder**>(ext_ovl.ptr)) == WirehairV3_InvalidSize);
+            for (size_t b = 0u; b < sizeof(WirehairV3Decoder*); ++b) {
+                WH3_REQUIRE(ext_ovl.ptr[b] == 0xC7u);
+            }
+
+            // P1-R4-01: Oversized external_output_bytes with decoder_out aliasing external_output_buf
+            // MUST fail (InvalidSize on ILP32, InvalidInput on LP64) BEFORE clearing *decoder_out!
+            WirehairV3DecoderOptions big_ext_dop{};
+            big_ext_dop.struct_bytes          = sizeof(big_ext_dop);
+            big_ext_dop.options_version       = WIREHAIR_V3_API_VERSION;
+            big_ext_dop.external_output_buf   = ext_ovl.ptr;
+            big_ext_dop.external_output_bytes = (sizeof(size_t) < sizeof(uint64_t))
+                ? (static_cast<uint64_t>(~size_t{0u}) + 1ULL)
+                : ~uint64_t{0u};
+            const WirehairV3Result rc_big_ovl = wirehair_v3_decoder_init(
+                &d, &big_ext_dop, da_ovl.ptr, da_ovl.len,
+                reinterpret_cast<WirehairV3Decoder**>(ext_ovl.ptr));
+            if (sizeof(size_t) < sizeof(uint64_t)) {
+                WH3_REQUIRE(rc_big_ovl == WirehairV3_InvalidSize);
+            } else {
+                WH3_REQUIRE(rc_big_ovl == WirehairV3_InvalidInput);
+            }
             for (size_t b = 0u; b < sizeof(WirehairV3Decoder*); ++b) {
                 WH3_REQUIRE(ext_ovl.ptr[b] == 0xC7u);
             }
@@ -5244,6 +5266,7 @@ static AlgebraicWitnessRank compute_witness_algebraic_rank(uint32_t K,
     return AlgebraicWitnessRank{pm.n, pm.h, r_bin, pm.n - r_bin, m_bin - r_bin, r_full};
 }
 
+std::string format_reference_vectors_json();
 void dump_reference_vectors_json(const char* out_path);
 
 void test_mined_rare_failure_witnesses() {
@@ -5271,6 +5294,7 @@ void test_mined_rare_failure_witnesses() {
         void*                   task_ctx     = nullptr;
         std::atomic<uint32_t>   mt_dispatches{0u};
         std::atomic<uint32_t>   bg_worker_tasks{0u};
+        std::atomic<uint32_t>   bg_worker_mask{0u};
         std::vector<std::thread> threads;
 
         Deterministic4TPool() {
@@ -5293,6 +5317,7 @@ void test_mined_rare_failure_witnesses() {
         void reset() noexcept {
             mt_dispatches.store(0u, std::memory_order_relaxed);
             bg_worker_tasks.store(0u, std::memory_order_relaxed);
+            bg_worker_mask.store(0u, std::memory_order_relaxed);
         }
         void worker_loop(uint32_t lane) {
             uint64_t seen = 0ULL;
@@ -5314,6 +5339,7 @@ void test_mined_rare_failure_witnesses() {
                 if (lane < lanes_loc) {
                     for (uint32_t idx = lane; idx < cnt_local; idx += lanes_loc) {
                         bg_worker_tasks.fetch_add(1u, std::memory_order_relaxed);
+                        bg_worker_mask.fetch_or(1u << lane, std::memory_order_relaxed);
                         fn_local(ctx_local, idx);
                     }
                 }
@@ -5446,6 +5472,7 @@ void test_mined_rare_failure_witnesses() {
                         WH3_REQUIRE(wirehair_v3_plan_init(0ULL, w.K, w.seed, &pop_mt, pa_mt.ptr, pa_mt.len, &plan_mt) == WirehairV3_Success);
                         WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                         WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
 
                         WirehairV3EncoderOptions eo_mt = eo;
                         eo_mt.source_policy = WirehairV3Source_PreparedFast;
@@ -5458,6 +5485,7 @@ void test_mined_rare_failure_witnesses() {
                         WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan_mt, &desc, msg.ptr, &eo_mt, ea_mt.ptr, ea_mt.len, &enc_mt) == WirehairV3_Success);
                         WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                         WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
 
                         AlignedBuf pkts_mt(npkts * S);
                         for (size_t i = 0u; i < npkts; ++i) {
@@ -5514,6 +5542,7 @@ void test_mined_rare_failure_witnesses() {
                     if (mt_mode == 1) {
                         WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                         WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
                     }
                 }
             }
@@ -5559,6 +5588,7 @@ void test_mined_rare_failure_witnesses() {
                 if (S >= 1216u) {
                     WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                     WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
                 }
 
                 WirehairV3EncoderOptions eo{};
@@ -5590,6 +5620,7 @@ void test_mined_rare_failure_witnesses() {
                 if (S >= 1216u) {
                     WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                     WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
                 }
 
                 pool_ctx.reset();
@@ -5608,6 +5639,7 @@ void test_mined_rare_failure_witnesses() {
                 if (S >= 1216u) {
                     WH3_REQUIRE(pool_ctx.mt_dispatches.load(std::memory_order_relaxed) > 0u);
                     WH3_REQUIRE(pool_ctx.bg_worker_tasks.load(std::memory_order_relaxed) >= 3u);
+                        WH3_REQUIRE(pool_ctx.bg_worker_mask.load(std::memory_order_relaxed) == 0xEu);
                 }
             }
         }
@@ -5635,19 +5667,6 @@ void test_mined_rare_failure_witnesses() {
         WH3_REQUIRE(found_vec != nullptr);
 #endif
         if (found_vec != nullptr) {
-            std::string tmp_path_str;
-#if defined(__unix__) || defined(__APPLE__)
-            char tmp_tpl[] = "/tmp/wh3_vec_verify_XXXXXX";
-            const int fd = ::mkstemp(tmp_tpl);
-            WH3_REQUIRE(fd >= 0);
-            ::close(fd);
-            tmp_path_str = tmp_tpl;
-#else
-            char tmp_buf[L_tmpnam]{};
-            WH3_REQUIRE(std::tmpnam(tmp_buf) != nullptr);
-            tmp_path_str = tmp_buf;
-#endif
-            dump_reference_vectors_json(tmp_path_str.c_str());
             auto read_all = [](const char* path) {
                 FILE* rf = std::fopen(path, "rb");
                 WH3_REQUIRE(rf != nullptr);
@@ -5661,17 +5680,30 @@ void test_mined_rare_failure_witnesses() {
                 return buf;
             };
             const std::string expected_json = read_all(found_vec);
-            const std::string actual_json   = read_all(tmp_path_str.c_str());
-            std::remove(tmp_path_str.c_str());
+            const std::string actual_json   = format_reference_vectors_json();
             WH3_REQUIRE(expected_json.size() == 12958u);
             WH3_REQUIRE(actual_json == expected_json);
         }
     }
 }
 
-void dump_reference_vectors_json(const char* out_path) {
-    FILE* f = std::fopen(out_path, "wb");
-    WH3_REQUIRE(f != nullptr);
+std::string format_reference_vectors_json() {
+    std::string out_json;
+    out_json.reserve(16384u);
+    auto append_fmt = [&out_json](const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        va_list ap2;
+        va_copy(ap2, ap);
+        const int n = std::vsnprintf(nullptr, 0u, fmt, ap);
+        va_end(ap);
+        WH3_REQUIRE(n >= 0);
+        const size_t old_sz = out_json.size();
+        out_json.resize(old_sz + static_cast<size_t>(n));
+        const int n2 = std::vsnprintf(out_json.data() + old_sz, static_cast<size_t>(n) + 1u, fmt, ap2);
+        va_end(ap2);
+        WH3_REQUIRE(n2 == n);
+    };
     auto hex_str = [](const uint8_t* p, size_t n) {
         std::string h;
         h.reserve(n * 2u);
@@ -5683,23 +5715,23 @@ void dump_reference_vectors_json(const char* out_path) {
         return h;
     };
 
-    std::fprintf(f, "{\n");
-    std::fprintf(f, "  \"format\": \"wirehair_v3_interop_vectors_v1\",\n");
-    std::fprintf(f, "  \"encoding_version\": %u,\n", WIREHAIR_V3_ENCODING_VERSION);
-    std::fprintf(f, "  \"profile_id_hex\": \"0x%016llx\",\n",
+    append_fmt("{\n");
+    append_fmt("  \"format\": \"wirehair_v3_interop_vectors_v1\",\n");
+    append_fmt("  \"encoding_version\": %u,\n", WIREHAIR_V3_ENCODING_VERSION);
+    append_fmt("  \"profile_id_hex\": \"0x%016llx\",\n",
                  static_cast<unsigned long long>(WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2));
-    std::fprintf(f, "  \"profile_ascii\": \"WHV3K001\",\n");
+    append_fmt("  \"profile_ascii\": \"WHV3K001\",\n");
 
-    std::fprintf(f, "  \"golden_boundaries_s64\": [\n");
+    append_fmt("  \"golden_boundaries_s64\": [\n");
     const size_t n_gb = sizeof(kGoldenBoundaries) / sizeof(kGoldenBoundaries[0]);
     for (size_t i = 0u; i < n_gb; ++i) {
         const auto& gb = kGoldenBoundaries[i];
-        std::fprintf(f, "    {\"K\": %u, \"seed_hex\": \"0x%08x\", \"repair_ids\": [%u, %u, %u, 4294967295], \"wire_digest64_hex\": \"0x%016llx\"}%s\n",
+        append_fmt("    {\"K\": %u, \"seed_hex\": \"0x%08x\", \"repair_ids\": [%u, %u, %u, 4294967295], \"wire_digest64_hex\": \"0x%016llx\"}%s\n",
                      gb.K, 0x20261216u ^ gb.K, gb.K, gb.K + 1u, gb.K + 17u,
                      static_cast<unsigned long long>(gb.expected_digest),
                      (i + 1u < n_gb) ? "," : "");
     }
-    std::fprintf(f, "  ],\n");
+    append_fmt("  ],\n");
 
     struct FullByteSpec { uint32_t K; uint32_t S; uint32_t final_S; uint32_t seed; };
     const FullByteSpec byte_specs[] = {
@@ -5710,7 +5742,7 @@ void dump_reference_vectors_json(const char* out_path) {
         {63u, 64u, 64u, 0u},
         {64u, 64u, 61u, 0u},
     };
-    std::fprintf(f, "  \"byte_exact_packet_vectors\": [\n");
+    append_fmt("  \"byte_exact_packet_vectors\": [\n");
     const size_t n_bs = sizeof(byte_specs) / sizeof(byte_specs[0]);
     for (size_t bi = 0u; bi < n_bs; ++bi) {
         const auto& sp = byte_specs[bi];
@@ -5733,23 +5765,23 @@ void dump_reference_vectors_json(const char* out_path) {
         WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, sp.K + 1u,  r1.ptr,   sp.S, nullptr) == WirehairV3_Success);
         WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, sp.K + 99u, r_hi.ptr, sp.S, nullptr) == WirehairV3_Success);
 
-        std::fprintf(f, "    {\n");
-        std::fprintf(f, "      \"K\": %u, \"S\": %u, \"final_block_bytes\": %u, \"message_bytes\": %llu, \"seed\": %u,\n",
+        append_fmt("    {\n");
+        append_fmt("      \"K\": %u, \"S\": %u, \"final_block_bytes\": %u, \"message_bytes\": %llu, \"seed\": %u,\n",
                      sp.K, sp.S, sp.final_S, static_cast<unsigned long long>(mb), sp.seed);
-        std::fprintf(f, "      \"descriptor_32b_hex\": \"%s\",\n", hex_str(desc_wire, 32u).c_str());
-        std::fprintf(f, "      \"message_digest64_hex\": \"0x%016llx\",\n",
+        append_fmt("      \"descriptor_32b_hex\": \"%s\",\n", hex_str(desc_wire, 32u).c_str());
+        append_fmt("      \"message_digest64_hex\": \"0x%016llx\",\n",
                      static_cast<unsigned long long>(compute_wire_digest64(msg.ptr, msg.len)));
-        std::fprintf(f, "      \"repairs\": [\n");
-        std::fprintf(f, "        {\"packet_id\": %u, \"hex\": \"%s\"},\n", sp.K,       hex_str(r0.ptr,   sp.S).c_str());
-        std::fprintf(f, "        {\"packet_id\": %u, \"hex\": \"%s\"},\n", sp.K + 1u,  hex_str(r1.ptr,   sp.S).c_str());
-        std::fprintf(f, "        {\"packet_id\": %u, \"hex\": \"%s\"}\n",  sp.K + 99u, hex_str(r_hi.ptr, sp.S).c_str());
-        std::fprintf(f, "      ]\n");
-        std::fprintf(f, "    }%s\n", (bi + 1u < n_bs) ? "," : "");
+        append_fmt("      \"repairs\": [\n");
+        append_fmt("        {\"packet_id\": %u, \"hex\": \"%s\"},\n", sp.K,       hex_str(r0.ptr,   sp.S).c_str());
+        append_fmt("        {\"packet_id\": %u, \"hex\": \"%s\"},\n", sp.K + 1u,  hex_str(r1.ptr,   sp.S).c_str());
+        append_fmt("        {\"packet_id\": %u, \"hex\": \"%s\"}\n",  sp.K + 99u, hex_str(r_hi.ptr, sp.S).c_str());
+        append_fmt("      ]\n");
+        append_fmt("    }%s\n", (bi + 1u < n_bs) ? "," : "");
     }
-    std::fprintf(f, "  ],\n");
+    append_fmt("  ],\n");
 
     const auto dec_wits = get_mined_decode_witnesses();
-    std::fprintf(f, "  \"mined_decode_recovery_witnesses\": [\n");
+    append_fmt("  \"mined_decode_recovery_witnesses\": [\n");
     for (size_t wi = 0u; wi < dec_wits.size(); ++wi) {
         const auto& w = dec_wits[wi];
         constexpr uint32_t S = 31u;
@@ -5768,31 +5800,39 @@ void dump_reference_vectors_json(const char* out_path) {
         for (size_t i = 0u; i < w.pkt_ids.size(); ++i) {
             WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enc, w.pkt_ids[i], pkts.ptr + i * S, S, nullptr) == WirehairV3_Success);
         }
-        std::fprintf(f, "    {\n");
-        std::fprintf(f, "      \"class\": \"%s\",\n", w.cls);
-        std::fprintf(f, "      \"note\": \"%s\",\n", w.note);
-        std::fprintf(f, "      \"K\": %u, \"seed\": %u, \"extra_packets_to_solve\": %u,\n",
+        append_fmt("    {\n");
+        append_fmt("      \"class\": \"%s\",\n", w.cls);
+        append_fmt("      \"note\": \"%s\",\n", w.note);
+        append_fmt("      \"K\": %u, \"seed\": %u, \"extra_packets_to_solve\": %u,\n",
                      w.K, w.seed, w.extra_needed);
-        std::fprintf(f, "      \"s31_packets_digest64_hex\": \"0x%016llx\",\n",
+        append_fmt("      \"s31_packets_digest64_hex\": \"0x%016llx\",\n",
                      static_cast<unsigned long long>(compute_wire_digest64(pkts.ptr, pkts.len)));
-        std::fprintf(f, "      \"packet_ids\": [");
+        append_fmt("      \"packet_ids\": [");
         for (size_t i = 0u; i < w.pkt_ids.size(); ++i) {
-            std::fprintf(f, "%u%s", w.pkt_ids[i], (i + 1u < w.pkt_ids.size()) ? ", " : "");
+            append_fmt("%u%s", w.pkt_ids[i], (i + 1u < w.pkt_ids.size()) ? ", " : "");
         }
-        std::fprintf(f, "]\n");
-        std::fprintf(f, "    }%s\n", (wi + 1u < dec_wits.size()) ? "," : "");
+        append_fmt("]\n");
+        append_fmt("    }%s\n", (wi + 1u < dec_wits.size()) ? "," : "");
     }
-    std::fprintf(f, "  ],\n");
+    append_fmt("  ],\n");
 
     const auto bad_wits = get_mined_bad_seed_witnesses();
-    std::fprintf(f, "  \"mined_encoder_bad_seed_witnesses\": [\n");
+    append_fmt("  \"mined_encoder_bad_seed_witnesses\": [\n");
     for (size_t bi = 0u; bi < bad_wits.size(); ++bi) {
         const auto& bw = bad_wits[bi];
-        std::fprintf(f, "    {\"class\": \"class4_encoder_bad_seed_retry\", \"K\": %u, \"bad_seed\": %u, \"expected_bad_result\": \"WirehairV3_BadSeed\", \"retry_seed\": %u, \"expected_retry_result\": \"WirehairV3_Success\"}%s\n",
+        append_fmt("    {\"class\": \"class4_encoder_bad_seed_retry\", \"K\": %u, \"bad_seed\": %u, \"expected_bad_result\": \"WirehairV3_BadSeed\", \"retry_seed\": %u, \"expected_retry_result\": \"WirehairV3_Success\"}%s\n",
                      bw.K, bw.bad_seed, bw.retry_seed, (bi + 1u < bad_wits.size()) ? "," : "");
     }
-    WH3_REQUIRE(std::fprintf(f, "  ]\n") > 0);
-    WH3_REQUIRE(std::fprintf(f, "}\n") > 0);
+    append_fmt("  ]\n");
+    append_fmt("}\n");
+    return out_json;
+}
+
+void dump_reference_vectors_json(const char* out_path) {
+    const std::string json = format_reference_vectors_json();
+    FILE* f = std::fopen(out_path, "wb");
+    WH3_REQUIRE(f != nullptr);
+    WH3_REQUIRE(std::fwrite(json.data(), 1u, json.size(), f) == json.size());
     WH3_REQUIRE(std::fflush(f) == 0);
     WH3_REQUIRE(std::ferror(f) == 0);
     WH3_REQUIRE(std::fclose(f) == 0);

@@ -1780,12 +1780,16 @@ WirehairV3Result wirehair_v3_decoder_init(
         if (options->struct_bytes != sizeof(*options)) {
             return WirehairV3_InvalidSize;
         }
-        if (options->external_output_buf != nullptr &&
-            options->external_output_bytes <= static_cast<uint64_t>(~size_t{0u}) &&
-            wh3_ranges_overlap(decoder_out, sizeof(*decoder_out),
-                               options->external_output_buf,
-                               static_cast<size_t>(options->external_output_bytes))) {
-            return WirehairV3_InvalidInput;
+        if (options->external_output_buf != nullptr) {
+            // P1-R4-01: Reject external_output_bytes > SIZE_MAX on ILP32 BEFORE clearing *decoder_out!
+            if (options->external_output_bytes > static_cast<uint64_t>(~size_t{0u})) {
+                return WirehairV3_InvalidSize;
+            }
+            if (wh3_ranges_overlap(decoder_out, sizeof(*decoder_out),
+                                   options->external_output_buf,
+                                   static_cast<size_t>(options->external_output_bytes))) {
+                return WirehairV3_InvalidInput;
+            }
         }
     }
     *decoder_out = nullptr;
