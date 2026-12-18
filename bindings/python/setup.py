@@ -356,6 +356,12 @@ class WirehairV3BuildExt(build_ext):
 
 
 setup(
-    ext_modules=[Extension("wirehair_v3._libwirehair_v3", sources=[])],
+    ext_modules=[
+        Extension("wirehair_v3._libwirehair_v3", sources=[]),
+        Extension(
+            "wirehair_v3._slot_buffer",
+            sources=["native_src/wh3_slot_buffer.c"],
+        ),
+    ],
     cmdclass={"build_ext": WirehairV3BuildExt},
 )

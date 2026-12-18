@@ -7,3 +7,6 @@ __pycache__/
 wirehair_v3/_libwirehair_v3*.so
 wirehair_v3/_libwirehair_v3*.dylib
 wirehair_v3/_libwirehair_v3*.pyd
+wirehair_v3/_slot_buffer*.so
+wirehair_v3/_slot_buffer*.dylib
+wirehair_v3/_slot_buffer*.pyd

@@ -113,20 +113,35 @@ uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
     if std::fs::write(&src_path, probe_src).is_err() {
         return false;
     }
-    let b = base_cpp_build(root, is_msvc);
-    let comp = b.get_compiler();
-    let mut cmd = comp.to_command();
+    let mut b = base_cpp_build(root, is_msvc);
     for &f in flags {
-        cmd.arg(f);
+        b.flag(f);
     }
-    let ok = cmd
+    apply_opt_pgo(&mut b, is_msvc, false);
+    let comp = b.get_compiler();
+    let ok = match comp
+        .to_command()
         .arg("-c")
         .arg(&src_path)
         .arg("-o")
         .arg(&obj_path)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    {
+        Ok(o) => {
+            if !o.status.success() {
+                eprintln!(
+                    "PMULL probe failed for {:?}: {}",
+                    flags,
+                    String::from_utf8_lossy(&o.stderr)
+                );
+            }
+            o.status.success()
+        }
+        Err(e) => {
+            eprintln!("PMULL probe spawn error: {}", e);
+            false
+        }
+    };
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&obj_path);
     ok
@@ -154,8 +169,8 @@ fn verify_arm64_baseline_no_leak(
     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC) || \
     defined(__ARM_FEATURE_FP16_FML) || defined(__ARM_FEATURE_QRDMX) || \
     defined(__ARM_FEATURE_JCVT) || defined(__ARM_FEATURE_COMPLEX) || defined(__ARM_FEATURE_FRINT) || \
-    defined(__ARM_FEATURE_MOPS)
-#error "ARMv8.0-A baseline leaked optional post-v8.0/Crypto/SVE/SME/LSE/CRC32/RCPC/DotProd/FP16 feature macro"
+    defined(__ARM_FEATURE_MOPS) || defined(__ARM_FEATURE_LS64)
+#error "ARMv8.0-A baseline leaked optional post-v8.0/Crypto/SVE/SME/LSE/LS64/CRC32/RCPC/DotProd/FP16 feature macro"
 #endif
 int wh3_rust_arm64_base_ok = 0;
 "#;
@@ -188,7 +203,10 @@ int wh3_rust_arm64_base_ok = 0;
             }
             o.status.success()
         }
-        Err(_) => false,
+        Err(e) => {
+            eprintln!("ARM64 baseline no-leak probe spawn error: {}", e);
+            false
+        }
     };
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&obj_path);
@@ -503,6 +521,7 @@ fn main() {
     }
 
     let mut active_leaves: Vec<SimdLeaf> = Vec::new();
+    let mut arm64_pmull_base_flags: Vec<&str> = Vec::new();
     if !is_msvc && target_arch == "x86_64" {
         let candidates = [
             SimdLeaf {
@@ -561,6 +580,12 @@ fn main() {
             }
         }
     } else if !is_msvc && target_arch == "aarch64" {
+        if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
+            arm64_pmull_base_flags.push("-mcpu=generic");
+        }
+        if all_flags_supported(&root, is_msvc, &["-mno-outline-atomics"]) {
+            arm64_pmull_base_flags.push("-mno-outline-atomics");
+        }
         active_leaves.push(SimdLeaf {
             lib_name: "wirehair_v3_isa_neon",
             macro_name: "WH3_COMPILED_NEON",
@@ -573,7 +598,11 @@ fn main() {
             &["-march=armv8-a+simd+crypto"],
         ];
         for &pf in pmull_flag_sets {
-            if all_flags_supported(&root, is_msvc, pf) && probe_pmull_intrinsic(&root, is_msvc, pf) {
+            let mut probe_flags: Vec<&str> = arm64_pmull_base_flags.clone();
+            probe_flags.extend_from_slice(pf);
+            if all_flags_supported(&root, is_msvc, &probe_flags)
+                && probe_pmull_intrinsic(&root, is_msvc, &probe_flags)
+            {
                 active_leaves.push(SimdLeaf {
                     lib_name: "wirehair_v3_isa_neon_pmull",
                     macro_name: "WH3_COMPILED_NEON_PMULL",
@@ -635,8 +664,10 @@ fn main() {
             for f in &arm64_baseline_flags {
                 lb.flag(f);
             }
-        } else if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
-            lb.flag("-mcpu=generic");
+        } else {
+            for &f in &arm64_pmull_base_flags {
+                lb.flag(f);
+            }
         }
         for &f in leaf.flags {
             lb.flag(f);

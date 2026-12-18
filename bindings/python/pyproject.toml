@@ -7,7 +7,7 @@ name = "wirehair-v3"
 version = "3.0.0"
 description = "Python bindings for Wirehair V3 (WIREHAIR_3.0) rateless erasure coding"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "BSD-3-Clause" }
 dependencies = []
 
