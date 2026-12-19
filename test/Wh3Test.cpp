@@ -42,6 +42,8 @@
 #include <vector>
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #if defined(__has_feature)
@@ -432,11 +434,24 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
 #ifndef WH3_TEST_COMPILED_NEON_PMULL
 # define WH3_TEST_COMPILED_NEON_PMULL 1
 #endif
-#if defined(__linux__)
-        // Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4).
-        // P1-R3-02: Require NEON_PMULL activation iff both compiled into library and hardware-present.
+#if defined(__linux__) || defined(__APPLE__)
         const bool compiled_pmull = (WH3_TEST_COMPILED_NEON_PMULL != 0);
-        const bool hw_pmull       = (getauxval(16UL) & (1UL << 4u)) != 0UL;
+#if defined(__linux__)
+        const bool hw_pmull = (getauxval(AT_HWCAP) & (1UL << 4u)) != 0;
+#if WH3_TEST_COMPILED_NEON_SHA3
+        const bool hw_sha3 = (getauxval(AT_HWCAP) & (1UL << 17u)) != 0;
+#endif
+#else
+        auto enabled = [](const char* key) {
+            int v = 0;
+            size_t len = sizeof(v);
+            return sysctlbyname(key, &v, &len, nullptr, 0) == 0 && len == sizeof(v) && v != 0;
+        };
+        const bool hw_pmull = enabled("hw.optional.arm.FEAT_PMULL") || enabled("hw.optional.armv8_pmull");
+#if WH3_TEST_COMPILED_NEON_SHA3
+        const bool hw_sha3 = enabled("hw.optional.arm.FEAT_SHA3") || enabled("hw.optional.armv8_2_sha3");
+#endif
+#endif
         const Wh3KernelTable* pmull_kt  = select_wh3_kernels(static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
         const Wh3IsaTestHooks* pmull_th = select_wh3_test_hooks(static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL));
         if (compiled_pmull && hw_pmull) {
@@ -445,7 +460,7 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
             WH3_REQUIRE(pmull_kt != neon_kt && pmull_th != neon_th);
             WH3_REQUIRE(auto_kt == pmull_kt);
 #if WH3_TEST_COMPILED_NEON_SHA3
-            if (getauxval(AT_HWCAP) & (1UL << 17u)) {
+            if (hw_sha3) {
                 WH3_REQUIRE(pmull_kt == get_wh3_kernels_neon_sha3());
                 WH3_REQUIRE(pmull_th == get_wh3_test_hooks_neon_sha3());
                 // Exercise the PMULL-only leaf in the same differential
@@ -3458,6 +3473,12 @@ struct Audited63TWorkerPool {
             WH3_REQUIRE(pthread_create(&slots[w].th, &attr, worker_main, &slots[w]) == 0);
             pthread_attr_destroy(&attr);
         }
+        // Wait for all canary-stack worker threads to record entry_sp before dispatching or joining.
+        for (uint32_t w = 0u; w < kWorkers - 1u; ++w) {
+            while (slots[w].entry_sp.load(std::memory_order_acquire) == 0u) {
+                std::this_thread::yield();
+            }
+        }
     }
 
     size_t join_and_max_worker_stack() {
@@ -3499,11 +3520,8 @@ struct Audited63TWorkerPool {
         self->next_idx.store(0u, std::memory_order_relaxed);
         self->done_workers.store(0u, std::memory_order_relaxed);
         self->epoch.fetch_add(1u, std::memory_order_release);
-        for (;;) {
-            const uint32_t idx = self->next_idx.fetch_add(1u, std::memory_order_relaxed);
-            if (idx >= n_tasks) break;
-            task_fn(tctx, idx);
-        }
+        // Dispatch all multi-task items onto the 62 canary-stack workers so their stack
+        // high-water mark and audited_worker_calls are deterministically exercised.
         while (self->done_workers.load(std::memory_order_acquire) < (kWorkers - 1u)) {
             std::this_thread::yield();
         }

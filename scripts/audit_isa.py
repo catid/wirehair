@@ -1898,7 +1898,8 @@ def audit_objects(
 
     v3_root = build_dir / "codec" / "v3"
     search_root = v3_root if v3_root.exists() else build_dir
-    discovered = {p.resolve() for p in search_root.rglob("*wh3_*.cpp.o")}
+    discovered = {p.resolve() for pattern in ("*wh3_*.cpp.o", "*wh3_*.cpp.obj", "wh3_isa_neon*.o")
+                  for p in search_root.rglob(pattern)}
 
     for exp in expected_objs:
         if not exp.exists():
@@ -1913,7 +1914,8 @@ def audit_objects(
     objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump")
     for obj in v3_objs:
         name = obj.name
-        if name == "wh3_kernels_neon_sha3.cpp.o":
+        if name in ("wh3_kernels_neon_sha3.cpp.o", "wh3_kernels_neon_sha3.cpp.obj",
+                    "wh3_isa_neon_sha3.o"):
             errors.extend(audit_arm64_neon_obj(obj, allow_pmull64=True, allow_sha3=True))
             continue
         if "neon_pmull" in name:

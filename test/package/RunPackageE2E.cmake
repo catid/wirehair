@@ -225,21 +225,34 @@ function(find_installed_shared_library prefix output_var)
 endfunction()
 
 function(assert_installed_elf_exports prefix label)
-    if(NOT expect_shared OR
-       NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT expect_shared)
         return()
     endif()
-    if(NOT DEFINED TEST_NM OR TEST_NM STREQUAL "")
-        message(FATAL_ERROR
-            "${label}: TEST_NM is required for ELF export verification")
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+        if(NOT DEFINED TEST_NM OR TEST_NM STREQUAL "")
+            message(FATAL_ERROR
+                "${label}: TEST_NM is required for ELF export verification")
+        endif()
+        find_installed_shared_library("${prefix}" library)
+        run_checked("${label} ELF public exports"
+            "${CMAKE_COMMAND}"
+            "-DLIBRARY=${library}"
+            "-DMANIFEST=${PROJECT_SOURCE_DIR}/abi/wirehair.map"
+            "-DNM=${TEST_NM}"
+            -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckElfExports.cmake")
+    elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+        if(NOT DEFINED TEST_NM OR TEST_NM STREQUAL "")
+            message(FATAL_ERROR
+                "${label}: TEST_NM is required for Mach-O export verification")
+        endif()
+        find_installed_shared_library("${prefix}" library)
+        run_checked("${label} Mach-O public exports"
+            "${CMAKE_COMMAND}"
+            "-DLIBRARY=${library}"
+            "-DMANIFEST=${PROJECT_SOURCE_DIR}/abi/wirehair.map"
+            "-DNM=${TEST_NM}"
+            -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckElfExports.cmake")
     endif()
-    find_installed_shared_library("${prefix}" library)
-    run_checked("${label} ELF public exports"
-        "${CMAKE_COMMAND}"
-        "-DLIBRARY=${library}"
-        "-DMANIFEST=${PROJECT_SOURCE_DIR}/abi/wirehair.map"
-        "-DNM=${TEST_NM}"
-        -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckElfExports.cmake")
 endfunction()
 
 function(run_pkg_config_consumer prefix label mode)

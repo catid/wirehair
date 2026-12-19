@@ -75,10 +75,12 @@ static const char kPanelKeySchema[] =
     "wirehair.wh2.public-borrowed-current-vs-wh1-r1.panel-key.v1";
 static const char kArmSchema[] =
     "wirehair.wh2.public-borrowed-current-vs-wh1-r1.arm.v1";
+#if defined(__linux__)
 static const char kWorkerStartedSchema[] =
     "wirehair.wh2.public-borrowed-current-vs-wh1-r1.worker-started.v1";
 static const char kFixedEvidenceDir[] =
     "/var/tmp/wh2-public-borrowed-current-vs-wh1-r1";
+#endif
 
 static const uint32_t kPanelReplicates = 12u;
 static const uint32_t kInvocationBudget = 65536u;
@@ -394,21 +396,18 @@ bool VerifyTargetCpu(int target_cpu)
 #endif
 }
 
+#if defined(__linux__)
 bool CanonicalExistingPath(const std::string& input, std::string& output)
 {
     output.clear();
-#if defined(__linux__)
     if (input.empty()) return false;
     std::array<char, PATH_MAX> resolved = {{0}};
     if (!realpath(input.c_str(), resolved.data())) return false;
     output.assign(resolved.data());
     return !output.empty() && output[0] == '/' &&
         output.find_first_of("\"\\\r\n") == std::string::npos;
-#else
-    (void)input;
-    return false;
-#endif
 }
+#endif
 
 bool RuntimeWirehairMapsReceipt(
     std::string& receipt,
@@ -840,6 +839,7 @@ bool IsLowerSha256(const char* text)
     return true;
 }
 
+#if defined(__linux__)
 std::string WorkerStartedJson(
     const char* claim_sha256,
     const char* worker_sha256,
@@ -863,7 +863,6 @@ std::string WorkerStartedJson(
     return json.str();
 }
 
-#if defined(__linux__)
 bool ReadFdBounded(
     int fd,
     size_t maximum,

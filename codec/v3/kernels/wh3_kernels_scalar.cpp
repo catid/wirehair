@@ -1973,22 +1973,32 @@ namespace {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(WH3_COMPILED_NEON_PMULL)
 uint32_t g_arm64_caps = 0u;
 
+#if defined(__APPLE__) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
+bool apple_arm_feature(const char* key) noexcept {
+    int value = 0;
+    size_t len = sizeof(value);
+    return sysctlbyname(key, &value, &len, nullptr, 0) == 0 &&
+           len == sizeof(value) && value != 0;
+}
+#endif
+
 bool detect_arm64_pmull_uncached() noexcept {
 #if !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1))
 #if defined(__APPLE__)
-    int val = 0;
-    size_t len = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &len, nullptr, 0) == 0 && len == sizeof(val)) {
-        return val != 0;
-    }
-    return false;
+    // CRC32 is independent of PMULL. Never use it to authorize this leaf.
+    return apple_arm_feature("hw.optional.arm.FEAT_PMULL") ||
+           apple_arm_feature("hw.optional.armv8_pmull");
 #elif defined(WH3_HAS_SYS_AUXV)
     constexpr unsigned long kAtHwcap = 16UL;
     constexpr unsigned long kHwcapPmull = (1UL << 4u);
     return (getauxval(kAtHwcap) & kHwcapPmull) != 0UL;
 #elif defined(WH3_HAS_BSD_AUXV)
     unsigned long hwcap = 0UL;
+#if defined(AT_HWCAP)
+    constexpr int kAtHwcap = AT_HWCAP;
+#else
     constexpr int kAtHwcap = 25;
+#endif
     constexpr unsigned long kHwcapPmull = (1UL << 4u);
     if (elf_aux_info(kAtHwcap, &hwcap, sizeof(hwcap)) == 0) {
         return (hwcap & kHwcapPmull) != 0UL;
@@ -2011,10 +2021,14 @@ bool detect_arm64_sha3_uncached() noexcept {
     constexpr unsigned long kHwcapSha3 = 1UL << 17u;
     return (getauxval(AT_HWCAP) & kHwcapSha3) != 0UL;
 #elif defined(__APPLE__) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
-    int val = 0;
-    size_t len = sizeof(val);
-    return sysctlbyname("hw.optional.armv8_2_sha3", &val, &len, nullptr, 0) == 0 &&
-           len == sizeof(val) && val != 0;
+    return apple_arm_feature("hw.optional.arm.FEAT_SHA3") ||
+           apple_arm_feature("hw.optional.armv8_2_sha3");
+#elif defined(WH3_HAS_BSD_AUXV) && defined(AT_HWCAP) && defined(HWCAP_SHA3)
+    unsigned long hwcap = 0UL;
+    return elf_aux_info(AT_HWCAP, &hwcap, sizeof(hwcap)) == 0 &&
+           (hwcap & HWCAP_SHA3) != 0UL;
+#elif defined(_WIN32) && defined(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)
+    return IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0;
 #else
     return false;
 #endif

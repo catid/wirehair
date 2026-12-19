@@ -13,6 +13,9 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #endif
 
 namespace {
@@ -344,9 +347,30 @@ int RunOnSmallStack(TestContext& context)
     context.RequestedStackBytes = std::max(
         context.RequestedStackBytes, static_cast<size_t>(PTHREAD_STACK_MIN));
 #endif
+#if defined(__APPLE__)
+    // Darwin may round a pthread-managed stack up. Supply the exact span
+    // with one inaccessible VM page on each side.
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || context.RequestedStackBytes % static_cast<size_t>(page) != 0) {
+        pthread_attr_destroy(&attributes);
+        return 1;
+    }
+    const size_t size = context.RequestedStackBytes + 2u * static_cast<size_t>(page);
+    void* mapping = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        pthread_attr_destroy(&attributes);
+        return 1;
+    }
+    auto* stack = static_cast<uint8_t*>(mapping) + page;
+    if (mprotect(stack, context.RequestedStackBytes, PROT_READ | PROT_WRITE) != 0 ||
+        pthread_attr_setstack(&attributes, stack, context.RequestedStackBytes) != 0) {
+        std::fprintf(stderr, "Failed to provision guarded pthread stack\n");
+        munmap(mapping, size);
+#else
     if (pthread_attr_setstacksize(&attributes, context.RequestedStackBytes) != 0) {
         std::fprintf(stderr, "pthread_attr_setstacksize(%zu) failed\n",
             context.RequestedStackBytes);
+#endif
         pthread_attr_destroy(&attributes);
         return 1;
     }
@@ -355,11 +379,15 @@ int RunOnSmallStack(TestContext& context)
     const int create_result = pthread_create(
         &thread, &attributes, RunAvalancheThread, &context);
     pthread_attr_destroy(&attributes);
+    const int join_result = create_result == 0 ? pthread_join(thread, nullptr) : 0;
+#if defined(__APPLE__)
+    if (join_result == 0) munmap(mapping, size);
+#endif
     if (create_result != 0) {
         std::fprintf(stderr, "pthread_create failed: %d\n", create_result);
         return 1;
     }
-    if (pthread_join(thread, nullptr) != 0) {
+    if (join_result != 0) {
         std::fprintf(stderr, "pthread_join failed\n");
         return 1;
     }

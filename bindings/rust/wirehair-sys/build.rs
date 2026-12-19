@@ -103,6 +103,12 @@ fn probe_pmull_intrinsic(root: &Path, is_msvc: bool, flags: &[&str]) -> bool {
     let probe_src = r#"
 #include <arm_neon.h>
 #include <cstdint>
+#if defined(WH3_PROBE_SHA3)
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_ATOMICS)
+#error Unexpected SVE or LSE
+#endif
+uint8x16_t wh3_sha3_probe(uint8x16_t a) { return veor3q_u8(a,a,a); }
+#endif
 uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
     poly64x2_t v = vdupq_n_p64(static_cast<poly64_t>(a));
     poly128_t p = vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b));
@@ -610,18 +616,26 @@ fn main() {
                     file: "kernels/wh3_kernels_neon_pmull.cpp",
                     flags: pf,
                 });
-                let sha3 = &["-march=armv8-a+simd+aes+sha3+nosve+nolse"];
-                let mut flags = arm64_pmull_base_flags.clone();
-                flags.extend_from_slice(sha3);
-                if all_flags_supported(&root, is_msvc, &flags)
-                    && probe_pmull_intrinsic(&root, is_msvc, &flags)
-                {
-                    active_leaves.push(SimdLeaf {
-                        lib_name: "wirehair_v3_isa_neon_sha3",
-                        macro_name: "WH3_COMPILED_NEON_SHA3",
-                        file: "kernels/wh3_kernels_neon_sha3.cpp",
-                        flags: sha3,
-                    });
+                let sha3_flag_sets: &[&[&str]] = &[
+                    &["-march=armv8-a+simd+aes+sha3+nosve+nolse"],
+                    &["-march=armv8-a+simd+aes+sha3"],
+                ];
+                for &sha3 in sha3_flag_sets {
+                    let mut flags = arm64_pmull_base_flags.clone();
+                    flags.extend_from_slice(sha3);
+                    if !all_flags_supported(&root, is_msvc, &flags) {
+                        continue;
+                    }
+                    flags.push("-DWH3_PROBE_SHA3");
+                    if probe_pmull_intrinsic(&root, is_msvc, &flags) {
+                        active_leaves.push(SimdLeaf {
+                            lib_name: "wirehair_v3_isa_neon_sha3",
+                            macro_name: "WH3_COMPILED_NEON_SHA3",
+                            file: "kernels/wh3_kernels_neon_sha3.cpp",
+                            flags: sha3,
+                        });
+                        break;
+                    }
                 }
                 break;
             }

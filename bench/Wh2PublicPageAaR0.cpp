@@ -9,7 +9,9 @@ namespace wh2_page_aa {
 using wirehair::wh2_benchmark::Sha256Hex;
 static const char kName[] = "wh2-public-page-aa-r0";
 static const char kPrefix[] = "wirehair.wh2.public-page-aa-r0";
+#if defined(__linux__)
 static const char kDirectory[] = "/var/tmp/wh2-public-page-aa-r0";
+#endif
 static const uint32_t kReplicates = 12u;
 static const uint32_t kConditions[4][4] = {
     {0u, 1u, 3u, 2u}, {1u, 2u, 0u, 3u},

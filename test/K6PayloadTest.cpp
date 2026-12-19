@@ -11,6 +11,10 @@
 #include <unistd.h>
 #include <vector>
 
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
 namespace {
 namespace N = wirehair_k6_payload;
 using Byte = std::uint8_t;

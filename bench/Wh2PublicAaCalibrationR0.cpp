@@ -9,7 +9,9 @@ namespace wh2_aa_calibration {
 using wirehair::wh2_benchmark::Sha256Hex;
 static const char kName[] = "wh2-public-aa-calibration-r0";
 static const char kPrefix[] = "wirehair.wh2.public-aa-calibration-r0";
+#if defined(__linux__)
 static const char kDirectory[] = "/var/tmp/wh2-public-aa-calibration-r0";
+#endif
 static const uint32_t kReplicates = 12u;
 static const uint32_t kConditions[4][4] = {
     {0u, 1u, 3u, 2u}, {1u, 2u, 0u, 3u},

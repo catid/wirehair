@@ -1299,6 +1299,7 @@ bool parse_isa_arg(const char* s, WirehairV3IsaOverride* out) {
     if (std::strcmp(s, "avx512") == 0)      { *out = WirehairV3Isa_AVX512;      return true; }
     if (std::strcmp(s, "avx512_gfni") == 0) { *out = WirehairV3Isa_AVX512_GFNI; return true; }
     if (std::strcmp(s, "neon") == 0)        { *out = WirehairV3Isa_NEON;        return true; }
+    if (std::strcmp(s, "neon_pmull") == 0)  { *out = WirehairV3Isa_NEON_PMULL;  return true; }
     return false;
 }
 
@@ -1311,6 +1312,7 @@ const char* expected_isa_name(WirehairV3IsaOverride ov) noexcept {
         case WirehairV3Isa_AVX512:      return "AVX512";
         case WirehairV3Isa_AVX512_GFNI: return "AVX512_GFNI";
         case WirehairV3Isa_NEON:        return "NEON";
+        case WirehairV3Isa_NEON_PMULL:  return "NEON_PMULL";
         default:                        return nullptr;
     }
 }
@@ -1413,7 +1415,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Usage: %s [--threads 1..63|all] [--loss 0..99] [--k K] [--s S] "
-                         "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon] "
+                         "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon|neon_pmull] "
                          "[--pin auto|intra|xccd] [--with-v12 0|1] [--stage-prof] [--csv] [--header] [--gate]\n",
                          argv[0]);
             return 1;

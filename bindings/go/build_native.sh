@@ -180,6 +180,12 @@ supports_arm64_pmull() {
     if "$CXX" "${COMMON_FLAGS[@]}" -x c++ ${@+"$@"} -c -o "$probe_obj" - >/dev/null 2>"$err_log" << 'EOF'
 #include <arm_neon.h>
 #include <cstdint>
+#if defined(WH3_PROBE_SHA3)
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_ATOMICS)
+#error Unexpected SVE or LSE
+#endif
+uint8x16_t wh3_sha3_probe(uint8x16_t a) { return veor3q_u8(a,a,a); }
+#endif
 uint64_t wh3_pmull_probe(uint64_t a, uint64_t b) noexcept {
     poly64x2_t v = vdupq_n_p64(static_cast<poly64_t>(a));
     poly128_t p = vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b));
@@ -284,11 +290,14 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
         if supports_flags ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag" && supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$pm_flag"; then
             CORE_DEFS+=(-DWH3_COMPILED_NEON_PMULL=1)
             LEAF_JOBS+=("neon_pmull|kernels/wh3_kernels_neon_pmull.cpp|$pm_flag")
-            sha3_flag=-march=armv8-a+simd+aes+sha3+nosve+nolse
-            if supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$sha3_flag"; then
-                CORE_DEFS+=(-DWH3_COMPILED_NEON_SHA3=1)
-                LEAF_JOBS+=("neon_sha3|kernels/wh3_kernels_neon_sha3.cpp|$sha3_flag")
-            fi
+            for sha3_flag in -march=armv8-a+simd+aes+sha3+nosve+nolse \
+                             -march=armv8-a+simd+aes+sha3; do
+                if supports_arm64_pmull ${PMULL_BASE[@]+"${PMULL_BASE[@]}"} "$sha3_flag" -DWH3_PROBE_SHA3; then
+                    CORE_DEFS+=(-DWH3_COMPILED_NEON_SHA3=1)
+                    LEAF_JOBS+=("neon_sha3|kernels/wh3_kernels_neon_sha3.cpp|$sha3_flag")
+                    break
+                fi
+            done
             break
         fi
     done

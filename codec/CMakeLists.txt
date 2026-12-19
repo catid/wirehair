@@ -305,7 +305,7 @@ if (BUILD_TESTS)
             PROPERTIES LABELS "scheduled;v2" TIMEOUT 600 RUN_SERIAL TRUE)
     endif()
 
-    if(UNIX AND NOT _wirehair_v2_sanitized)
+    if(UNIX AND NOT APPLE AND NOT _wirehair_v2_sanitized)
         add_test(
             NAME wirehair_v2_precode_oom_test
             COMMAND bash -c
