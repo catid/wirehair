@@ -226,6 +226,26 @@ static bool TestOperation(Operation operation)
     return true;
 }
 
+static bool TestUnalignedSwap()
+{
+    for (int bytes : {1, 15, 16, 17, 63, 64, 65, 127, 128, 255}) {
+        for (unsigned offset = 0; offset < 16; ++offset) {
+            AlignedBuffer x(bytes, offset, 7), y(bytes, 15 - offset, 13);
+            auto a = x.Storage;
+            auto b = y.Storage;
+            std::swap_ranges(a.data() + (x.Data - x.Storage.data()),
+                             a.data() + (x.Data - x.Storage.data()) + bytes,
+                             b.data() + (y.Data - y.Storage.data()));
+            gf256_memswap(x.Data, y.Data, bytes);
+            if (x.Storage != a || y.Storage != b) {
+                std::fprintf(stderr, "swap mismatch at bytes=%d offset=%u\n", bytes, offset);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool TestMultiDestination()
 {
     static const unsigned kLengths[] = {
@@ -753,7 +773,8 @@ int main(int argc, char** argv)
         "Active x86 kernels: SSSE3=%d AVX2=%d GFNI=%d AVX512=%d\n",
         active.SSSE3, active.AVX2, active.GFNI, active.AVX512);
 
-    if (!TestOperation(Operation::Multiply) ||
+    if (!TestUnalignedSwap() ||
+        !TestOperation(Operation::Multiply) ||
         !TestOperation(Operation::Divide) ||
         !TestMultiSource() ||
         !TestScaledMultiSource())

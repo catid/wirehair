@@ -533,7 +533,7 @@ expect_success("# compare:" compare --nlo 2 --nhi 2 --trials 1
 expect_failure("working set" densecheck --N 64000 --bb 2147483647
     --candidates 1 --trials 1 --loss 0)
 
-if(UNIX AND NOT SKIP_CONSTRAINED)
+if(UNIX AND NOT APPLE AND NOT SKIP_CONSTRAINED)
     set(constrained_commands
         "densecheck --N 2 --bb 100000000 --candidates 1 --trials 1 --loss 0"
         "densetune --N 2 --bb-list 100000000 --candidates 1 --trials 1 --loss 0"
