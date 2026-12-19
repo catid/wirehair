@@ -72,6 +72,41 @@ foreach(config IN ITEMS Debug Release RelWithDebInfo AuditConfig)
     endif()
 endforeach()
 
+# Static library PIC policy (WIREHAIR_STATIC_PIC=ON vs OFF) must control -fPIC on V3 objects.
+set(pic_on_dir "${TEST_ROOT}/pic-on")
+run_checked(pic_on_configure_output "PIC-on configure"
+    "${CMAKE_COMMAND}" -S "${PROJECT_SOURCE_DIR}" -B "${pic_on_dir}"
+    ${generator_args} ${compiler_args}
+    "-DCMAKE_BUILD_TYPE=${TEST_CONFIG}"
+    -DBUILD_SHARED_LIBS=OFF
+    -DWIREHAIR_STATIC_PIC=ON
+    -DBUILD_TESTS=OFF
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+run_checked(pic_on_build_output "PIC-on build"
+    "${CMAKE_COMMAND}" --build "${pic_on_dir}"
+    --config "${TEST_CONFIG}" --target wirehair --parallel 2)
+file(READ "${pic_on_dir}/compile_commands.json" pic_on_commands)
+if(TEST_PIC_FLAG_REQUIRED)
+    require_match("${pic_on_commands}" "-fPIC" "default static PIC policy")
+endif()
+
+set(pic_off_dir "${TEST_ROOT}/pic-off")
+run_checked(pic_off_configure_output "PIC-off configure"
+    "${CMAKE_COMMAND}" -S "${PROJECT_SOURCE_DIR}" -B "${pic_off_dir}"
+    ${generator_args} ${compiler_args}
+    "-DCMAKE_BUILD_TYPE=${TEST_CONFIG}"
+    -DBUILD_SHARED_LIBS=OFF
+    -DWIREHAIR_STATIC_PIC=OFF
+    -DBUILD_TESTS=OFF
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+run_checked(pic_off_build_output "PIC-off build"
+    "${CMAKE_COMMAND}" --build "${pic_off_dir}"
+    --config "${TEST_CONFIG}" --target wirehair --parallel 2)
+file(READ "${pic_off_dir}/compile_commands.json" pic_off_commands)
+if(TEST_PIC_FLAG_REQUIRED AND pic_off_commands MATCHES "-fPIC")
+    message(FATAL_ERROR "WIREHAIR_STATIC_PIC=OFF still compiled with -fPIC")
+endif()
+
 # Dual static + shared install (WIREHAIR_BUILD_BOTH=ON) must compile wh3_c_api.cpp once on Unix.
 set(both_dir "${TEST_ROOT}/both")
 set(both_prefix "${TEST_ROOT}/both-prefix")

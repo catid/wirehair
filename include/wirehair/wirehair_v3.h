@@ -32,9 +32,8 @@
 /*
     Wirehair V3.0 Public Strict-C99 Arena-Allocated Codec API (WIREHAIR_3.0)
 
-    Coexists side-by-side with <wirehair/wirehair.h> (WIREHAIR_VERSION == 2,
-    WIREHAIR_2.0 ABI).  Every hot path executes strictly inside a caller-owned
-    64-byte-aligned arena with zero dynamic heap allocations (hot_alloc == 0).
+    Every hot path executes strictly inside a caller-owned 64-byte-aligned
+    arena with zero dynamic heap allocations (hot_alloc == 0).
 
     Unified Pure-Binary + 32/48-Row GF(2^64) Matrix-Pencil Architecture (K = 2 .. 262,144):
       - Zero GF(2^8) / GF(2^16) / GF(2^32) tables or Cauchy matrices anywhere.

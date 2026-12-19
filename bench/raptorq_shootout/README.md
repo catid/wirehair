@@ -10,7 +10,7 @@ Self-contained, apples-to-apples single-thread (`1T`) shootout comparing **Wireh
 
 ## Fair End-to-End Methodology
 
-All three codecs share identical deterministic payloads (`SplitMix64`), identical erasure masks (`10%`, `50%`, `99%` systematic loss), identical `Instant` timing, and **100% byte-for-byte verification** on every timed encode and decode repetition:
+All three codecs share identical deterministic payloads (`SplitMix64`), identical erasure masks (`10%`, `50%`, `99%` systematic loss), identical `Instant` timing, and strict output verification (every decoded message is checked byte-for-byte against the original message, timed cold encoding checks final-chunk packet digests against reference data, and standalone batch emission checks every emitted repair packet):
 
 1. **Full End-to-End Cold Encode (`cold_enc_gbs`, `GB/s`, `1e9 B/s`):**
    - Fresh encoder initialization + full symbolic/algebraic solve + emitting all `n_rep = max(1, floor(K * loss_pct / 100))` repair symbols.
@@ -24,7 +24,7 @@ All three codecs share identical deterministic payloads (`SplitMix64`), identica
 
 ## RFC 6330 Protocol Ceiling Transparency
 
-- **Symbol size `S`:** RFC 6330 Section 3.3.3 encodes `T` (symbol size) as a 16-bit integer (`T <= 65,535`), so `cberner/raptorq` cannot encode `S = 65,536 B`. The matrix therefore benchmarks:
+- **Symbol size `S`:** RFC 6330 Section 3.3.2 encodes `T` (symbol size) as a 16-bit integer (`T <= 65,535`), so `cberner/raptorq` cannot encode `S = 65,536 B`. The matrix therefore benchmarks:
   - `S = 1,408 B` (UDP MTU — all 3 codecs)
   - `S = 65,472 B` (maximum 64-byte-aligned RFC 6330 `u16` payload, `99.90%` of 64 KiB — all 3 codecs matched byte-for-byte)
   - `S = 65,536 B` (exact 64 KiB bulk — `wirehair_v3` & `nanorq_c`; `raptorq_rust` emits `UNSUPPORTED_RFC6330_U16_T`)

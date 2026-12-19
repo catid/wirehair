@@ -481,7 +481,7 @@ def run_macos_arm64(args):
     build_targets(
         args.build_dir, args.jobs,
         ("wirehair", "wh3_c_consumer"))
-    run_ctest(args.build_dir, r"^portability_roundtrip_test$")
+    run_ctest(args.build_dir, r"^wh3_c_consumer$")
     install_and_consume(
         args.build_dir, args.install_dir, args.jobs, cc, cxx,
         runtime_key="DYLD_LIBRARY_PATH")

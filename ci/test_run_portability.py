@@ -3,7 +3,9 @@
 
 from pathlib import Path
 import tempfile
+import re
 import unittest
+from unittest import mock
 
 try:
     from . import run_portability
@@ -132,6 +134,28 @@ class PortabilityRunnerTests(unittest.TestCase):
         self.assertIn("runs-on: macos-15", scheduled)
         self.assertIn("/Applications/Xcode_16.4.app", scheduled)
 
+
+    def test_macos_arm64_lane_ctest_selector_matches_built_target(self):
+        args = run_portability.parse_args([
+            "macos-arm64",
+            "--build-dir", "build/test-macos",
+            "--install-dir", "build/install-macos",
+            "--jobs", "2",
+        ])
+        with mock.patch.object(run_portability, "assert_host"), \
+                mock.patch.object(run_portability, "require_executable", return_value="/usr/bin/tool"), \
+                mock.patch.object(run_portability, "capture", return_value="Xcode 16.4\nBuild version 16F6\n"), \
+                mock.patch.object(run_portability, "compiler_macros", return_value={"__aarch64__": "1", "__ARM_NEON": "1"}), \
+                mock.patch.object(run_portability, "run"), \
+                mock.patch.object(run_portability, "build_targets") as mock_build, \
+                mock.patch.object(run_portability, "run_ctest") as mock_ctest, \
+                mock.patch.object(run_portability, "install_and_consume"), \
+                mock.patch.object(run_portability, "validate_macho_library"):
+            run_portability.run_macos_arm64(args)
+        built_targets = mock_build.call_args[0][2]
+        ctest_regex = mock_ctest.call_args[0][1]
+        self.assertIn("wh3_c_consumer", built_targets)
+        self.assertTrue(any(re.search(ctest_regex, tgt) for tgt in built_targets if tgt != "wirehair"))
 
 if __name__ == "__main__":
     unittest.main()
