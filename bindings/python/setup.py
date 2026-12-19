@@ -310,13 +310,22 @@ class WirehairV3BuildExt(build_ext):
                             [pmull_march],
                         )
                     )
-                    sha3_march = "-march=armv8-a+simd+aes+sha3+nosve+nolse"
-                    if compiles_snippet(cxx, [*mcpu_only, sha3_march], pmull_probe):
-                        core_defs.append("-DWH3_COMPILED_NEON_SHA3=1")
-                        leaf_specs.append((
-                            "neon_sha3", v3_dir / "kernels/wh3_kernels_neon_sha3.cpp",
-                            [sha3_march],
-                        ))
+                    sha3_probe = pmull_probe + (
+                        "#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_ATOMICS)\n"
+                        "#error Unexpected SVE or LSE\n#endif\n"
+                        "uint8x16_t sha3(uint8x16_t a) { return veor3q_u8(a,a,a); }\n"
+                    )
+                    for sha3_march in (
+                        "-march=armv8-a+simd+aes+sha3+nosve+nolse",
+                        "-march=armv8-a+simd+aes+sha3",
+                    ):
+                        if compiles_snippet(cxx, [*mcpu_only, sha3_march], sha3_probe):
+                            core_defs.append("-DWH3_COMPILED_NEON_SHA3=1")
+                            leaf_specs.append((
+                                "neon_sha3", v3_dir / "kernels/wh3_kernels_neon_sha3.cpp",
+                                [sha3_march],
+                            ))
+                            break
                     break
 
         compile_jobs: list[tuple[list[str], Path]] = []

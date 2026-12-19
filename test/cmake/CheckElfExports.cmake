@@ -7,10 +7,15 @@ foreach(required IN ITEMS LIBRARY MANIFEST NM)
 endforeach()
 
 if(NOT EXISTS "${LIBRARY}")
-    message(FATAL_ERROR "ELF shared library does not exist: ${LIBRARY}")
+    message(FATAL_ERROR "Shared library does not exist: ${LIBRARY}")
 endif()
 if(NOT EXISTS "${MANIFEST}")
-    message(FATAL_ERROR "ELF export manifest does not exist: ${MANIFEST}")
+    message(FATAL_ERROR "Export manifest does not exist: ${MANIFEST}")
+endif()
+
+set(_wirehair_is_macho FALSE)
+if(LIBRARY MATCHES "\\.dylib(\\.[0-9]+)*$")
+    set(_wirehair_is_macho TRUE)
 endif()
 
 # Parse the deliberately small linker-map grammar strictly, supporting both a
@@ -122,6 +127,71 @@ endif()
 if(NOT has_wildcard)
     message(FATAL_ERROR
         "Export manifest must hide every unlisted symbol via 'local: *;'")
+endif()
+
+if(_wirehair_is_macho)
+    execute_process(
+        COMMAND "${NM}" -gU -P "${LIBRARY}"
+        RESULT_VARIABLE nm_result
+        OUTPUT_VARIABLE nm_output
+        ERROR_VARIABLE nm_error)
+    if(NOT nm_result EQUAL 0)
+        message(FATAL_ERROR
+            "nm failed for ${LIBRARY} (${nm_result})\n"
+            "stdout:\n${nm_output}\nstderr:\n${nm_error}")
+    endif()
+    set(expected_macho_exports "")
+    foreach(sym IN LISTS public_symbols)
+        list(APPEND expected_macho_exports "_${sym}")
+    endforeach()
+    string(REPLACE "\r\n" "\n" nm_normalized "${nm_output}")
+    string(REGEX MATCHALL "[^\n]+" nm_lines "${nm_normalized}")
+    set(actual_exports "")
+    foreach(raw_line IN LISTS nm_lines)
+        string(STRIP "${raw_line}" line)
+        if(line STREQUAL "")
+            continue()
+        endif()
+        if(NOT line MATCHES "^([^ \t]+)[ \t]+([A-Za-z])[ \t]+[0-9A-Fa-f]+([ \t]+[0-9A-Fa-f]+)?$")
+            message(FATAL_ERROR "Unrecognized Mach-O nm output line: '${raw_line}'")
+        endif()
+        set(sym_name "${CMAKE_MATCH_1}")
+        set(sym_type "${CMAKE_MATCH_2}")
+        if(NOT sym_type STREQUAL "T")
+            message(FATAL_ERROR
+                "Non-text public Mach-O export '${sym_name}' of type '${sym_type}' in ${LIBRARY}")
+        endif()
+        list(FIND actual_exports "${sym_name}" dup_idx)
+        if(NOT dup_idx EQUAL -1)
+            message(FATAL_ERROR "Duplicate Mach-O public export '${sym_name}' in ${LIBRARY}")
+        endif()
+        list(APPEND actual_exports "${sym_name}")
+    endforeach()
+    list(SORT expected_macho_exports)
+    list(SORT actual_exports)
+    if(NOT actual_exports STREQUAL expected_macho_exports)
+        set(missing "")
+        foreach(symbol IN LISTS expected_macho_exports)
+            if(NOT symbol IN_LIST actual_exports)
+                list(APPEND missing "${symbol}")
+            endif()
+        endforeach()
+        set(extra "")
+        foreach(symbol IN LISTS actual_exports)
+            if(NOT symbol IN_LIST expected_macho_exports)
+                list(APPEND extra "${symbol}")
+            endif()
+        endforeach()
+        message(FATAL_ERROR
+            "Mach-O dynamic export mismatch for ${LIBRARY}\n"
+            "Missing: ${missing}\nExtra: ${extra}\n"
+            "Complete nm output:\n${nm_output}")
+    endif()
+    list(LENGTH public_symbols public_symbol_count)
+    string(JOIN "+" abi_ver_plus ${abi_versions})
+    message(STATUS
+        "Verified ${public_symbol_count} public Mach-O symbols across ${abi_ver_plus}")
+    return()
 endif()
 
 execute_process(
