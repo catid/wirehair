@@ -5,7 +5,7 @@
 - **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`, `PGO=OFF`):** **`3.26×–4.41×`** faster cold encode and **`3.53×–4.62×`** faster full decode than `cberner/raptorq` (**`1.80×–2.41×`** / **`2.02×–2.59×`** vs. `nanorq`) across `K = 1,024–56,403` (winning every `K >= 64` encode & decode cell), using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
 - **Up to 2.9× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.73×` faster cold encode and `1.48×–2.87×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
 - **Multi-core & zero hot-path allocations:** Caller-owned 64-byte arenas (`hot_alloc = 0`) hit **`27.09 GB/s`** cold encode / **`19.36 GB/s`** full decode (`8T`, `65,536 B`) and **`12.95`** / **`10.11 GB/s`** (`8T`, `1,408 B`).
-- **Portable SIMD & 100% `WIREHAIR_2.0` ABI:** 7 SIMD backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`) + `Scalar` (`-fno-exceptions -fno-rtti`), preserving all `53` `WIREHAIR_2.0` exports alongside `24` `WIREHAIR_3.0` exports.
+- **Portable SIMD (x86-64 & ARM64) & 100% `WIREHAIR_2.0` ABI:** 7 SIMD backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL` with isolated runtime-gated `+sha3` `EOR3`, `ARMv8.0-A NEON`) + `Scalar` (`-fno-exceptions -fno-rtti`), preserving all `53` `WIREHAIR_2.0` exports alongside `24` `WIREHAIR_3.0` exports.
 
 ---
 
@@ -82,13 +82,30 @@ All 8 ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_
 
 ![Wirehair V3 Multi-ISA Speedup](docs/charts/wh3_isa_speedup.png)
 
+### ARM64 Performance (Linux Neoverse-V2 & Apple Silicon)
+
+Unified ARM64 optimization combines an isolated runtime-gated `FEAT_SHA3` (`EOR3`) kernel leaf (strictly gated on `PMULL` + `SHA3`, keeping baseline `ARMv8.0-A NEON` free of `PMULL64`, `EOR3`, SVE, and Q-register spills), `40`-op `BSL`/`SLI`/`SRI` bit-transposes, gather-gated sparse-pivot prefetch, paired wide-strip staging, 4-vector unaligned NEON `GF256`, and NEON `K = 6` `PMULL` (`50%` loss, `PGO=OFF`):
+
+| Platform | Workload (`50%` Loss) | Throughput | Speedup |
+| :--- | :--- | :---: | :---: |
+| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 1,024`, `1T` warm encode | **2.18 GB/s** | **`2.14×`** |
+| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 1,024`, `8T` / `24T` warm encode | **12.94 / 12.89 GB/s** | **`1.98×`** |
+| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 4,096`, `24T` warm encode | **29.51 GB/s** | **+27.6%** |
+| **Linux ARM64 (Neoverse-V2)** | `S = 65,536 B`, `K = 4,096` / `16,384`, `1T` decode | **1.44 / 1.18 GB/s** | **`2.35×` / `2.55×`** |
+| **Linux ARM64 (Neoverse-V2)** | `S = 65,536 B`, `K = 1,024`, `24T` encode / decode | **28.31 / 33.15 GB/s** | **+62.3% / +11.1%** |
+| **Apple Silicon (M5 Max)** | `S = 1,408 B`, `K = 1,024`, `1T` / `8T` warm encode | **3.94 / 16.06 GB/s** | **+85% / +86%** |
+| **Apple Silicon (M5 Max)** | `S = 65,536 B`, `K = 4,096` / `16,384`, `1T` decode | **3.04 / 3.08 GB/s** | **+105% / +108%** |
+
+*On Neoverse-V2, legacy `WH2` also gains `+11%–19%` encode/decode, 4-vector unaligned NEON `GF256` gains `+22%–24%` (`1.33×` on 12-destination fused ops), and `K = 6` NEON `PMULL` reaches `1.35×`.*
+
 ---
 
 ## What's New in Wirehair V3
 
 1. **Exact-Weight `6` / `5` Sparse + LDPC Peel, `32/48`-Row Pencil & Reusable `WirehairV3EncoderPlan`:** Keeps almost all payload work in binary XOR while solving only `32` or `48` dense rows over 64-bit lanes — eliminating byte-field tables, keeping 4-term leading-order exact-$`K`$ failure estimates strictly below $`10^{-6}`$ ($`2.20 \times 10^{-7}`$ observed across $`1.5 \times 10^8`$ Monte Carlo trials; `0 / 262,143` encoder `BadSeed` at `seed = 0`), and amortizing symbolic compilation via bitwise-immutable in-process $`K`$-only `WirehairV3EncoderPlan` handles shareable across threads (with sub-microsecond lazy-reduction Direct-Form $`W`$ emission for $`K \le 32`$).
 2. **4.1× Larger Blocks (`K = 262,144`) & Zero-Allocation Arenas:** Scales to `262,144` packets (`24` `WIREHAIR_3.0` C99 exports), runs 64-byte strips across caller thread pools (up to `63` workers), and decodes zero-copy directly into caller memory (`hot_alloc = 0`).
-3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 7 SIMD Backends (`8` ISAs):** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and `Scalar`.
+3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 7 SIMD Backends (`8` ISAs):** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL` (with isolated runtime-gated `+sha3` `EOR3`), `ARMv8.0-A NEON`, and `Scalar`.
+4. **Zero-Bloat Surplus Prevalidation (`checks_only`):** When receivers buffer surplus packets beyond $`K`$ (e.g., batched `recvmmsg()` socket drains), read-only prevalidation verifies all binary and heavy-pencil consistency checks across every strip and tail while skipping redundant full-payload reconstruction across all x86-64, ARM64, and scalar kernels (`+0 B` plan/arena/peak-frame growth, unchanged exact-$`K`$ path) — delivering **`1.11×–1.16×`** end-to-end decode speedup on batched `B = 4` (`10%` loss, `S = 1,408–8,192 B`; `1.09×–1.12×` at `1,500 B` Ethernet MTU) and **`1.27×`** end-to-end (**`1.31×–1.32×`** `try_decode`) at bulk `S = 65,536 B` (`K = 1,024`, `+1` surplus), with `0%` fault-rejection overhead.
 
 ---
 
