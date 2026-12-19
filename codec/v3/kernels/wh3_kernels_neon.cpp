@@ -2749,7 +2749,14 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
                               size_t count, uint32_t max_supp_deg, void* const* dst_ptrs,
                               uint8_t* dst_base, size_t dst_stride, size_t off, size_t strip_len) noexcept {
     const uint32_t deg       = max_supp_deg & 0xFFu;
-    const bool     stream_nt = (max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0u;
+    // For pointer-array emission on Neoverse V2, cached stores keep the
+    // alignment test and store hint out of the inner loop. Indexed decode
+    // still uses streaming stores for large outputs.
+    const bool stream_nt =
+#if defined(__linux__)
+        dst_ptrs == nullptr &&
+#endif
+        (max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0u;
     const bool     need_dmb  = stream_nt && ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT_NOFENCE) == 0u);
     auto finish_nt = [&]() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
