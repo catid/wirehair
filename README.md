@@ -1,127 +1,85 @@
-# <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle">&nbsp; Wirehair V3 — Fast, Rateless Erasure Coding in C/C++
+# <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle">&nbsp; Wirehair — Fast Packet Recovery Without Retransmissions
 
-**Wirehair V3 (`WIREHAIR_3.0`)** recovers lost packets without retransmitting specific blocks. Split any message into $`K`$ packets (`2 <= K <= 262,144`, unpadded `7 B <= S <= 64 MiB`), stream original packets plus freshly generated repairs across 32-bit IDs, and any receiver collecting $`K`$ distinct packets reconstructs the exact original bytes in arbitrary arrival order (`~99.99998%` empirical exact-$`K`$ recovery across `1.5e8` trials; any rare rank deficit or pencil singularity resolves cleanly with a few additional repairs, typically `+1..2` packets).
+**Wirehair** turns any file or message (`2` to `262,144` packets, `7 B` to `64 MiB` each) into an endless on-demand stream of interchangeable recovery packets. Receivers rebuild the exact original bytes as soon as they collect enough packets in any arrival order (`~99.99998%` on the exact original packet count, or typically `1–2` extra packets in the rare remainder) — with zero waiting for acknowledgments or retransmission round-trips.
 
-- **Beats RFC 6330 RaptorQ (`1T`, `1,408 B`, `50%` loss, `AVX-512+GFNI`, `PGO=OFF`):** **`3.26×–4.41×`** faster cold encode and **`3.53×–4.62×`** faster full decode than `cberner/raptorq` (**`1.80×–2.41×`** / **`2.02×–2.59×`** vs. `nanorq`) across `K = 1,024–56,403` (winning every `K >= 64` encode & decode cell), using **`1.08×–1.13×`** RAM vs. `4.13×–4.28×` / `2.73×–2.77×`.
-- **Up to 2.9× faster than Wirehair V2 & 4.1× larger blocks:** `1.75×–2.73×` faster cold encode and `1.48×–2.87×` faster full decode vs. V2 (`K = 64–60,000`), scaling to **`K = 262,144`** (`4.65×` RFC 6330 `K_max = 56,403`).
-- **Multi-core & zero hot-path allocations:** Caller-owned 64-byte arenas (`hot_alloc = 0`) hit **`27.09 GB/s`** cold encode / **`19.36 GB/s`** full decode (`8T`, `65,536 B`) and **`12.95`** / **`10.11 GB/s`** (`8T`, `1,408 B`).
-- **Portable SIMD (x86-64 & ARM64) & 100% `WIREHAIR_2.0` ABI:** 7 SIMD backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL` with isolated runtime-gated `+sha3` `EOR3`, `ARMv8.0-A NEON`) + `Scalar` (`-fno-exceptions -fno-rtti`), preserving all `53` `WIREHAIR_2.0` exports alongside `24` `WIREHAIR_3.0` exports.
+---
+
+## Where It's Useful
+
+Every comparison below comes from verified end-to-end benchmarks ([**BENCHMARKS.md**](BENCHMARKS.md)) using four plain-English metrics:
+- **Encode / Decode Speed (`GB/s`):** How fast one CPU core (`10^9 B/s`) creates recovery packets or rebuilds lost data (higher is better).
+- **Packet Overhead (`%` / extra packets):** How many extra packets beyond the original packet count `K` a receiver needs to finish (`0` extra packets = `0%` overhead).
+- **Working Memory (`×` message size):** Live RAM used per active transfer relative to the message itself (`1.00×` = message buffer only; lower lets a server or client hold more transfers at once).
+- **Zero-RTT Window Size (`K`):** How many packets fit in one transfer window that recovers in a single forward pass without waiting for sender ACKs.
+
+### 1. Game Patches, Live Multicast & Fleet Updates
+When one server pushes an update to `10,000` players or edge nodes over Wi-Fi or WAN multicast, every receiver drops *different* packets. Retransmitting individual missing chunks triggers an ACK storm; streaming interchangeable Wirehair packets lets every receiver finish as soon as it catches any `K` packets.
+- **Closest well-known codec:** **RFC 6330 RaptorQ** ([`cberner/raptorq`](https://github.com/cberner/raptorq) in Rust, [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq) in C) — the IETF broadcast/multicast standard.
+- **Verified Wirehair V3 advantage (`1` core, `1,408 B` UDP packets, `50%` packet loss, `K = 1,024–56,403`):** **3.26×–4.41× faster encode** and **3.53×–4.62× faster decode** than `cberner/raptorq` (**1.80×–2.41×** / **2.02×–2.59×** faster than `nanorq`), peaking at **5.47 GB/s** encode (`264 µs` for `1.44 MB`) and **5.34 GB/s** decode (`270 µs`), while cutting live decoder RAM to **1.08×–1.13×** of the message size (vs. **2.73×–2.77×** for `nanorq` and **4.13×–4.28×** for `cberner/raptorq`) with **`0` extra packets (`100.00%` exact-`K` recovery)** across all `60` shootout cells.
+
+### 2. Satellite, Drone, Maritime & High-Latency UDP Links
+On a `600 ms` geostationary hop, radio telemetry link, or lossy cross-ocean tunnel, waiting for retransmission round-trips stalls throughput, and loss spikes are impossible to predict ahead of time.
+- **Closest well-known codec:** **Fixed-Rate Byte-Field Reed-Solomon (e.g., `GF(256)` RS / Intel ISA-L)** — traditional fixed-parity block coding.
+- **Verified Wirehair V3 advantage:** Standard byte-field Reed-Solomon caps a single block at `<= 255` data packets (`data + parity <= 255–256` over `GF(256)`) and locks in a fixed parity budget up front — if link loss spikes above that budget, the block fails. Wirehair V3 protects up to **`262,144` packets in a single window** (`> 1,000×` a byte-field RS block and **`4.65×`** RFC 6330 RaptorQ's `56,403`-packet ceiling), generates new packets on demand across `32`-bit IDs, and holds **3.38–4.62 GB/s** single-core decode (`K = 256–4,096`, `1,408 B`) even under **`99%` packet loss** (retaining **85.5%–100.0%** of `10%`-loss speed across `K = 64–262,144`).
+
+### 3. Cloud Object Striping, AI Checkpoints & Straggler-Free Storage
+Distributing multi-hundred-megabyte container layers, ML weight shards, or database snapshots across busy nodes often stalls on the slowest storage server or congested rack link. Writing or requesting slightly more Wirehair chunks than `K` lets readers finish from whichever `K` chunks arrive first.
+- **Closest well-known codec:** **RFC 6330 RaptorQ (`64 KiB` bulk symbols)**.
+- **Verified Wirehair V3 advantage:** RFC 6330 limits chunk size to `65,535 B` (`16`-bit symbol length). Wirehair V3 handles exact unpadded chunks up to **`64 MiB`** (`67,108,864 B`), beats `cberner/raptorq` at max-aligned `65,472 B` (`K = 64–56,403`, `50%` loss) by **1.63×–3.51×** encode and **1.99×–4.05×** decode (**1.04×–2.31×** / **1.54×–2.66×** vs. `nanorq`) at just **1.00×–1.04×** decoder RAM for `K >= 1,024` (vs. **2.03×–2.09×** / **3.02×–3.08×**), and scales across `8` CPU threads (`65,536 B` chunks, `K = 64`, `50%` loss) to **27.09 GB/s** cold encode and **19.36 GB/s** full decode.
+
+### 4. Multi-Path Wi-Fi + Cellular Bonding & Mesh Delivery
+When an app bonds Wi-Fi, 5G, and Ethernet simultaneously, splitting traffic cleanly without head-of-line blocking is tricky. With Wirehair, each interface simply streams distinct packet IDs with zero per-packet coordination, and the receiver reconstructs the message the moment the combined count reaches `K`.
+- **Closest well-known codec:** **Wirehair V2 (`WIREHAIR_2.0`)** — widely deployed in open-source UDP transports.
+- **Verified Wirehair V3 advantage (`1` core, `1,408 B`, `50%` loss, `K = 64–60,000`):** **1.75×–2.73× faster cold encode** and **1.48×–2.87× faster full decode** than Wirehair V2 (up to **2.99×** / **4.08×** on `65,536 B` chunks), **`4.1×` larger block count** (`262,144` vs. `64,000`), and **`0` hot-path heap allocations** — while keeping the complete Wirehair V2 C API in the same library.
+
+### 5. One-Way Broadcasts, Air-Gapped QR Loops & Data Diodes
+For screen-to-camera animated QR transfers, stadium/IOT broadcasts, or hardware data diodes where receivers have **no return channel** and join mid-stream, every packet must help every listener equally.
+- **Closest well-known codec:** **Carousel file repetition or RFC 6330 RaptorQ**.
+- **Verified Wirehair V3 advantage:** Carousel loops waste bandwidth resending chunks a receiver already has, while Wirehair makes every fresh packet useful until completion — streaming pre-prepared repair batches at **28.07–39.13 GB/s** on a single core (`K = 64–4,096`, `1,408 B`, `50%` loss) and up to **177.57 GB/s** across `8` threads (`K = 4,096`).
 
 ---
 
 ## Wirehair V3 vs. RFC 6330 RaptorQ
 
-Pinned `1T` shootout on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI` verified on all 3 codecs, `50%` loss, strictly one-shot **Cold Encode** & **Full End-to-End Decode**, byte-exact verified; `results/wh3_vs_raptorq_9980x.csv`):
-
-| $`K`$ | Wirehair V3 (Enc / Dec) | `nanorq` (Enc / Dec) | `cberner/raptorq` (Enc / Dec) | RAM (V3 / nrq / rq) |
-| :---: | :---: | :---: | :---: | :---: |
-| `64` | **4.14 / 3.44 GB/s** | 3.46 / 3.37 GB/s | 1.68 / 1.71 GB/s | **1.89×** / 3.34× / 5.08× |
-| `256` | **5.12 / 4.83 GB/s** | 3.61 / 3.41 GB/s | 1.55 / 1.52 GB/s | **1.32×** / 2.89× / 4.42× |
-| `1,024` | **5.47 / 5.34 GB/s** | 2.51 / 2.26 GB/s | 1.29 / 1.24 GB/s | **1.13×** / 2.77× / 4.28× |
-| `4,096` | **4.39 / 4.39 GB/s** | 2.11 / 2.17 GB/s | 1.21 / 1.24 GB/s | **1.09×** / 2.73× / 4.15× |
-| `16,384` | **2.50 / 2.77 GB/s** | 1.39 / 1.27 GB/s | 0.77 / 0.69 GB/s | **1.08×** / 2.73× / 4.13× |
-| `56,403` | **1.70 / 1.73 GB/s** | 0.71 / 0.67 GB/s | 0.39 / 0.37 GB/s | **1.08×** / 2.74× / 4.19× |
-| `262,144` | **1.07 / 1.08 GB/s** | — | — | **1.09×** / — / — |
-
-*`S = 1,408 B`, `PGO=OFF` (`—` exceeds RFC 6330 `K_max = 56,403`). At bulk `S = 65,472 B` (max 64B-aligned `u16` size for `cberner/raptorq`, `K = 64–56,403`, `50%` loss), Wirehair V3 runs **`2.12–5.13 GB/s`** enc / **`2.55–6.71 GB/s`** dec (`1.63×–3.51×` / `1.99×–4.05×` vs. `cberner/raptorq`, `1.04×–2.31×` / `1.54×–2.66×` vs. `nanorq`) at **`1.00×–1.52×`** RAM (`1.00×–1.04×` at `K >= 1,024`) vs. `3.02×–3.45×` / `2.03×–2.46×`, with `100.00%` `K+0` recovery across all `60` V3 cells (`0` hot allocs).*
-
 ![Wirehair V3 vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
----
-
-## Wirehair V3 vs. V2/V1 & Multi-Thread Scaling
-
-Measured with `Wh3Bench` on the same **9980X** (`AVX-512+GFNI`, `50%` loss, strictly **Cold Encode** & **Full Decode**; `results/wh3_final_release_9980x.csv`):
-
-### Single-Thread Throughput (`S = 1,408 B`, `50%` Loss)
-
-| $`K`$ | Size | V3 Enc / Dec (GB/s) | V2 Enc / Dec (GB/s) | V1 Enc / Dec (GB/s) | V3 vs V2 |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `64` | `90 KB` | **3.84 / 3.12** | 2.14 / 2.11 | 3.38 / 1.50 | **1.79× / 1.48×** |
-| `256` | `360 KB` | **5.35 / 5.25** | 1.96 / 1.83 | 3.84 / 1.54 | **2.73× / 2.87×** |
-| `1,024` | `1.4 MB` | **4.89 / 4.78** | 2.13 / 1.92 | 2.62 / 1.32 | **2.30× / 2.49×** |
-| `4,096` | `5.8 MB` | **3.94 / 3.82** | 1.73 / 1.75 | 2.15 / 1.15 | **2.28× / 2.18×** |
-| `16,384` | `23.1 MB` | **2.43 / 2.14** | 1.39 / 1.08 | 1.20 / 0.73 | **1.75× / 1.99×** |
-| `60,000` | `84.5 MB` | **1.60 / 1.60** | 0.78 / 0.61 | 0.62 / 0.42 | **2.05× / 2.63×** |
-| `65,536` | `92.3 MB` | **1.58 / 1.55** | — | — | — |
-| `262,144` | `369 MB` | **1.02 / 1.08** | — | — | — |
-
-![Wirehair V3 1T Cold Encode and Full Decode vs V2 and V1](docs/charts/wh3_1t_vs_v1_v2.png)
-
-### Multi-Thread Scaling (`8T` / `63T`, `50%` Loss)
-
-| Workload | $`K`$ | Threads | Cold Encode | Full Decode | RAM |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| MTU (`1,408 B`) | `1,024` | `8T` | **12.95 GB/s** | **10.11 GB/s** | `1.55×` |
-| MTU (`1,408 B`) | `4,096` | `8T` | 9.58 GB/s | 6.43 GB/s | `1.48×` |
-| MTU (`1,408 B`) | `16,384` | `63T` | 7.20 GB/s | 4.28 GB/s | `2.18×` |
-| MTU (`1,408 B`) | `60,000` | `63T` | 5.30 GB/s | 3.53 GB/s | `2.16×` |
-| MTU (`1,408 B`) | `262,144` | `63T` | 3.27 GB/s | 2.42 GB/s | `1.60×` |
-| Bulk (`65,536 B`) | `64` | `8T` | **27.09 GB/s** | **19.36 GB/s** | `1.66×` |
-| Bulk (`65,536 B`) | `1,024` | `8T` | 11.71 GB/s | 10.94 GB/s | **`1.07×`** |
-| Bulk (`65,536 B`) | `16,384` | `8T` | 11.67 GB/s | 8.31 GB/s | **`1.01×`** |
-
-![Wirehair V3 Multi-Thread Scaling](docs/charts/wh3_mt_scaling.png)
-
-### Loss-Rate Stability (`10%`–`99%`) & Multi-ISA Dispatch
-
-At `1T` `S = 1,408 B`, `99%`-loss full decode retains **`85.5%–100.0%`** of `10%`-loss speed (`70.0%–87.8%` at `65,536 B`), while `1T` zero-copy arena overhead (`32` extra slots) stays at **`8.5%–9.5%`** for all `K >= 4,096` (`0.4%–3.7%` for `65,536 B` at `K = 1,024–16,384`).
-
-![Wirehair V3 Full Decode Loss Stability and Zero-Copy RAM Overhead](docs/charts/wh3_loss_and_ram.png)
-
-All 8 ISA backends emit **bit-exact identical packets** (`results/wh3_final_isa_9980x.csv`, `K = 4,096`, `1,408 B`, `50%` loss, `1T`; plus `ARMv8.0-A NEON` and runtime-gated `+crypto` `NEON_PMULL` on ARM64):
-
-| Runtime ISA | Cold Encode | Full Decode |
-| :--- | :---: | :---: |
-| `Scalar` (C++20) | 1.03 GB/s (`1.0×`) | 1.01 GB/s (`1.0×`) |
-| `SSSE3` | 2.23 GB/s (`2.2×`) | 2.12 GB/s (`2.1×`) |
-| `AVX2` | 3.21 GB/s (`3.1×`) | 3.00 GB/s (`3.0×`) |
-| `AVX2+GFNI` | 3.47 GB/s (`3.4×`) | 3.29 GB/s (`3.3×`) |
-| `AVX-512` | 3.64 GB/s (`3.5×`) | 3.55 GB/s (`3.5×`) |
-| **`AVX-512+GFNI`** | **3.84 GB/s (`3.7×`)** | **3.80 GB/s (`3.7×`)** |
-
-![Wirehair V3 Multi-ISA Speedup](docs/charts/wh3_isa_speedup.png)
-
-### ARM64 Performance (Linux Neoverse-V2 & Apple Silicon)
-
-Unified ARM64 optimization combines an isolated runtime-gated `FEAT_SHA3` (`EOR3`) kernel leaf (strictly gated on `PMULL` + `SHA3`, keeping baseline `ARMv8.0-A NEON` free of `PMULL64`, `EOR3`, SVE, and Q-register spills), `40`-op `BSL`/`SLI`/`SRI` bit-transposes, gather-gated sparse-pivot prefetch, paired wide-strip staging, 4-vector unaligned NEON `GF256`, and NEON `K = 6` `PMULL` (`50%` loss, `PGO=OFF`):
-
-| Platform | Workload (`50%` Loss) | Throughput | Speedup |
-| :--- | :--- | :---: | :---: |
-| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 1,024`, `1T` warm encode | **2.18 GB/s** | **`2.14×`** |
-| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 1,024`, `8T` / `24T` warm encode | **12.94 / 12.89 GB/s** | **`1.98×`** |
-| **Linux ARM64 (Neoverse-V2)** | `S = 1,408 B`, `K = 4,096`, `24T` warm encode | **29.51 GB/s** | **+27.6%** |
-| **Linux ARM64 (Neoverse-V2)** | `S = 65,536 B`, `K = 4,096` / `16,384`, `1T` decode | **1.44 / 1.18 GB/s** | **`2.35×` / `2.55×`** |
-| **Linux ARM64 (Neoverse-V2)** | `S = 65,536 B`, `K = 1,024`, `24T` encode / decode | **28.31 / 33.15 GB/s** | **+62.3% / +11.1%** |
-| **Apple Silicon (M5 Max)** | `S = 1,408 B`, `K = 1,024`, `1T` / `8T` warm encode | **3.94 / 16.06 GB/s** | **+85% / +86%** |
-| **Apple Silicon (M5 Max)** | `S = 65,536 B`, `K = 4,096` / `16,384`, `1T` decode | **3.04 / 3.08 GB/s** | **+105% / +108%** |
-
-*On Neoverse-V2, legacy `WH2` also gains `+11%–19%` encode/decode, 4-vector unaligned NEON `GF256` gains `+22%–24%` (`1.33×` on 12-destination fused ops), and `K = 6` NEON `PMULL` reaches `1.35×`.*
+On a single pinned CPU core (`1,408 B` UDP packets, `50%` packet loss, AMD Ryzen Threadripper 9980X with `AVX-512+GFNI` verified on all three codecs), Wirehair V3 reaches **5.47 GB/s** cold encode and **5.34 GB/s** full end-to-end decode — beating both `cberner/raptorq` and `nanorq` across every block size while scaling **`4.65×` beyond RFC 6330's `56,403`-packet ceiling** to `K = 262,144`. Live decoder memory stays at **1.08×–1.13×** of the message size for `K >= 1,024` (versus **2.73×–2.77×** for `nanorq` and **4.13×–4.28×** for `cberner/raptorq`); see **[BENCHMARKS.md](BENCHMARKS.md)** for full x86-64, ARM64 (Apple M5 Max & Linux Neoverse-V2), and multi-core benchmark tables.
 
 ---
 
-## What's New in Wirehair V3
+## How It Works
 
-1. **Exact-Weight `6` / `5` Sparse + LDPC Peel, `32/48`-Row Pencil & Reusable `WirehairV3EncoderPlan`:** Keeps almost all payload work in binary XOR while solving only `32` or `48` dense rows over 64-bit lanes — eliminating byte-field tables, keeping 4-term leading-order exact-$`K`$ failure estimates strictly below $`10^{-6}`$ ($`2.20 \times 10^{-7}`$ observed across $`1.5 \times 10^8`$ Monte Carlo trials; `0 / 262,143` encoder `BadSeed` at `seed = 0`), and amortizing symbolic compilation via bitwise-immutable in-process $`K`$-only `WirehairV3EncoderPlan` handles shareable across threads (with sub-microsecond lazy-reduction Direct-Form $`W`$ emission for $`K \le 32`$).
-2. **4.1× Larger Blocks (`K = 262,144`) & Zero-Allocation Arenas:** Scales to `262,144` packets (`24` `WIREHAIR_3.0` C99 exports), runs 64-byte strips across caller thread pools (up to `63` workers), and decodes zero-copy directly into caller memory (`hot_alloc = 0`).
-3. **Unpadded Wire Sizes (`7 B .. 64 MiB`) & 7 SIMD Backends (`8` ISAs):** Sends exact packet lengths with zero padding across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL` (with isolated runtime-gated `+sha3` `EOR3`), `ARMv8.0-A NEON`, and `Scalar`.
-4. **Zero-Bloat Surplus Prevalidation (`checks_only`):** When receivers buffer surplus packets beyond $`K`$ (e.g., batched `recvmmsg()` socket drains), read-only prevalidation verifies all binary and heavy-pencil consistency checks across every strip and tail while skipping redundant full-payload reconstruction across all x86-64, ARM64, and scalar kernels (`+0 B` plan/arena/peak-frame growth, unchanged exact-$`K`$ path) — delivering **`1.11×–1.16×`** end-to-end decode speedup on batched `B = 4` (`10%` loss, `S = 1,408–8,192 B`; `1.09×–1.12×` at `1,500 B` Ethernet MTU) and **`1.27×`** end-to-end (**`1.31×–1.32×`** `try_decode`) at bulk `S = 65,536 B` (`K = 1,024`, `+1` surplus), with `0%` fault-rejection overhead.
+Fixed-rate codes like Reed-Solomon run heavy lookup-table math across every packet and force you to pick a loss ceiling up front. Classic fountain codes remove the fixed ceiling, but still fall back on byte-by-byte finite-field tables when equations tangle together. Wirehair takes a faster shortcut:
+
+- **Mix packets with plain XOR:** Each packet combines just `5` or `6` internal blocks chosen from a shared `32`-bit packet ID. Both sender and receiver derive the exact same recipe from the ID alone, so packets carry zero matrix headers.
+- **Unwind almost the whole message at memory speed:** Whenever an equation has only one unknown block left, Wirehair solves it with a plain XOR and substitutes it into neighboring equations. A lightweight binary check layer keeps that chain reaction rolling through nearly every packet.
+- **Save heavy math for the last `32` or `48` rows:** Only a tiny core of `32` or `48` stubborn equations ever needs finite-field algebra — whether the transfer has `100` packets or `262,144` packets. Solving that tiny sliver over `64`-bit CPU words delivers RaptorQ-class reliability (`~99.99998%` exact-count recovery across `150,000,000` trials) at near-`memcpy` speed.
+
+For exact equations, theorem proofs, and wire specifications, read the 5-minute overview in **[math.md](math.md)** or the full chapter derivations in **[math_details.md](math_details.md)**.
+
+---
+
+## Why Developers Pick It
+
+- **Patent-free BSD-3-Clause:** Clean, permissive open-source license ready for commercial games, apps, servers, and embedded devices.
+- **Fast out of the box on x86-64 & ARM64:** Automatic runtime CPU dispatch on Intel/AMD machines, Apple Silicon, and Linux ARM64 servers — producing bit-identical packets everywhere.
+- **Zero runtime allocations & zero wire padding:** Runs strictly inside caller-provided memory buffers (`0` hot-path heap allocations) and sends exact packet lengths (`7 B` to `64 MiB`).
+- **Drop-in Wirehair V2 compatibility:** Preserves the full `<wirehair/wirehair.h>` V2 C API alongside `<wirehair/wirehair_v3.h>` in one zero-dependency library.
+- **First-party language bindings:** Native C99 / C++20 library plus self-contained **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** bindings in [`bindings/`](bindings/).
 
 ---
 
 ## Quick Start
 
-Requires CMake 3.15+ and C++20 (`-DBUILD_SHARED_LIBS=ON` for shared libs). Link via `wirehair::wirehair` (CMake) or `$(pkg-config --cflags --libs wirehair)`:
+Build and run the test suite (requires CMake 3.15+ and a C++20 compiler; add `-DBUILD_SHARED_LIBS=ON` for a shared library):
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
-**Opt-in PGO (`WH_PGO_MODE=OFF` by default):** Configure `-DWH_PGO_MODE=GENERATE`, train across balanced `K` values including `Pc32` (`K >= 58,369`), then rebuild in the same build directory (required for GCC `.gcda` matching) with `-DWH_PGO_MODE=USE`. On `Clang 20` (`results/wh3_vs_raptorq_pgo_9980x.csv`, `1,408 B`, `50%` loss), balanced PGO reaches **`4.57 / 3.72 GB/s`** at `K = 64`, **`5.59 / 5.32 GB/s`** at `K = 256`, and **`5.63 / 5.58 GB/s`** at `K = 1,024`.
-
-### Minimal C99 / C++20 Example (`<wirehair/wirehair_v3.h>`)
-
-Pass 64-byte-aligned arenas and an `external_output_buf` of `>= K * block_bytes` bytes (re-encode updated buffers via `wirehair_v3_encoder_encode_block()`; supply `parallel_for` in `exec` for multi-threading):
+Minimal C99 / C++20 example (`<wirehair/wirehair_v3.h>`) recovering a `1 MB` message across `50%` packet loss:
 
 ```c
 #include <wirehair/wirehair_v3.h>
@@ -136,61 +94,42 @@ static void* alloc64(size_t n, void** raw) {
 }
 
 int main(void) {
-    const uint64_t msg_len = 1000000u; /* Partial final block = 320 B */
-    const uint32_t blk_len = 1408u;    /* Any 7 <= S <= 67,108,864 B */
-    const uint64_t out_len = ((msg_len - 1u) / blk_len + 1u) * (uint64_t)blk_len;
-    uint8_t* msg = (uint8_t*)malloc((size_t)msg_len);
-    uint8_t* out = (uint8_t*)malloc((size_t)out_len);
+    const uint64_t msg_len = 1000000u; /* 711 packets (final packet = 320 B, unpadded) */
+    const uint32_t pkt_len = 1408u;    /* Any block size from 7 B to 64 MiB */
+    uint8_t *msg = (uint8_t*)malloc((size_t)msg_len), *out = (uint8_t*)malloc((size_t)msg_len);
+    uint8_t pkt[1408];
     void *eraw = NULL, *draw = NULL, *ea = NULL, *da = NULL;
-    WirehairV3Encoder* enc = NULL;
-    WirehairV3Decoder* dec = NULL;
     WirehairV3Descriptor desc;
     WirehairV3Requirements er, dr;
-    WirehairV3EncoderOptions eo;
-    WirehairV3DecoderOptions dop;
-    WirehairV3Result r = WirehairV3_Success;
-    uint8_t pkt[1408];
-    uint32_t plen = 0u, id = 0u;
-    uint64_t rlen = 0u;
+    WirehairV3Encoder* enc = NULL;
+    WirehairV3Decoder* dec = NULL;
+    WirehairV3Result r = WirehairV3_InvalidInput;
+    uint32_t nbytes = 0u, id = 0u;
+    uint64_t recovered = 0u;
     int rc = 1;
 
     if (!msg || !out) goto done;
     for (size_t i = 0; i < (size_t)msg_len; ++i) msg[i] = (uint8_t)(i * 131u + 17u);
-    if ((r = wirehair_v3_descriptor_init(&desc, WIREHAIR_V3_PROFILE_DEFAULT,
-                                         msg_len, blk_len, 0x12345678u)) != WirehairV3_Success) goto done;
+    if ((r = wirehair_v3_descriptor_init(&desc, WIREHAIR_V3_PROFILE_DEFAULT, msg_len, pkt_len, 1u)) != WirehairV3_Success ||
+        (r = wirehair_v3_encoder_requirements(&desc, NULL, &er)) != WirehairV3_Success ||
+        (r = wirehair_v3_decoder_requirements(&desc, NULL, &dr)) != WirehairV3_Success) goto done;
+    if (!(ea = alloc64((size_t)er.arena_bytes, &eraw)) || !(da = alloc64((size_t)dr.arena_bytes, &draw))) goto done;
+    if ((r = wirehair_v3_encoder_init(&desc, msg, NULL, ea, (size_t)er.arena_bytes, &enc)) != WirehairV3_Success ||
+        (r = wirehair_v3_decoder_init(&desc, NULL, da, (size_t)dr.arena_bytes, &dec)) != WirehairV3_Success) goto done;
 
-    memset(&eo, 0, sizeof(eo));
-    eo.struct_bytes = (uint32_t)sizeof(eo);
-    eo.options_version = WIREHAIR_V3_API_VERSION;
-
-    memset(&dop, 0, sizeof(dop));
-    dop.struct_bytes = (uint32_t)sizeof(dop);
-    dop.options_version = WIREHAIR_V3_API_VERSION;
-    dop.max_extra_repairs = 16u;
-    dop.external_output_buf = out;
-    dop.external_output_bytes = out_len;
-
-    if ((r = wirehair_v3_encoder_requirements(&desc, &eo, &er)) != WirehairV3_Success) goto done;
-    if ((r = wirehair_v3_decoder_requirements(&desc, &dop, &dr)) != WirehairV3_Success) goto done;
-    ea = alloc64((size_t)er.arena_bytes, &eraw);
-    da = alloc64((size_t)dr.arena_bytes, &draw);
-    if (!ea || !da) goto done;
-    if ((r = wirehair_v3_encoder_init(&desc, msg, &eo, ea, (size_t)er.arena_bytes, &enc)) != WirehairV3_Success) goto done;
-    if ((r = wirehair_v3_decoder_init(&desc, &dop, da, (size_t)dr.arena_bytes, &dec)) != WirehairV3_Success) goto done;
-
-    for (id = 0u; id < UINT32_MAX; ++id) { /* Drop even systematic packets (50% loss) */
-        if (id < er.block_count && (id & 1u) == 0u) continue;
-        if ((r = wirehair_v3_encoder_emit_packet(enc, id, pkt, sizeof(pkt), &plen)) != WirehairV3_Success) goto done;
-        r = wirehair_v3_decoder_push_packet(dec, id, pkt, plen);
-        if (r == WirehairV3_Success) break;
+    for (id = 0u; id < UINT32_MAX; ++id) {
+        if (id < er.block_count && (id & 1u) == 0u) continue; /* Simulate 50% packet loss */
+        if ((r = wirehair_v3_encoder_emit_packet(enc, id, pkt, sizeof(pkt), &nbytes)) != WirehairV3_Success) goto done;
+        if ((r = wirehair_v3_decoder_push_packet(dec, id, pkt, nbytes)) == WirehairV3_Success) break;
         if (r != WirehairV3_NeedMore) goto done;
     }
-    if (r != WirehairV3_Success) goto done;
-    r = wirehair_v3_decoder_recover(dec, out, msg_len, &rlen);
-    if (r != WirehairV3_Success || rlen != msg_len || memcmp(msg, out, (size_t)msg_len) != 0) goto done;
-    printf("Recovered %llu bytes via %s\n", (unsigned long long)rlen,
-           wirehair_v3_active_isa_name(WirehairV3Isa_Auto));
-    rc = 0;
+    if (r == WirehairV3_Success &&
+        (r = wirehair_v3_decoder_recover(dec, out, msg_len, &recovered)) == WirehairV3_Success &&
+        recovered == msg_len && memcmp(msg, out, (size_t)msg_len) == 0) {
+        printf("Recovered %llu bytes via %s\n", (unsigned long long)recovered,
+               wirehair_v3_active_isa_name(WirehairV3Isa_Auto));
+        rc = 0;
+    }
 done:
     if (rc != 0) fprintf(stderr, "Wirehair V3 error: %s\n", wirehair_v3_result_string(r));
     free(eraw); free(draw); free(msg); free(out);
@@ -198,22 +137,27 @@ done:
 }
 ```
 
-Stage `recvfrom()` payloads zero-copy via `wirehair_v3_decoder_reserve_slot` / `_commit_slot` / `_try_decode`, or amortize small-$`K`$ encoding across arbitrary packet sizes with `wirehair_v3_plan_init` + `wirehair_v3_encoder_init_with_plan`. Wirehair V3 is a pure erasure codec without an internal MAC or CRC; carry `(profile_id, message_bytes, block_bytes, seed)` and packet payloads inside an authenticated or integrity-checked transport frame (e.g., AEAD / QUIC / DTLS / link CRC). Legacy `<wirehair/wirehair.h>`, `_k6.h`, and `_small.h` (`53` `WIREHAIR_2.0` exports) remain 100% compatible.
+> **Production notes:** Pass `external_output_buf` (`>= K * block_bytes`) in `WirehairV3DecoderOptions` + `wirehair_v3_decoder_reserve_slot()` / `_commit_slot()` for zero-copy socket receive, `wirehair_v3_plan_init()` to share precompiled per-`K` plans across threads, and `exec.parallel_for` for multi-core encoding/decoding. Wirehair is a pure erasure codec without an internal MAC or CRC — carry the `32`-byte descriptor and packets inside an integrity-checked or authenticated transport frame (QUIC, DTLS, AEAD, or link CRC).
 
-| Language | Path | Quick Test |
-| :--- | :--- | :--- |
-| **Rust** | [`bindings/rust/`](bindings/rust/) | `cd bindings/rust && cargo test` |
-| **Go** | [`bindings/go/`](bindings/go/) | `cd bindings/go && go generate ./... && go test -race ./...` |
-| **Python** | [`bindings/python/`](bindings/python/) | `pip install ./bindings/python && python3 -P bindings/python/demo.py` |
+### Next Steps & Documentation
 
----
-
-## How Wirehair V3 Works
-
-Wirehair V3 maps a $`K`$-packet message onto a compact intermediate array so each packet equation combines exact weight `6` ($`K \le 1{,}024`$) or `5` ($`K \ge 1{,}025`$) intermediate blocks (`5` or `4` binary XORs). Solving starts with a deterministic SipHash-2-4 **exact-weight `6`/`5` sparse + LDPC peel** that clears nearly all equations in pure XOR, followed by `M4RI` binary RREF on the small inactive core. Only the final `32` or `48` heavy rows use finite-field math — a binary matrix pencil $`A_f \oplus \theta B_f`$ over $`\mathbb{F}_{2^{64}}`$ compiled into cyclic Krylov companion chains (mean `2.00`) so every 64-byte strip runs independently via `VGF2P8AFFINEQB` or 4-bit nibble tables (`VPSHUFB`/`VQTBL1Q_U8`), with unpadded tails over $`\mathbb{F}_{2^{56}}\text{..}\mathbb{F}_{2^{112}}`$. Full proofs and wire specs live in **[math.md](math.md)** and **[math_details.md](math_details.md)** (`docs/math/`).
+- **[BENCHMARKS.md](BENCHMARKS.md)** — Full x86-64, ARM64 (Apple M5 Max & Linux Neoverse-V2), multi-core, loss-stability, memory, and RaptorQ / V2 comparison tables and charts.
+- **[math.md](math.md)** & **[math_details.md](math_details.md)** — 5-minute mathematical overview and complete four-chapter derivations (`docs/math/`).
+- **[bindings/](bindings/)** — Idiomatic **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** packages, plus CMake (`wirehair::wirehair`) and `pkg-config` (`wirehair`) integration.
 
 ---
 
-## Credits & Prior Art
+## Credits, Prior Art & References
 
-Created by **Christopher A. Taylor** (`catid/wirehair`, **BSD 3-Clause**). Builds on fountain & Raptor coding (Luby 2002; Shokrollahi 2006; RFC 5053 / RFC 6330; benchmarked against `cberner/raptorq` and `ursoid-tech/nanorq`), unbiased sampling (Bentley–Floyd 1987; Lemire 2019), `M4RI` (Arlazarov et al. 1970; Bard 2006/2009; Albrecht–Bard–Hart 2010), Krylov & finite-field algebra (Wiedemann 1986; Coppersmith 1994; Montgomery 1987), SipHash-2-4 (Aumasson–Bernstein 2012), and Wirehair V1/V2.
+Software created and maintained by **Christopher A. Taylor** (`catid/wirehair`, `<mrcatid@gmail.com>`) and released under the **BSD 3-Clause License**. Please reach out if you need support or would like to collaborate on a project.
+
+Wirehair V3 builds on foundational work in erasure coding, binary linear algebra, unbiased sampling, and symmetric cryptography:
+
+- **LT & Fountain Codes:** M. Luby, *"LT Codes,"* *Proc. 43rd Annual IEEE Symposium on Foundations of Computer Science (FOCS 2002)*, pp. 271–280, 2002.
+- **Raptor Codes & Inactivation Decoding:** A. Shokrollahi, *"Raptor Codes,"* *IEEE Transactions on Information Theory*, vol. 52, no. 6, pp. 2551–2567, 2006; M. Luby, A. Shokrollahi, M. Watson, and T. Stockhammer, *IETF RFC 5053*, 2007; M. Luby, A. Shokrollahi, M. Watson, T. Stockhammer, and L. Minder, *"RaptorQ Forward Error Correction Scheme for Object Delivery,"* *IETF RFC 6330*, 2011. Benchmarked against [`cberner/raptorq`](https://github.com/cberner/raptorq) and [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq).
+- **Unbiased Without-Replacement Sampling:** J. Bentley and R. Floyd, *"Programming Pearls: A Sample of Brilliance,"* *Communications of the ACM*, vol. 30, no. 9, pp. 754–757, 1987; D. Lemire, *"Fast Random Integer Generation in an Interval,"* *ACM Transactions on Modeling and Computer Simulation*, vol. 29, no. 1, article 3, pp. 1–12, 2019.
+- **Method of Four Russians:** V. L. Arlazarov, E. A. Dinic, M. A. Kronrod, and I. A. Faradžev, *"On Economical Construction of the Transitive Closure of a Directed Graph,"* *Soviet Mathematics Doklady*, vol. 11, no. 5, pp. 1209–1210, 1970; G. V. Bard, *"Accelerating Cryptanalysis with the Method of Four Russians,"* IACR Cryptology ePrint Archive, Report 2006/251, 2006 (and *Algebraic Cryptanalysis*, Springer, 2009); M. Albrecht, G. Bard, and W. Hart, *"Algorithm 898: Efficient Multiplication of Dense Matrices over GF(2),"* *ACM Transactions on Mathematical Software*, vol. 37, no. 1, article 9, pp. 1–14, 2010.
+- **Matrix Pencils, Krylov Algebra & Batch Inversion:** F. R. Gantmacher, *The Theory of Matrices*, Vol. 2, Ch. XII (*"Singular Pencils of Matrices"*), Chelsea Publishing, 1959; D. H. Wiedemann, *"Solving Sparse Linear Equations over Finite Fields,"* *IEEE Transactions on Information Theory*, vol. 32, no. 1, pp. 54–62, 1986; D. Coppersmith, *"Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm,"* *Mathematics of Computation*, vol. 62, no. 205, pp. 333–350, 1994; P. L. Montgomery, *"Speeding the Pollard and Elliptic Curve Methods of Factorization,"* *Mathematics of Computation*, vol. 48, no. 177, pp. 243–264, 1987; R. Lidl and H. Niederreiter, *Finite Fields*, 2nd ed., Cambridge University Press, 1997.
+- **Finite-Field Arithmetic & Carry-Less Multiplication:** A. Karatsuba and Yu. Ofman, *"Multiplication of Many-Digital Numbers by Automatic Computers,"* *Doklady Akademii Nauk SSSR*, vol. 145, pp. 293–294, 1962; M. O. Rabin, *"Probabilistic Algorithms in Finite Fields,"* *SIAM Journal on Computing*, vol. 9, no. 2, pp. 273–280, 1980; Intel Corporation, *Intel Carry-Less Multiplication Instruction and its Usage for Computing the GCM Mode*, rev. 2.02, 2014; ARM Limited, *Arm Architecture Reference Manual for A-profile Architecture (ARMv8.0-A)*.
+- **Deterministic PRF:** J.-P. Aumasson and D. J. Bernstein, *"SipHash: A Fast Short-Input PRF,"* *INDOCRYPT 2012*, LNCS 7668, pp. 489–508, 2012.
+- **Prior Generations:** Original Wirehair V1 and Wirehair V2 (`catid/wirehair`, Christopher A. Taylor, BSD 3-Clause).
