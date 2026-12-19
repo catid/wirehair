@@ -9,7 +9,6 @@
 //   test_wh3 --section <1..12> Run a single numbered suite
 //   test_wh3 --fast           Run quick smoke subset (shorter 10K trial count for debug/TSan)
 
-#include <wirehair/wirehair.h>
 #include <wirehair/wirehair_v3.h>
 #include "../codec/v3/wh3_internal.hpp"
 #include "../codec/v3/wh3_kernels.hpp"
@@ -4349,10 +4348,10 @@ void test_tsan_concurrent_partial_final_block() {
 }
 
 // ============================================================================
-// Suite [12/12]: Encoder Plan Reuse (`encode_block` Fresh Payload) & WH2 Coexistence
+// Suite [12/12]: Encoder Plan Reuse (`encode_block` Fresh Payload Refresh)
 // ============================================================================
-void test_encoder_plan_reuse_and_v2_coexistence() {
-    std::printf("[12/12] Reusable-Plan encode_block() Fresh Payload Refresh & WIREHAIR_2.0 Coexistence...\n");
+void test_encoder_plan_reuse() {
+    std::printf("[12/12] Reusable-Plan encode_block() Fresh Payload Refresh...\n");
 
     for (uint32_t K : {64u, 1024u}) {
         constexpr uint32_t S = 1408u;
@@ -4518,32 +4517,6 @@ void test_encoder_plan_reuse_and_v2_coexistence() {
                            WirehairV3Isa_Scalar, WirehairV3Isa_Auto, nullptr, true);
     }
 
-    // Live WIREHAIR_2.0 V2 & V1 roundtrip side-by-side inside the exact same binary!
-    {
-        constexpr uint32_t K = 64u, S = 256u;
-        const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
-        AlignedBuf msg(static_cast<size_t>(msg_bytes)), out(static_cast<size_t>(msg_bytes)), pkt(S);
-        fill_pattern(msg.ptr, msg.len, 0x202020ULL);
-        uint8_t prof[64]; uint32_t pbytes = 0u;
-        WirehairV2Codec v2e = nullptr, v2d = nullptr;
-        WH3_REQUIRE(wirehair_v2_encoder_create(msg.ptr, msg_bytes, S, prof, sizeof(prof), &pbytes, &v2e) == WirehairV2_Success);
-        WH3_REQUIRE(wirehair_v2_decoder_create(prof, pbytes, &v2d) == WirehairV2_Success);
-        WirehairV2Result dr = WirehairV2_NeedMore;
-        for (uint32_t id = 0u; id < K * 3u; ++id) {
-            if (id < K && (id & 1u) == 0u) continue;
-            uint32_t bo = 0u;
-            WH3_REQUIRE(wirehair_v2_encode(v2e, id, pkt.ptr, S, &bo) == WirehairV2_Success);
-            dr = wirehair_v2_decode(v2d, id, pkt.ptr, bo);
-            if (dr == WirehairV2_Success) break;
-            WH3_REQUIRE(dr == WirehairV2_NeedMore);
-        }
-        WH3_REQUIRE(dr == WirehairV2_Success);
-        uint64_t rbytes = 0ULL;
-        WH3_REQUIRE(wirehair_v2_recover(v2d, out.ptr, msg_bytes, &rbytes) == WirehairV2_Success);
-        WH3_REQUIRE(rbytes == msg_bytes && std::memcmp(out.ptr, msg.ptr, msg.len) == 0);
-        wirehair_v2_free(v2e);
-        wirehair_v2_free(v2d);
-    }
 }
 
 // ============================================================================
@@ -6105,7 +6078,6 @@ int main(int argc, char** argv) {
 
     std::printf("=== Wirehair V3.0 Pure-Binary Pencil Verification Suite (Active ISA: %s) ===\n",
                 wirehair_v3_active_isa_name(WirehairV3Isa_Auto));
-    WH3_REQUIRE(wirehair_init() == Wirehair_Success);
 
     if (dump_golden) {
         test_frozen_wire_golden_vectors(true);
@@ -6133,7 +6105,7 @@ int main(int argc, char** argv) {
     if (run_sec(9))  test_receive_fsm_and_async_ring();
     if (run_sec(10)) test_zero_copy_slot_backup_and_aliasing();
     if (run_sec(11)) test_tsan_concurrent_partial_final_block();
-    if (run_sec(12)) test_encoder_plan_reuse_and_v2_coexistence();
+    if (run_sec(12)) test_encoder_plan_reuse();
     if (run_sec(13)) test_reusable_plan_direct_w_and_1t_mt_parity();
     if (run_sec(14)) test_mined_rare_failure_witnesses();
 

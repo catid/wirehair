@@ -71,21 +71,14 @@ function(assert_install_manifest prefix label)
         message(FATAL_ERROR
             "${label}: package config was not installed to the custom libdir")
     endif()
-    if(NOT EXISTS "${prefix}/include/wirehair/wirehair.h")
-        message(FATAL_ERROR "${label}: public header was not installed")
-    endif()
-    if(NOT EXISTS "${prefix}/include/wirehair/wirehair.hpp")
-        message(FATAL_ERROR "${label}: public C++ header was not installed")
-    endif()
-    if(NOT EXISTS "${prefix}/include/wirehair/wirehair_k6.h")
-        message(FATAL_ERROR "${label}: public K6 header was not installed")
-    endif()
-    if(NOT EXISTS "${prefix}/include/wirehair/wirehair_small.h")
-        message(FATAL_ERROR "${label}: public small-block header was not installed")
-    endif()
     if(NOT EXISTS "${prefix}/include/wirehair/wirehair_v3.h")
         message(FATAL_ERROR "${label}: public V3 header was not installed")
     endif()
+    foreach(legacy_hdr IN ITEMS wirehair.h wirehair.hpp wirehair_k6.h wirehair_small.h)
+        if(EXISTS "${prefix}/include/wirehair/${legacy_hdr}")
+            message(FATAL_ERROR "${label}: legacy header unexpectedly installed: ${legacy_hdr}")
+        endif()
+    endforeach()
     set(pc_file "${prefix}/${custom_libdir}/pkgconfig/wirehair.pc")
     if(NOT EXISTS "${pc_file}")
         message(FATAL_ERROR "${label}: relocatable wirehair.pc was not installed")
@@ -104,20 +97,7 @@ function(assert_install_manifest prefix label)
     if(NOT installed_license_text STREQUAL source_license_text)
         message(FATAL_ERROR "${label}: installed license text was altered")
     endif()
-    foreach(contract IN ITEMS LEGACY_WIRE_PROFILES.md V2_WIRE_PROFILE.md K6_WIRE_PROFILE.md SMALL_WIRE_PROFILES.md)
-        set(installed_contract
-            "${prefix}/share/doc/wirehair/${contract}")
-        if(NOT EXISTS "${installed_contract}")
-            message(FATAL_ERROR
-                "${label}: installed wire contract is missing: ${contract}")
-        endif()
-        file(READ "${PROJECT_SOURCE_DIR}/${contract}" source_contract_text)
-        file(READ "${installed_contract}" installed_contract_text)
-        if(NOT installed_contract_text STREQUAL source_contract_text)
-            message(FATAL_ERROR
-                "${label}: installed wire contract was altered: ${contract}")
-        endif()
-    endforeach()
+
 
     file(GLOB_RECURSE python_artifacts
         LIST_DIRECTORIES FALSE
@@ -181,13 +161,7 @@ function(assert_metadata_in_install_manifest prefix label)
     set(expected
         "${prefix}/${custom_libdir}/pkgconfig/wirehair.pc"
         "${prefix}/share/licenses/wirehair/LICENSE"
-        "${prefix}/share/doc/wirehair/LEGACY_WIRE_PROFILES.md"
-        "${prefix}/share/doc/wirehair/V2_WIRE_PROFILE.md"
-        "${prefix}/include/wirehair/wirehair.h"
-        "${prefix}/include/wirehair/wirehair_small.h"
-        "${prefix}/include/wirehair/wirehair_v3.h"
-        "${prefix}/share/doc/wirehair/SMALL_WIRE_PROFILES.md"
-        "${prefix}/include/wirehair/wirehair.hpp")
+        "${prefix}/include/wirehair/wirehair_v3.h")
     foreach(path IN LISTS expected)
         set(found OFF)
         foreach(manifest IN LISTS manifests)
@@ -340,7 +314,6 @@ run_checked("producer configure"
     "-DWIREHAIR_BUILD_BOTH=${TEST_BOTH}"
     "-DWIREHAIR_STRICT_WARNINGS=${TEST_STRICT}"
     -DBUILD_TESTS=OFF
-    -DBUILD_CODEC_V2=OFF
     -DMARCH_NATIVE=OFF)
 run_checked("producer build"
     "${CMAKE_COMMAND}" --build "${producer_build}"

@@ -1,6 +1,5 @@
 # Private C++20 -fno-exceptions -fno-rtti -fno-lto object libraries for Wirehair V3.
-# Scoped strictly to codec/v3/* so legacy Wirehair V1/V2 targets retain C++11 and
-# C++ exceptions untouched, while honoring WIREHAIR_STATIC_PIC and strict per-TU
+# Pure C++20 per-TU SIMD object libraries honoring WIREHAIR_STATIC_PIC and strict per-TU
 # baseline ISA isolation (even under MARCH_NATIVE or user -mcpu/-march flags).
 
 if(BUILD_SHARED_LIBS OR WIREHAIR_BUILD_BOTH)
@@ -345,7 +344,7 @@ else()
 endif()
 
 set(_wh3_fuzz_exprs "${_wh3_static_exprs}")
-if(BUILD_TESTS AND BUILD_CODEC_V2 AND WIREHAIR_ENABLE_LIBFUZZER)
+if(BUILD_TESTS AND WIREHAIR_ENABLE_LIBFUZZER)
     wirehair_v3_build_variant("_fuzz" "WIREHAIR_STATIC=1" ${WIREHAIR_STATIC_PIC} _wh3_fuzz_exprs)
     foreach(_fexpr IN LISTS _wh3_fuzz_exprs)
         string(REPLACE "$<TARGET_OBJECTS:" "" _ftgt "${_fexpr}")

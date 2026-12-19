@@ -133,12 +133,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-13 g++-13 ninja-build
-      - name: Run strict NEON, V3, golden, ISA audit, and package gates
+      - name: Run strict ARM64 NEON, V3, golden, ISA audit, and package gates
         run: |
           python3 ci/run_portability.py native-arm64 --build-dir build/ci-portability-arm64 --install-dir build/install-portability-arm64 --jobs 2
-          cmake --build build/ci-portability-arm64 --parallel 2 --target wh3_c_consumer test_wh3 test_wh3_surplus_prevalidate k6_payload_test
+          cmake --build build/ci-portability-arm64 --parallel 2 --target wh3_c_consumer test_wh3 test_wh3_surplus_prevalidate
           ./build/ci-portability-arm64/wh3_c_consumer
-          ./build/ci-portability-arm64/k6_payload_test --require-neon
           ./build/ci-portability-arm64/test_wh3_surplus_prevalidate
           ./build/ci-portability-arm64/test_wh3 --fast
           python3 -B scripts/audit_isa.py --build-dir build/ci-portability-arm64 --require-shared
@@ -229,7 +228,7 @@ jobs:
       - name: Run bounded coverage-guided V3 stateful fuzz smoke
         run: |
           mkdir -p build/ci-v3-fuzz/artifacts
-          ./build/ci-v3-fuzz/codec/wirehair_v3_stateful_fuzz             -seed=1464358449 -runs=256 -max_len=65536 -timeout=5 -rss_limit_mb=1024             -artifact_prefix=build/ci-v3-fuzz/artifacts/             codec/fuzz/corpus/v3_stateful
+          ./build/ci-v3-fuzz/wirehair_v3_stateful_fuzz             -seed=1464358449 -runs=256 -max_len=65536 -timeout=5 -rss_limit_mb=1024             -artifact_prefix=build/ci-v3-fuzz/artifacts/             codec/fuzz/corpus/v3_stateful
 
   bindings:
     name: Language Bindings (Rust, Go, Python)

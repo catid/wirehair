@@ -1,14 +1,10 @@
-// Public-API Head-to-Head Benchmark: Pure-Binary Wirehair V3 vs Wirehair V2 vs Wirehair V1.
+// Public-API Benchmark Suite for Pure-Binary Wirehair V3 (`WIREHAIR_3.0`).
 //
-// Strictly uses public C99 APIs (<wirehair/wirehair.h>, <wirehair/wirehair_v3.h>),
-// matches exact `n_rep_emit` repair emission counts and identical `rx_ids` arrival streams
-// across V3, V2, and V1 (with restored apples-to-apples max_extra_repairs = 32), poisons and
-// verifies ALL timed cold/warm/batch encoder outputs AND decoded payloads, enforces fail-closed
-// 1T/MT CPU affinity pinning, tracks hot_alloc == 0 across caller + worker threads, and supports
-// both human-readable table mode and machine-readable CSV mode (`--csv` / `--header`) for
-// `scripts/verify_perf_gates.py`.
+// Strictly uses the public C99 API (<wirehair/wirehair_v3.h>), poisons and verifies ALL timed
+// cold/warm/batch encoder outputs AND decoded payloads, enforces fail-closed 1T/MT CPU affinity
+// pinning, tracks hot_alloc == 0 across caller + worker threads, and supports both human-readable
+// table mode and machine-readable CSV mode (`--csv` / `--header`) for `scripts/verify_perf_gates.py`.
 
-#include <wirehair/wirehair.h>
 #include <wirehair/wirehair_v3.h>
 
 #include <algorithm>
@@ -149,21 +145,6 @@ inline void require_v3_ingest(WirehairV3Result r, const char* op, uint32_t K) {
     }
 }
 
-inline void require_v2(WirehairV2Result r, const char* op, uint32_t K) {
-    if (r != WirehairV2_Success) {
-        std::fprintf(stderr, "FATAL: V2 %s failed with %d (%s) at K=%u\n",
-                     op, static_cast<int>(r), wirehair_v2_result_string(r), K);
-        std::abort();
-    }
-}
-
-inline void require_v1(WirehairResult r, const char* op, uint32_t K) {
-    if (r != Wirehair_Success) {
-        std::fprintf(stderr, "FATAL: V1 %s failed with %d (%s) at K=%u\n",
-                     op, static_cast<int>(r), wirehair_result_string(r), K);
-        std::abort();
-    }
-}
 
 inline uint64_t bench_splitmix64(uint64_t& state) noexcept {
     uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
@@ -644,10 +625,7 @@ struct CellResult {
     double      emit_batch_gbs  = 0.0;
     double      try_dec_gbs     = 0.0;
     double      full_dec_gbs    = 0.0;
-    double      v2_enc_gbs      = 0.0;
-    double      v2_dec_gbs      = 0.0;
-    double      v1_enc_gbs      = 0.0;
-    double      v1_dec_gbs      = 0.0;
+
     double      cold_init_ms    = 0.0;
     double      warm_prep_ms    = 0.0;
     double      emit_rep_ms     = 0.0;
@@ -661,7 +639,6 @@ struct CellResult {
     uint32_t    extra_pkts_v3   = 0u;
     uint64_t    hot_alloc       = 0ULL;
     bool        verified        = false;
-    bool        beats_incumbent = true;
 };
 
 CellResult bench_cell(
@@ -671,7 +648,6 @@ CellResult bench_cell(
     uint32_t loss_pct,
     uint32_t n_threads,
     WirehairV3IsaOverride isa_ov,
-    bool with_v12,
     bool stage_prof)
 {
     // P2A-P0-03: Restored apples-to-apples Stage-1 repair allowance = 32!
@@ -989,184 +965,6 @@ CellResult bench_cell(
         std::abort();
     }
 
-    // Head-to-head vs BOTH Wirehair V2 AND Wirehair V1 (matched `n_rep_emit` and `rx_ids`, K <= 64,000!)
-    double v2_enc_med = 0.0, v2_dec_med = 0.0;
-    double v1_enc_med = 0.0, v1_dec_med = 0.0;
-    if (with_v12 && n_threads == 1u && K <= 64000u) {
-        const int inc_reps = (K >= 16384u || msg_bytes >= (32ULL << 20)) ? 5 : 11;
-        AlignedBuf emit_sink(static_cast<size_t>(S));
-        AlignedBuf inc_ref_last(static_cast<size_t>(S));
-
-        // Wirehair V2
-        {
-            std::vector<double> v2_enc, v2_dec;
-            v2_enc.reserve(static_cast<size_t>(inc_reps));
-            v2_dec.reserve(static_cast<size_t>(inc_reps));
-            uint8_t prof32[64];
-            uint32_t prof_bytes = 0u;
-            WirehairV2EncoderOptions v2opts{};
-            v2opts.struct_bytes    = sizeof(v2opts);
-            v2opts.options_version = 1u;
-            v2opts.source_policy   = WirehairV2EncoderSource_BorrowedImmutable;
-
-            WirehairV2Codec v2e_setup = nullptr;
-            require_v2(wirehair_v2_encoder_create_with_options(
-                           msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e_setup),
-                       "encoder_create_with_options(setup)", K);
-            AlignedBuf v2_rx(static_cast<size_t>(rx_cap) * S);
-            for (uint32_t i = 0; i < rx_cap; ++i) {
-                uint32_t b_out = 0u;
-                require_v2(wirehair_v2_encode(v2e_setup, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S, &b_out),
-                           "encode(setup)", K);
-                if (b_out != S) {
-                    std::fprintf(stderr, "FATAL: V2 encode(setup) b_out=%u != S=%u at K=%u\n", b_out, S, K);
-                    std::abort();
-                }
-            }
-            {
-                uint32_t b_ref = 0u;
-                require_v2(wirehair_v2_encode(v2e_setup, K + n_rep_emit - 1u, inc_ref_last.ptr, S, &b_ref),
-                           "encode(ref_last)", K);
-                if (b_ref != S) std::abort();
-            }
-            wirehair_v2_free(v2e_setup);
-
-            for (int it = -1; it < inc_reps; ++it) {
-                std::memset(emit_sink.ptr, 0x77, S);
-                auto t0 = std::chrono::steady_clock::now();
-                WirehairV2Codec v2e = nullptr;
-                require_v2(wirehair_v2_encoder_create_with_options(
-                               msg.ptr, msg_bytes, S, &v2opts, prof32, sizeof(prof32), &prof_bytes, &v2e),
-                           "encoder_create_with_options", K);
-                uint32_t last_b_out = 0u;
-                for (uint32_t r = 0; r < n_rep_emit; ++r) {
-                    uint32_t b_out = 0u;
-                    require_v2(wirehair_v2_encode(v2e, K + r, emit_sink.ptr, S, &b_out), "encode", K);
-                    if (b_out != S) {
-                        std::fprintf(stderr, "FATAL: V2 encode b_out=%u != S=%u at K=%u\n", b_out, S, K);
-                        std::abort();
-                    }
-                    last_b_out = b_out;
-                }
-                wirehair_v2_free(v2e);
-                auto t1 = std::chrono::steady_clock::now();
-                if (last_b_out != S || std::memcmp(emit_sink.ptr, inc_ref_last.ptr, S) != 0) {
-                    std::fprintf(stderr, "FATAL: V2 timed encode output mismatch at K=%u it=%d!\n", K, it);
-                    std::abort();
-                }
-                if (it >= 0) {
-                    v2_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(t1 - t0).count());
-                }
-
-                std::memset(out.ptr, static_cast<int>(0x5Au ^ static_cast<uint32_t>(it + 1)), out.len);
-                auto td0 = std::chrono::steady_clock::now();
-                WirehairV2Codec v2d = nullptr;
-                require_v2(wirehair_v2_decoder_create(prof32, prof_bytes, &v2d), "decoder_create", K);
-                WirehairV2Result v2_dres = WirehairV2_NeedMore;
-                for (uint32_t i = 0; i < rx_cap; ++i) {
-                    v2_dres = wirehair_v2_decode(v2d, rx_ids[i], v2_rx.ptr + static_cast<size_t>(i) * S, S);
-                    if (v2_dres == WirehairV2_Success) break;
-                    if (v2_dres != WirehairV2_NeedMore) require_v2(v2_dres, "decode", K);
-                }
-                require_v2(v2_dres, "decode(converge)", K);
-                uint64_t rbytes = 0ULL;
-                require_v2(wirehair_v2_recover(v2d, out.ptr, msg_bytes, &rbytes), "recover", K);
-                wirehair_v2_free(v2d);
-                auto td1 = std::chrono::steady_clock::now();
-                if (it >= 0) {
-                    v2_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(td1 - td0).count());
-                }
-
-                if (rbytes != msg_bytes || std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
-                    std::fprintf(stderr, "FATAL: V2 decode mismatch at K=%u it=%d!\n", K, it);
-                    std::abort();
-                }
-            }
-            v2_enc_med = median_of(v2_enc);
-            v2_dec_med = median_of(v2_dec);
-        }
-
-        // Wirehair V1
-        {
-            std::vector<double> v1_enc, v1_dec;
-            v1_enc.reserve(static_cast<size_t>(inc_reps));
-            v1_dec.reserve(static_cast<size_t>(inc_reps));
-            AlignedBuf v1_rx(static_cast<size_t>(rx_cap) * S);
-            WirehairCodec v1e_setup = wirehair_encoder_create(nullptr, msg.ptr, msg_bytes, S);
-            if (!v1e_setup) {
-                std::fprintf(stderr, "FATAL: V1 encoder_create(setup) returned null at K=%u\n", K);
-                std::abort();
-            }
-            for (uint32_t i = 0; i < rx_cap; ++i) {
-                uint32_t b_out = 0u;
-                require_v1(wirehair_encode(v1e_setup, rx_ids[i], v1_rx.ptr + static_cast<size_t>(i) * S, S, &b_out),
-                           "encode(setup)", K);
-                if (b_out != S) {
-                    std::fprintf(stderr, "FATAL: V1 encode(setup) b_out=%u != S=%u at K=%u\n", b_out, S, K);
-                    std::abort();
-                }
-            }
-            {
-                uint32_t b_ref = 0u;
-                require_v1(wirehair_encode(v1e_setup, K + n_rep_emit - 1u, inc_ref_last.ptr, S, &b_ref),
-                           "encode(ref_last)", K);
-                if (b_ref != S) std::abort();
-            }
-            wirehair_free(v1e_setup);
-
-            for (int it = -1; it < inc_reps; ++it) {
-                std::memset(emit_sink.ptr, 0x88, S);
-                auto t0 = std::chrono::steady_clock::now();
-                WirehairCodec v1e = wirehair_encoder_create(nullptr, msg.ptr, msg_bytes, S);
-                if (!v1e) std::abort();
-                uint32_t last_b_out = 0u;
-                for (uint32_t r = 0; r < n_rep_emit; ++r) {
-                    uint32_t b_out = 0u;
-                    require_v1(wirehair_encode(v1e, K + r, emit_sink.ptr, S, &b_out), "encode", K);
-                    if (b_out != S) {
-                        std::fprintf(stderr, "FATAL: V1 encode b_out=%u != S=%u at K=%u\n", b_out, S, K);
-                        std::abort();
-                    }
-                    last_b_out = b_out;
-                }
-                wirehair_free(v1e);
-                auto t1 = std::chrono::steady_clock::now();
-                if (last_b_out != S || std::memcmp(emit_sink.ptr, inc_ref_last.ptr, S) != 0) {
-                    std::fprintf(stderr, "FATAL: V1 timed encode output mismatch at K=%u it=%d!\n", K, it);
-                    std::abort();
-                }
-                if (it >= 0) {
-                    v1_enc.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(t1 - t0).count());
-                }
-
-                std::memset(out.ptr, static_cast<int>(0x3Cu ^ static_cast<uint32_t>(it + 1)), out.len);
-                auto td0 = std::chrono::steady_clock::now();
-                WirehairCodec v1d = wirehair_decoder_create(nullptr, msg_bytes, S);
-                if (!v1d) std::abort();
-                WirehairResult v1_dres = Wirehair_NeedMore;
-                for (uint32_t i = 0; i < rx_cap; ++i) {
-                    v1_dres = wirehair_decode(v1d, rx_ids[i], v1_rx.ptr + static_cast<size_t>(i) * S, S);
-                    if (v1_dres == Wirehair_Success) break;
-                    if (v1_dres != Wirehair_NeedMore) require_v1(v1_dres, "decode", K);
-                }
-                require_v1(v1_dres, "decode(converge)", K);
-                require_v1(wirehair_recover(v1d, out.ptr, msg_bytes), "recover", K);
-                wirehair_free(v1d);
-                auto td1 = std::chrono::steady_clock::now();
-                if (it >= 0) {
-                    v1_dec.push_back((static_cast<double>(msg_bytes) / 1e9) / std::chrono::duration<double>(td1 - td0).count());
-                }
-
-                if (std::memcmp(msg.ptr, out.ptr, out.len) != 0) {
-                    std::fprintf(stderr, "FATAL: V1 decode mismatch at K=%u it=%d!\n", K, it);
-                    std::abort();
-                }
-            }
-            v1_enc_med = median_of(v1_enc);
-            v1_dec_med = median_of(v1_dec);
-        }
-    }
-
     CellResult res{};
     res.regime_name     = (ereq.regime == WirehairV3Regime_Pc16) ? "Pc16" : "Pc32";
     const char* iname   = wirehair_v3_active_isa_name(isa_ov);
@@ -1182,10 +980,6 @@ CellResult bench_cell(
     res.emit_batch_gbs  = median_of(v3_emit);
     res.try_dec_gbs     = median_of(v3_try_dec);
     res.full_dec_gbs    = median_of(v3_full_dec);
-    res.v2_enc_gbs      = v2_enc_med;
-    res.v2_dec_gbs      = v2_dec_med;
-    res.v1_enc_gbs      = v1_enc_med;
-    res.v1_dec_gbs      = v1_dec_med;
     if (stage_prof) {
         res.cold_init_ms  = median_of(v3_cold_init_ms);
         res.warm_prep_ms  = median_of(v3_warm_prep_ms);
@@ -1205,36 +999,23 @@ CellResult bench_cell(
                            batch_checks == expected_checks && dec_checks == expected_checks &&
                            total_hot_allocs == 0ULL && !v3_cold_enc.empty() && !v3_try_dec.empty());
 
-    if (with_v12 && n_threads == 1u && K <= 60000u &&
-        v1_enc_med > 0.0 && v1_dec_med > 0.0 && v2_enc_med > 0.0 && v2_dec_med > 0.0) {
-        const double max_inc_enc = std::max(v1_enc_med, v2_enc_med);
-        const double max_inc_dec = std::max(v1_dec_med, v2_dec_med);
-        res.beats_incumbent =
-            (res.warm_enc_gbs >= max_inc_enc) &&
-            (res.cold_enc_gbs >= 0.90 * max_inc_enc) &&
-            (res.try_dec_gbs  >= max_inc_dec) &&
-            (res.full_dec_gbs >= max_inc_dec);
-    }
     return res;
 }
 
 void print_csv_header() {
     std::printf(
         "regime,isa,K,S,loss_pct,threads,cold_enc_emit_gbs,warm_enc_emit_gbs,warm_prep_gbs,"
-        "emit_batch_gbs,try_dec_gbs,full_dec_gbs,v2_enc_emit_gbs,v2_dec_gbs,"
-        "v1_enc_emit_gbs,v1_dec_gbs,enc_arena_bytes,dec_arena_bytes,enc_ram_ratio,dec_ram_ratio,"
-        "extra_pkts_v3,verified,hot_alloc\n"
+        "emit_batch_gbs,try_dec_gbs,full_dec_gbs,enc_arena_bytes,dec_arena_bytes,"
+        "enc_ram_ratio,dec_ram_ratio,extra_pkts_v3,verified,hot_alloc\n"
     );
 }
 
 void print_csv_row(const CellResult& r) {
-    // P2A-P2-25: 6-decimal precision + derived `verified` + `hot_alloc`!
     std::printf(
-        "%s,%s,%u,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%llu,%llu,%.6f,%.6f,%u,%u,%llu\n",
+        "%s,%s,%u,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%llu,%llu,%.6f,%.6f,%u,%u,%llu\n",
         r.regime_name, r.isa_name, r.K, r.S, r.loss_pct, r.threads,
         r.cold_enc_gbs, r.warm_enc_gbs, r.warm_prep_gbs, r.emit_batch_gbs,
         r.try_dec_gbs, r.full_dec_gbs,
-        r.v2_enc_gbs, r.v2_dec_gbs, r.v1_enc_gbs, r.v1_dec_gbs,
         static_cast<unsigned long long>(r.enc_arena_bytes),
         static_cast<unsigned long long>(r.dec_arena_bytes),
         r.enc_ram_ratio, r.dec_ram_ratio,
@@ -1246,35 +1027,14 @@ void print_csv_row(const CellResult& r) {
 }
 
 void print_table_row(const CellResult& r) {
-    if (r.v2_enc_gbs > 0.0 || r.v1_enc_gbs > 0.0) {
-        const double max_inc_enc = std::max(r.v1_enc_gbs, r.v2_enc_gbs);
-        const double max_inc_dec = std::max(r.v1_dec_gbs, r.v2_dec_gbs);
-        const char* verdict = (r.K <= 60000u) ? ((r.beats_incumbent && r.verified) ? "WIN " : "FAIL") : "INFO";
-        std::printf(
-            "%-4s | %6u | %2uT | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %5.2f/%5.2f | %5.2f/%5.2f | %5.2fx/%5.2fx | %5.3fx/%5.3fx | %s\n",
-            r.regime_name, r.K, r.threads,
-            r.cold_enc_gbs, r.warm_enc_gbs, r.warm_prep_gbs, r.emit_batch_gbs,
-            r.try_dec_gbs, r.full_dec_gbs,
-            r.v2_enc_gbs, r.v2_dec_gbs,
-            r.v1_enc_gbs, r.v1_dec_gbs,
-            (max_inc_enc > 0.0 ? r.warm_enc_gbs / max_inc_enc : 0.0),
-            (max_inc_dec > 0.0 ? r.try_dec_gbs  / max_inc_dec : 0.0),
-            r.enc_ram_ratio, r.dec_ram_ratio,
-            verdict
-        );
-    } else {
-        std::printf(
-            "%-4s | %6u | %2uT | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %11s | %11s | %13s | %5.3fx/%5.3fx | %s\n",
-            r.regime_name, r.K, r.threads,
-            r.cold_enc_gbs, r.warm_enc_gbs, r.warm_prep_gbs, r.emit_batch_gbs,
-            r.try_dec_gbs, r.full_dec_gbs,
-            (r.K > 64000u ? "N/A (>64K)" : "---"),
-            (r.K > 64000u ? "N/A (>64K)" : "---"),
-            "---",
-            r.enc_ram_ratio, r.dec_ram_ratio,
-            r.verified ? "INFO" : "FAIL"
-        );
-    }
+    std::printf(
+        "%-4s | %6u | %2uT | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %5.3fx/%5.3fx | %s\n",
+        r.regime_name, r.K, r.threads,
+        r.cold_enc_gbs, r.warm_enc_gbs, r.warm_prep_gbs, r.emit_batch_gbs,
+        r.try_dec_gbs, r.full_dec_gbs,
+        r.enc_ram_ratio, r.dec_ram_ratio,
+        r.verified ? "PASS" : "FAIL"
+    );
     std::fflush(stdout);
 }
 
@@ -1342,19 +1102,12 @@ void print_stage_prof(const CellResult& r, const PersistentPool& pool) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const WirehairResult init_res = wirehair_init();
-    if (init_res != Wirehair_Success) {
-        std::fprintf(stderr, "FATAL: wirehair_init() failed with %d\n", static_cast<int>(init_res));
-        return 1;
-    }
-
     uint32_t threads        = 1u;
     uint32_t loss_pct       = 50u;
     uint32_t single_k       = 0u;
     uint32_t block_bytes    = 1408u;
     bool     csv_mode       = false;
     bool     header_only    = false;
-    bool     with_v12       = true;
     bool     gate_mode      = false;
     bool     all_threads    = false;
     bool     stage_prof     = false;
@@ -1405,18 +1158,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Invalid --isa '%s'\n", argv[i]);
                 return 1;
             }
-        } else if (std::strcmp(argv[i], "--with-v12") == 0 && i + 1 < argc) {
-            uint32_t v = 1u;
-            if (!parse_u32_arg(argv[++i], 0u, 1u, &v)) {
-                std::fprintf(stderr, "Invalid --with-v12 '%s' (expected 0 or 1)\n", argv[i]);
-                return 1;
-            }
-            with_v12 = (v != 0u);
         } else {
             std::fprintf(stderr,
                          "Usage: %s [--threads 1..63|all] [--loss 0..99] [--k K] [--s S] "
                          "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon|neon_pmull] "
-                         "[--pin auto|intra|xccd] [--with-v12 0|1] [--stage-prof] [--csv] [--header] [--gate]\n",
+                         "[--pin auto|intra|xccd] [--stage-prof] [--csv] [--header] [--gate]\n",
                          argv[0]);
             return 1;
         }
@@ -1463,15 +1209,15 @@ int main(int argc, char** argv) {
     }
 
     if (!csv_mode) {
-        std::printf("=== Wirehair V3.0 Pure-Binary Pencil vs V2.0 vs V1.0 (ISA=%s, S=%u B, Loss=%u%%, Pin=%s, ExtraCap=32) ===\n",
+        std::printf("=== Wirehair V3.0 Pure-Binary Pencil Benchmark (ISA=%s, S=%u B, Loss=%u%%, Pin=%s, ExtraCap=32) ===\n",
                     active_isa, block_bytes, loss_pct, pin_policy_name(pin_mode));
         std::printf(
-            "%-4s | %6s | %3s | %6s | %6s | %6s | %6s | %6s | %6s | %11s | %11s | %13s | %13s | %s\n",
+            "%-4s | %6s | %3s | %6s | %6s | %6s | %6s | %6s | %6s | %13s | %s\n",
             "Reg", "K", "Thr", "ColdE", "WarmE", "WPrep", "EmitB", "TryDec", "FulDec",
-            "WH2 Enc/Dec", "WH1 Enc/Dec", "V3/Max(1,2)", "RAM Enc/Dec", "Gate"
+            "RAM Enc/Dec", "Verify"
         );
         std::printf(
-            "-----+--------+-----+--------+--------+--------+--------+--------+--------+-------------+-------------+---------------+---------------+-----\n"
+            "-----+--------+-----+--------+--------+--------+--------+--------+--------+---------------+-------\n"
         );
     }
 
@@ -1484,7 +1230,7 @@ int main(int argc, char** argv) {
         for (uint32_t K : k_list) {
             const PinPolicy need_policy = effective_pin_policy(pin_mode, t, K);
             if (!pool || (t > 1u && cur_policy != need_policy)) {
-                pool.reset();  // Restore caller affinity & join old workers BEFORE spawning new topology!
+                pool.reset();
                 pool.reset(new PersistentPool(t, need_policy));
                 cur_policy = need_policy;
                 WirehairV3Exec ex = pool->exec();
@@ -1495,7 +1241,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const CellResult r = bench_cell(*pool, K, block_bytes, loss_pct, t, isa_ov, with_v12, stage_prof);
+            const CellResult r = bench_cell(*pool, K, block_bytes, loss_pct, t, isa_ov, stage_prof);
             if (csv_mode) {
                 print_csv_row(r);
             } else {
@@ -1504,28 +1250,19 @@ int main(int argc, char** argv) {
                     print_stage_prof(r, *pool);
                 }
             }
-            if (with_v12 && t == 1u && K <= 60000u &&
-                r.v1_enc_gbs > 0.0 && r.v1_dec_gbs > 0.0 && r.v2_enc_gbs > 0.0 && r.v2_dec_gbs > 0.0) {
-                ++gate_checked;
-                if (!r.beats_incumbent || !r.verified) {
-                    ++gate_failures;
-                }
+            ++gate_checked;
+            if (!r.verified) {
+                ++gate_failures;
             }
         }
     }
 
-    if (!csv_mode && gate_checked > 0u) {
-        std::printf("\n1T Incumbent Supremacy Summary (K <= 60,000 vs max(WH1, WH2)): %u/%u WIN (%u FAIL)\n",
-                    gate_checked - gate_failures, gate_checked, gate_failures);
-    }
-
-    // P2A-P2-23: fail closed on --gate with 0 checked cells!
     if (gate_mode && gate_checked == 0u) {
-        std::fprintf(stderr, "FAIL (--gate): 0 incumbent-gated 1T cells were evaluated (refusing empty pass)!\n");
+        std::fprintf(stderr, "FAIL (--gate): 0 cells were evaluated (refusing empty pass)!\n");
         return 1;
     }
     if (gate_mode && gate_failures > 0u) {
-        std::fprintf(stderr, "FAIL (--gate): %u/%u 1T cell(s) regressed below max(WH1, WH2)!\n",
+        std::fprintf(stderr, "FAIL (--gate): %u/%u cell(s) failed verification or hot_alloc == 0!\n",
                      gate_failures, gate_checked);
         return 1;
     }

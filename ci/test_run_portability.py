@@ -25,12 +25,12 @@ class PortabilityRunnerTests(unittest.TestCase):
         self.assertEqual(
             "ELF32", run_portability.CROSS_TARGETS["i686"]["elf_class"])
         self.assertIn(
-            "allocation_overflow_test",
+            "wh3_c_consumer",
             run_portability.CROSS_TARGETS["i686"]["targets"])
         self.assertEqual(
             "scalar", run_portability.CROSS_TARGETS["riscv64"]["backend"])
         self.assertIn(
-            "gf256_inplace_test",
+            "test_wh3_surplus_prevalidate",
             run_portability.CROSS_TARGETS["aarch64"]["targets"])
 
     def test_pinned_version_families_are_bounded(self):
@@ -41,22 +41,28 @@ class PortabilityRunnerTests(unittest.TestCase):
         self.assertIsNone(
             run_portability.QEMU_VERSION_RE.search("qemu-x version 9.0.0"))
 
-    def test_validate_gf256_backend_distinguishes_neon_scalar_and_auxv(self):
-        run_portability.validate_gf256_backend(
-            {"GF256_TARGET_MOBILE": "", "GF256_TRY_NEON": "",
-             "LINUX_ARM": ""},
-            "neon", linux_arm=True)
-        run_portability.validate_gf256_backend(
-            {"GF256_TARGET_MOBILE": ""},
-            "scalar", linux_arm=False)
-        with self.assertRaisesRegex(RuntimeError, "backend mismatch"):
-            run_portability.validate_gf256_backend(
-                {"GF256_TARGET_MOBILE": ""},
-                "neon", linux_arm=False)
-        with self.assertRaisesRegex(RuntimeError, "auxv guard"):
-            run_portability.validate_gf256_backend(
-                {"GF256_TARGET_MOBILE": "", "LINUX_ARM": ""},
-                "scalar", linux_arm=False)
+    def test_validate_target_macros_distinguishes_neon_scalar_and_linux(self):
+        run_portability.validate_target_macros(
+            {"__aarch64__": "1", "__ARM_NEON": "1", "__linux__": "1"},
+            "neon",
+            linux_arm=True,
+        )
+        run_portability.validate_target_macros(
+            {"__aarch64__": "1", "__ARM_NEON": "1"},
+            "neon",
+            linux_arm=False,
+        )
+        run_portability.validate_target_macros(
+            {"__i386__": "1"},
+            "scalar",
+            linux_arm=False,
+        )
+        with self.assertRaisesRegex(RuntimeError, "SIMD"):
+            run_portability.validate_target_macros(
+                {"__aarch64__": "1", "__SSE3__": "1"},
+                "neon",
+                linux_arm=False,
+            )
 
     def test_validate_elf_header_checks_class_endian_and_machine(self):
         header = """
@@ -72,30 +78,30 @@ class PortabilityRunnerTests(unittest.TestCase):
 
     def test_macho_exports_strip_one_abi_underscore_and_reject_extras(self):
         parsed = run_portability.parse_macho_exports(
-            "_wirehair_decode\n_wirehair_free\n")
+            "_wirehair_v3_decoder_init\n_wirehair_v3_result_string\n")
         self.assertEqual(
-            frozenset({"wirehair_decode", "wirehair_free"}), parsed)
+            frozenset({"wirehair_v3_decoder_init", "wirehair_v3_result_string"}), parsed)
         self.assertIn(
             "_accidental_cpp_export",
             run_portability.parse_macho_exports(
-                "_wirehair_decode\n_accidental_cpp_export\n"))
+                "_wirehair_v3_decoder_init\n_accidental_cpp_export\n"))
 
     def test_export_map_parser_accepts_versioned_policy_and_rejects_wildcard(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "wirehair.map"
             path.write_text(
-                "WIREHAIR_2.0 { global: wirehair_decode; "
-                "wirehair_free; local: *; };\n",
+                "WIREHAIR_3.0 { global: wirehair_v3_decoder_init; "
+                "wirehair_v3_result_string; local: *; };\n",
                 encoding="ascii")
             self.assertEqual(
-                frozenset({"wirehair_decode", "wirehair_free"}),
+                frozenset({"wirehair_v3_decoder_init", "wirehair_v3_result_string"}),
                 run_portability.load_public_exports(path))
             path.write_text(
-                "WIREHAIR_2.0 { global: *; local: *; };\n",
+                "WIREHAIR_3.0 { global: *; local: *; };\n",
                 encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "malformed"):
                 run_portability.load_public_exports(path)
-        self.assertEqual(77, len(run_portability.load_public_exports()))
+        self.assertEqual(24, len(run_portability.load_public_exports()))
 
     def test_parser_exposes_native_and_cross_lanes_with_xcode_pin(self):
         cross = run_portability.parse_args([

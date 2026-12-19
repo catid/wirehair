@@ -1,62 +1,3 @@
-WIREHAIR_2.0 {
-    global:
-        wirehair_decode;
-        wirehair_decoder_becomes_encoder;
-        wirehair_decoder_create;
-        wirehair_decoder_create_ex;
-        wirehair_decoder_create_profile_ex;
-        wirehair_encode;
-        wirehair_encoder_create;
-        wirehair_encoder_create_ex;
-        wirehair_encoder_create_owned;
-        wirehair_encoder_create_owned_ex;
-        wirehair_encoder_create_profile_ex;
-        wirehair_encoder_detach_input;
-        wirehair_free;
-        wirehair_init_;
-        wirehair_k6_decode;
-        wirehair_k6_decoder_create;
-        wirehair_k6_encode;
-        wirehair_k6_encoder_create;
-        wirehair_k6_encoder_create_profile;
-        wirehair_k6_encoder_detach_input;
-        wirehair_k6_free;
-        wirehair_k6_profile_validate;
-        wirehair_k6_recover;
-        wirehair_recover;
-        wirehair_recover_block;
-        wirehair_recover_block_ex;
-        wirehair_result_string;
-        wirehair_small_decode;
-        wirehair_small_decoder_create;
-        wirehair_small_encode;
-        wirehair_small_encoder_create;
-        wirehair_small_encoder_create_profile;
-        wirehair_small_encoder_detach_input;
-        wirehair_small_free;
-        wirehair_small_profile_validate;
-        wirehair_small_recover;
-        wirehair_v2_decode;
-        wirehair_v2_decoder_create;
-        wirehair_v2_encode;
-        wirehair_v2_encoder_create;
-        wirehair_v2_encoder_create_profile;
-        wirehair_v2_encoder_create_profile_id;
-        wirehair_v2_encoder_create_profile_id_with_options;
-        wirehair_v2_encoder_create_profile_with_options;
-        wirehair_v2_encoder_create_with_options;
-        wirehair_v2_encoder_detach_input;
-        wirehair_v2_free;
-        wirehair_v2_profile_deserialize;
-        wirehair_v2_profile_serialize;
-        wirehair_v2_profile_validate;
-        wirehair_v2_recover;
-        wirehair_v2_result_string;
-        wirehair_wire_profile_init;
-    local:
-        *;
-};
-
 WIREHAIR_3.0 {
     global:
         wirehair_v3_active_isa_name;
@@ -83,4 +24,6 @@ WIREHAIR_3.0 {
         wirehair_v3_plan_init;
         wirehair_v3_plan_requirements;
         wirehair_v3_result_string;
-} WIREHAIR_2.0;
+    local:
+        *;
+};

@@ -3,7 +3,6 @@
     Compiled with -std=c99 -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror
 */
 
-#include <wirehair/wirehair.h>
 #include <wirehair/wirehair_v3.h>
 
 #include <stddef.h>
@@ -134,13 +133,6 @@ int main(void)
     uint32_t id = 0u;
     int rc = 1;
 
-    /* Coexistence check: WIREHAIR_VERSION must remain 2 and legacy init must succeed */
-    if (WIREHAIR_VERSION != 2 ||
-        wirehair_init() != Wirehair_Success ||
-        wirehair_result_string(Wirehair_Success) == NULL) {
-        fprintf(stderr, "WIREHAIR_2.0 coexistence check failed (WIREHAIR_VERSION=%d)\n", WIREHAIR_VERSION);
-        return 1;
-    }
     if (WIREHAIR_V3_MIN_BLOCKS != 2u ||
         WIREHAIR_V3_MAX_BLOCKS != 262144u ||
         WIREHAIR_V3_MIN_BLOCK_BYTES != 7u ||
