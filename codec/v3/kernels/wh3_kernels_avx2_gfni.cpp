@@ -2131,6 +2131,7 @@ bool avx2_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                                  shared_stage, x_t_keep)) {
         return false;
     }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
 
     if (plan->rank_r > 0u) {
         if (plan->free_f > 0u) {

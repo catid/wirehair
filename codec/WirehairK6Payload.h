@@ -16,6 +16,13 @@ static const std::uint64_t kFromHardware = UINT64_C(0x43e06c2ef2283088);
 // Requires the initialized shared GF runtime. Exactly six readable pointers,
 // six readable scale bytes and two readable bytes per source. Readable source
 // spans may overlap each other; the two-byte output is disjoint from all input.
+enum class Backend : std::uint8_t {
+    Scalar = 0,
+    Neon   = 1,
+    Gfni   = 2
+};
+
+Backend ActiveBackend();
 bool Available();
 void Scalar(void* output, const void* const* sources, const std::uint8_t* scales);
 void Apply(void* output, const void* const* sources, const std::uint8_t* scales);

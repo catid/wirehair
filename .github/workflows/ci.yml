@@ -136,8 +136,10 @@ jobs:
       - name: Run strict NEON, V3, golden, ISA audit, and package gates
         run: |
           python3 ci/run_portability.py native-arm64 --build-dir build/ci-portability-arm64 --install-dir build/install-portability-arm64 --jobs 2
-          cmake --build build/ci-portability-arm64 --parallel 2 --target wh3_c_consumer test_wh3
+          cmake --build build/ci-portability-arm64 --parallel 2 --target wh3_c_consumer test_wh3 test_wh3_surplus_prevalidate k6_payload_test
           ./build/ci-portability-arm64/wh3_c_consumer
+          ./build/ci-portability-arm64/k6_payload_test --require-neon
+          ./build/ci-portability-arm64/test_wh3_surplus_prevalidate
           ./build/ci-portability-arm64/test_wh3 --fast
           python3 -B scripts/audit_isa.py --build-dir build/ci-portability-arm64 --require-shared
 

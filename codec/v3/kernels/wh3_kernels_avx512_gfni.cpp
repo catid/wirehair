@@ -3705,6 +3705,7 @@ bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                                    shared_stage, x_t_keep, fuse_rhs_transpose)) {
         return false;
     }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
 
     // 5. Pivot inactive back-sub: d_piv = w ^ Y * d_free (fused exact-rank store directly into d_piv_base!)
     if (plan->rank_r > 0u) {

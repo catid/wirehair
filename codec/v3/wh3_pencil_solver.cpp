@@ -1712,7 +1712,7 @@ inline Wh3SparseStripPlanT<ColIdx> make_strip_plan(const Wh3PcParams& pm,
         sys.pkt_count, pm.rule.max_supp_deg,
         sys.rank_r, sys.free_f, sys.q_chk,
         sys.q_blk, sys.r_blk, sys.f_blk, sys.chk_blk, sys.m3_blk, h2_blk,
-        sys.num_piv_runs, sys.reindexed_d_stripe, {0u, 0u, 0u},
+        sys.num_piv_runs, sys.reindexed_d_stripe, 0u, {0u, 0u},
         sys.precode_offsets, sys.precode_cols, sys.rx_supp, nullptr,
         sys.piv4_cols, sys.piv4_lo16, sys.piv4_hi4, sys.piv_run_lens, sys.res5_cols,
         sys.tag_coords_3, sys.C, sys.O, sys.piv_cols, sys.free_cols,
@@ -4484,6 +4484,7 @@ bool solve_tail_lane_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
     if (!tail_execute_pencil(plan->pencil, plan->orig_A, plan->orig_B, rh_buf, if_buf, stage_tail, tail_bytes)) {
         return false;
     }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
 
     if (plan->rank_r > 0u && plan->free_f > 0u) {
         const size_t f_padded = static_cast<size_t>(plan->f_blk) * 8u;
@@ -8160,7 +8161,8 @@ WH3_NOINLINE WirehairV3Result pc_decoder_prevalidate_core(Wh3DecoderBase* dec,
         : (d_stripe + d_str_b);
     uint8_t* shared   = use_stack_shared ? opt_stack_shared : (d_stripe + d_str_b + w_buf_b);
 
-    const Wh3SparseStripPlanT<ColIdx> sp = make_strip_plan<ColIdx>(pm, *sys);
+    Wh3SparseStripPlanT<ColIdx> sp = make_strip_plan<ColIdx>(pm, *sys);
+    sp.checks_only = 1u;
     for (uint32_t s = 0u; s < num_strips_64; ++s) {
         const size_t off = static_cast<size_t>(s) * 64u;
         const size_t rem = static_cast<size_t>(u64_bytes) - off;

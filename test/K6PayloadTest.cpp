@@ -332,13 +332,23 @@ void ExactSpans()
 int main(int argc, char** argv)
 {
     if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--require-gfni") != 0 &&
+                      std::strcmp(argv[1], "--require-neon") != 0 &&
                       std::strcmp(argv[1], "--expect-scalar") != 0)) {
-        std::cerr << "usage: --require-gfni | --expect-scalar\n";
+        std::cerr << "usage: --require-gfni | --require-neon | --expect-scalar\n";
         return 2;
     }
     try {
         Check(gf256_init() == 0 && GF256Ctx.Polynomial == 0x14d, "shared ordinary GF256 runtime");
-        Check(argc == 1 || N::Available() == (std::strcmp(argv[1], "--require-gfni") == 0), "requested GFNI/scalar path");
+        if (argc == 2) {
+            const N::Backend backend = N::ActiveBackend();
+            if (std::strcmp(argv[1], "--require-gfni") == 0) {
+                Check(backend == N::Backend::Gfni && N::Available(), "requested GFNI path");
+            } else if (std::strcmp(argv[1], "--require-neon") == 0) {
+                Check(backend == N::Backend::Neon && !N::Available(), "requested NEON path");
+            } else {
+                Check(backend == N::Backend::Scalar && !N::Available(), "requested scalar path");
+            }
+        }
         Basis(); Arithmetic(); AlignmentsAndAliases(); Fallback(); ExactSpans();
 #ifdef WH_COUNT
         CounterParity();
