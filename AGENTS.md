@@ -65,25 +65,6 @@ bugs, edge cases, and incorrect assumptions before declaring the pass complete.
 After making code edits, always do repeated bug fix passes until a full pass
 finds no bugs.
 
-## WH2 Field Architecture
-
-WH2 must not use GF(2^16), GF(65536), extension-field completion rows, or the
-former mixed GF(256)/GF(2^16) profile in production code, experiments,
-benchmarks, documentation, or future Beads work.  The project objective is no
-more than 1% decode failure under a frozen loss/overhead contract, zero bad
-construction seeds across hard-pattern validation for every K, and encoder and
-decoder performance faster than Wirehair1 throughout the validated K ranges.
-GF(256) is sufficient for that target.  Prefer GF(256) rows, denser binary
-structure, scheduling improvements, and post-selection seed repair.  Retain
-cheap, bounded experiments that can quickly screen plausible improvements, but
-require a passing short screen before launching expensive all-K campaigns.
-
-Treat all historical mixed-field results as rejected, non-promotional evidence.
-Do not revive, port, optimize, benchmark, or create follow-up tasks for GF(2^16)
-without an explicit new user instruction reversing this decision.  Retired wire
-profile identifiers must fail safely and must never be silently reinterpreted as
-a different equation system.
-
 ## External Max-Effort Planning and Review
 
 When the user authorizes Claude/Fable, use it as a read-only planning and
@@ -165,15 +146,15 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 Before committing or pushing **any** edit to `README.md`, `BENCHMARKS.md`, `math.md`, `math_details.md`, or `docs/math/*.md`, run the 3-stage live-GitHub + real-MathJax-v3 verifier (browser-exact single-unescape + `<pre lang="math">` rejection) and require `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`:
 
 ```bash
-python3 -B scripts/verify_github_math.py README.md docs/BENCHMARKS.md math.md math_details.md docs/math
+python3 -B scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_details.md docs/math
 ```
 
 ## Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** `WIREHAIR_3.0` (`K = 2..262,144`) is 100% pure-binary `GF(2)` sparse-XOR DSU peeling (`deg = 6` for `K <= 1,024`, `deg = 5` for `K > 1,024`) + 3-bucket tag scatter + `8x8` M4RI bit-panels + adaptive `h in {32, 48}`-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip) across 8 ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, `Scalar`); `WIREHAIR_2.0` (`53` exports, `0x14D`) is frozen untouched.
-- **Banned Regressions:** Zero `GF(2^8)`/`GF(2^16)`/`GF(2^32)` math in V3, zero dense `O(h^3)` per-strip `GF(2^64)` matvecs, zero `< 64 B` AVX-512 strips, zero `< 100%` `L99` missing-source support cache caps, zero single-strip `63T` spin barriers, zero ARMv8 Crypto `pmull .1q`/SVE/`eor3` in baseline NEON.
-- **Primary Floors:** `1T` & `MT` encode/decode `>= max(WH1, WH2)` across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); `77` ABI exports (`53` V2 + `24` V3); `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
+- **Core Invariants:** Pure Wirehair V3 (`WIREHAIR_3.0`, `K = 2..262,144`) — 100% pure-binary `GF(2)` sparse-XOR DSU peeling (`deg = 6` for `K <= 1,024`, `deg = 5` for `K > 1,024`) + 3-bucket tag scatter + `8x8` M4RI bit-panels + adaptive `h in {32, 48}`-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip) across 8 ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, `Scalar`). Legacy Wirehair generations are retired to `archive/wirehair-v1-v2`.
+- **Banned Regressions:** Zero `GF(2^8)`/`GF(2^16)`/`GF(2^32)` math, zero dense `O(h^3)` per-strip `GF(2^64)` matvecs, zero `< 64 B` AVX-512 strips, zero `< 100%` `L99` missing-source support cache caps, zero single-strip `63T` spin barriers, zero ARMv8 Crypto `pmull .1q`/SVE/`eor3` in baseline NEON.
+- **Primary Floors:** `1T` & `MT` encode/decode `>=` frozen historical `1T` `AVX-512+GFNI` incumbent floors across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); exact `24` `WIREHAIR_3.0` ABI exports; `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
 1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.

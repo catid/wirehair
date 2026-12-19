@@ -18,62 +18,6 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Frozen exact ABI symbol manifests (prevents synchronized rename/deletion in abi/wirehair.map!)
-FROZEN_WIREHAIR_2_0_EXPORTS: FrozenSet[str] = frozenset({
-    "wirehair_decode",
-    "wirehair_decoder_becomes_encoder",
-    "wirehair_decoder_create",
-    "wirehair_decoder_create_ex",
-    "wirehair_decoder_create_profile_ex",
-    "wirehair_encode",
-    "wirehair_encoder_create",
-    "wirehair_encoder_create_ex",
-    "wirehair_encoder_create_owned",
-    "wirehair_encoder_create_owned_ex",
-    "wirehair_encoder_create_profile_ex",
-    "wirehair_encoder_detach_input",
-    "wirehair_free",
-    "wirehair_init_",
-    "wirehair_k6_decode",
-    "wirehair_k6_decoder_create",
-    "wirehair_k6_encode",
-    "wirehair_k6_encoder_create",
-    "wirehair_k6_encoder_create_profile",
-    "wirehair_k6_encoder_detach_input",
-    "wirehair_k6_free",
-    "wirehair_k6_profile_validate",
-    "wirehair_k6_recover",
-    "wirehair_recover",
-    "wirehair_recover_block",
-    "wirehair_recover_block_ex",
-    "wirehair_result_string",
-    "wirehair_small_decode",
-    "wirehair_small_decoder_create",
-    "wirehair_small_encode",
-    "wirehair_small_encoder_create",
-    "wirehair_small_encoder_create_profile",
-    "wirehair_small_encoder_detach_input",
-    "wirehair_small_free",
-    "wirehair_small_profile_validate",
-    "wirehair_small_recover",
-    "wirehair_v2_decode",
-    "wirehair_v2_decoder_create",
-    "wirehair_v2_encode",
-    "wirehair_v2_encoder_create",
-    "wirehair_v2_encoder_create_profile",
-    "wirehair_v2_encoder_create_profile_id",
-    "wirehair_v2_encoder_create_profile_id_with_options",
-    "wirehair_v2_encoder_create_profile_with_options",
-    "wirehair_v2_encoder_create_with_options",
-    "wirehair_v2_encoder_detach_input",
-    "wirehair_v2_free",
-    "wirehair_v2_profile_deserialize",
-    "wirehair_v2_profile_serialize",
-    "wirehair_v2_profile_validate",
-    "wirehair_v2_recover",
-    "wirehair_v2_result_string",
-    "wirehair_wire_profile_init",
-})
-
 FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_active_isa_name",
     "wirehair_v3_decoder_commit_slot",
@@ -101,7 +45,7 @@ FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_result_string",
 })
 
-if len(FROZEN_WIREHAIR_2_0_EXPORTS) != 53 or len(FROZEN_WIREHAIR_3_0_EXPORTS) != 24:
+if len(FROZEN_WIREHAIR_3_0_EXPORTS) != 24:
     raise RuntimeError("Corrupted frozen ABI manifest constants")
 
 # Standalone AVX-512 opmask instructions (forbidden in AVX2_GFNI, AVX2, SSSE3, and baseline x86 — P2A-P1-27):
@@ -1730,9 +1674,9 @@ def run_parser_selftest() -> None:
     expect(not FORBIDDEN_GF8_GFNI_MNEMONIC.match("vgf2p8affineqb"), "falsely banned vgf2p8affineqb")
 
     # Mach-O nm -gU export parser & @rsp + -march=native check:
-    macho_nm_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted(FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS))
+    macho_nm_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted(FROZEN_WIREHAIR_3_0_EXPORTS))
     mo_syms, mo_errs = parse_macho_nm_exports(macho_nm_txt)
-    expect(not mo_errs and mo_syms == (FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS),
+    expect(not mo_errs and mo_syms == FROZEN_WIREHAIR_3_0_EXPORTS,
            f"Mach-O export parser failed: {mo_errs}")
 
     with tempfile.TemporaryDirectory() as td_rsp:
@@ -1750,19 +1694,30 @@ def run_parser_selftest() -> None:
         _, cc_errs = audit_compile_commands(Path(td_rsp))
         expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
 
-    # Verify frozen 53+24 symbol sets reject synchronized rename in wirehair.map:
+    # Verify frozen 24-symbol WIREHAIR_3.0 set rejects synchronized rename and legacy WIREHAIR_2.0 blocks:
     with tempfile.TemporaryDirectory() as td_map:
         bad_map = Path(td_map) / "wirehair.map"
-        v2_lines = "\n".join(f"    {s};" for s in sorted(FROZEN_WIREHAIR_2_0_EXPORTS))
         v3_mod = (set(FROZEN_WIREHAIR_3_0_EXPORTS) - {"wirehair_v3_result_string"}) | {"wirehair_v3_renamed_fn"}
         v3_lines = "\n".join(f"    {s};" for s in sorted(v3_mod))
         bad_map.write_text(
-            f"WIREHAIR_2.0 {{\n  global:\n{v2_lines}\n  local:\n    *;\n}};\n"
-            f"WIREHAIR_3.0 {{\n  global:\n{v3_lines}\n}} WIREHAIR_2.0;\n",
+            f"WIREHAIR_3.0 {{\n  global:\n{v3_lines}\n  local:\n    *;\n}};\n",
             encoding="utf-8",
         )
-        m_v2, m_v3 = parse_expected_map_symbols(bad_map)
-        expect(m_v2 == FROZEN_WIREHAIR_2_0_EXPORTS and m_v3 != FROZEN_WIREHAIR_3_0_EXPORTS, "frozen ABI selftest failed")
+        m_v3 = parse_expected_map_symbols(bad_map)
+        expect(m_v3 != FROZEN_WIREHAIR_3_0_EXPORTS, "frozen ABI selftest failed")
+        legacy_map = Path(td_map) / "legacy.map"
+        good_v3_lines = "\n".join(f"    {s};" for s in sorted(FROZEN_WIREHAIR_3_0_EXPORTS))
+        legacy_map.write_text(
+            f"WIREHAIR_2.0 {{\n  global:\n    wirehair_init_;\n}};\n"
+            f"WIREHAIR_3.0 {{\n  global:\n{good_v3_lines}\n  local:\n    *;\n}};\n",
+            encoding="utf-8",
+        )
+        caught_legacy = False
+        try:
+            parse_expected_map_symbols(legacy_map)
+        except RuntimeError:
+            caught_legacy = True
+        expect(caught_legacy, "failed to reject legacy WIREHAIR_2.0 block in wirehair.map")
 
     # Encoded 64-bit EM_AARCH64 ET_REL ELF negative self-test (tests real llvm-objdump decoding of 4 post-ARMv8.0 ops):
     if shutil.which("llvm-objdump-20") or shutil.which("llvm-objdump"):
@@ -1954,26 +1909,25 @@ def audit_objects(
     return len(v3_objs), errors
 
 
-def parse_expected_map_symbols(map_path: Path) -> Tuple[Set[str], Set[str]]:
+def parse_expected_map_symbols(map_path: Path) -> Set[str]:
     text = map_path.read_text(encoding="utf-8")
-    v2_block = re.search(r"WIREHAIR_2\.0\s*\{([^}]*)\}", text, re.S)
-    v3_block = re.search(r"WIREHAIR_3\.0\s*\{([^}]*)\}", text, re.S)
-    if not v2_block or not v3_block:
-        raise RuntimeError(f"Failed to parse version blocks in {map_path}")
-
-    def extract_syms(blk: str) -> Set[str]:
-        out: Set[str] = set()
-        for raw in blk.splitlines():
-            s = raw.split("#", 1)[0].strip()
-            if not s or s in ("global:", "local:", "*;"):
-                continue
-            if s.endswith(";"):
-                name = s[:-1].strip()
-                if name and name != "*":
-                    out.add(name)
-        return out
-
-    return extract_syms(v2_block.group(1)), extract_syms(v3_block.group(1))
+    cleaned = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    blocks = re.findall(r"([A-Za-z0-9_.]+)\s*\{([^}]*)\}\s*([A-Za-z0-9_.]*)\s*;", cleaned, re.S)
+    if len(blocks) != 1 or blocks[0][0] != "WIREHAIR_3.0" or blocks[0][2] != "":
+        raise RuntimeError(f"Expected single unchained WIREHAIR_3.0 version block in {map_path}")
+    blk = blocks[0][1]
+    if "local:" not in blk or "*;" not in blk:
+        raise RuntimeError(f"Missing local: *; catch-all in {map_path}")
+    out: Set[str] = set()
+    for raw in blk.splitlines():
+        s = raw.strip()
+        if not s or s in ("global:", "local:", "*;"):
+            continue
+        if s.endswith(";"):
+            name = s[:-1].strip()
+            if name and name != "*":
+                out.add(name)
+    return out
 
 
 def parse_header_v3_exports(header_path: Path) -> Set[str]:
@@ -1984,24 +1938,21 @@ def parse_header_v3_exports(header_path: Path) -> Set[str]:
     return set(syms)
 
 
-def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tuple[int, int, List[str]]:
+def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tuple[int, List[str]]:
     errors: List[str] = []
     if not so_path.exists():
-        return 0, 0, [f"Shared library {so_path} does not exist"]
+        return 0, [f"Shared library {so_path} does not exist"]
     map_path = REPO_ROOT / "abi" / "wirehair.map"
     hdr_path = REPO_ROOT / "include" / "wirehair" / "wirehair_v3.h"
     if not map_path.is_file():
-        return 0, 0, [f"Missing version map {map_path}"]
+        return 0, [f"Missing version map {map_path}"]
     if not hdr_path.is_file():
-        return 0, 0, [f"Missing public V3 header {hdr_path}"]
+        return 0, [f"Missing public V3 header {hdr_path}"]
 
-    exp_v2, exp_v3 = parse_expected_map_symbols(map_path)
-    if exp_v2 != FROZEN_WIREHAIR_2_0_EXPORTS:
-        errors.append(
-            f"{map_path}: WIREHAIR_2.0 manifest drift vs frozen 53-symbol ABI! "
-            f"missing={sorted(FROZEN_WIREHAIR_2_0_EXPORTS - exp_v2)}, "
-            f"extra={sorted(exp_v2 - FROZEN_WIREHAIR_2_0_EXPORTS)}"
-        )
+    try:
+        exp_v3 = parse_expected_map_symbols(map_path)
+    except RuntimeError as exc:
+        return 0, [str(exc)]
     if exp_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
             f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 24-symbol ABI! "
@@ -2026,13 +1977,12 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tu
         res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
         got_all, mo_errs = parse_macho_nm_exports(res.stdout)
         errors.extend(f"{so_path}: {e}" for e in mo_errs)
-        exp_all = FROZEN_WIREHAIR_2_0_EXPORTS | FROZEN_WIREHAIR_3_0_EXPORTS
-        if got_all != exp_all:
+        if got_all != FROZEN_WIREHAIR_3_0_EXPORTS:
             errors.append(
-                f"{so_path}: Mach-O export mismatch: missing={sorted(exp_all - got_all)}, "
-                f"extra={sorted(got_all - exp_all)}"
+                f"{so_path}: Mach-O export mismatch: missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - got_all)}, "
+                f"extra={sorted(got_all - FROZEN_WIREHAIR_3_0_EXPORTS)}"
             )
-        return len(FROZEN_WIREHAIR_2_0_EXPORTS), len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
+        return len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
 
     res = subprocess.run(
         [pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm"), "-D", "--defined-only", "--extern-only", "--format=posix", str(so_path)],
@@ -2040,7 +1990,6 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tu
         capture_output=True,
         text=True,
     )
-    got_v2: Set[str] = set()
     got_v3: Set[str] = set()
     other: List[str] = []
     for raw in res.stdout.splitlines():
@@ -2050,34 +1999,23 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tu
         parts = line.split()
         tok = parts[0]
         sym_type = parts[1] if len(parts) >= 2 else "?"
-        if tok in (
-            "WIREHAIR_2.0",
-            "WIREHAIR_2.0@@WIREHAIR_2.0",
-            "WIREHAIR_3.0",
-            "WIREHAIR_3.0@@WIREHAIR_3.0",
-        ):
+        if tok in ("WIREHAIR_3.0", "WIREHAIR_3.0@@WIREHAIR_3.0"):
             if sym_type != "A":
                 errors.append(f"{so_path}: version marker '{tok}' has non-A type '{sym_type}'")
             continue
         if sym_type not in ("T", "i", "W"):
             errors.append(f"{so_path}: exported symbol '{tok}' has non-function type '{sym_type}'")
-        if tok.endswith("@@WIREHAIR_2.0"):
-            got_v2.add(tok[: -len("@@WIREHAIR_2.0")])
-        elif tok.endswith("@@WIREHAIR_3.0"):
+        if tok.endswith("@@WIREHAIR_3.0"):
             got_v3.add(tok[: -len("@@WIREHAIR_3.0")])
         else:
             other.append(tok)
-    if got_v2 != FROZEN_WIREHAIR_2_0_EXPORTS:
-        errors.append(
-            f"{so_path}: WIREHAIR_2.0 symbol set mismatch: missing={sorted(FROZEN_WIREHAIR_2_0_EXPORTS - got_v2)}, extra={sorted(got_v2 - FROZEN_WIREHAIR_2_0_EXPORTS)}"
-        )
     if got_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
             f"{so_path}: WIREHAIR_3.0 symbol set mismatch: missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - got_v3)}, extra={sorted(got_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
     if other:
         errors.append(f"{so_path}: unexpected unversioned/foreign exports: {other}")
-    return len(FROZEN_WIREHAIR_2_0_EXPORTS), len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
+    return len(FROZEN_WIREHAIR_3_0_EXPORTS), errors
 
 
 def main() -> int:
@@ -2099,7 +2037,7 @@ def main() -> int:
         print(
             "PASS: audit_isa.py GNU+LLVM x86/ARM64 parser, EVEX/AVX-512VL/opmask, "
             "ZMM/Q spill (incl. call-loops/stnp/baseline-ARM), BUG-05/C-BUG-04 krylov+outlined vpclmulqdq, "
-            "pure-binary GFNI, @rsp/-march=native & frozen 53+24 ELF/Mach-O ABI self-tests passed."
+            "pure-binary GFNI, @rsp/-march=native & frozen 24-symbol WIREHAIR_3.0 ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -2114,7 +2052,6 @@ def main() -> int:
     n_objs = 0
     verified_cc = False
     verified_shared = False
-    n_v2 = 0
     n_v3 = 0
 
     if args.build_dir is not None:
@@ -2130,7 +2067,7 @@ def main() -> int:
             if not so.exists():
                 errs.append(f"Explicit --shared-lib {so} does not exist")
             else:
-                n_v2, n_v3, s_errs = audit_shared_lib(so, args.expected_v3_exports)
+                n_v3, s_errs = audit_shared_lib(so, args.expected_v3_exports)
                 errs.extend(s_errs)
                 verified_shared = True
         else:
@@ -2142,7 +2079,7 @@ def main() -> int:
                 if p.is_file() or p.is_symlink()
             ]
             if cands:
-                n_v2, n_v3, s_errs = audit_shared_lib(cands[0], args.expected_v3_exports)
+                n_v3, s_errs = audit_shared_lib(cands[0], args.expected_v3_exports)
                 errs.extend(s_errs)
                 verified_shared = True
             elif args.require_shared:
@@ -2151,7 +2088,7 @@ def main() -> int:
         if not args.shared_lib.exists():
             errs.append(f"Explicit --shared-lib {args.shared_lib} does not exist")
         else:
-            n_v2, n_v3, s_errs = audit_shared_lib(args.shared_lib, args.expected_v3_exports)
+            n_v3, s_errs = audit_shared_lib(args.shared_lib, args.expected_v3_exports)
             errs.extend(s_errs)
             verified_shared = True
 
@@ -2182,7 +2119,7 @@ def main() -> int:
     if verified_cc:
         parts.append("compile_commands verified (C++20 -fno-exceptions -fno-rtti -fno-lto, 0 -march=native)")
     if verified_shared:
-        parts.append(f"shared-lib ABI verified ({n_v2} WIREHAIR_2.0 + {n_v3} WIREHAIR_3.0 exports)")
+        parts.append(f"shared-lib ABI verified ({n_v3} WIREHAIR_3.0 exports)")
     elif args.build_dir is not None:
         parts.append("shared-lib ABI not checked (no shared lib present)")
 

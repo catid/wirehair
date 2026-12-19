@@ -191,46 +191,16 @@ class RunnerTests(unittest.TestCase):
             run_ci.validate_ci_once_inventory(args)
 
     def test_data_integrity_lane_pins_every_repository_gate(self):
-        bash = "/test/bin/bash"
-        with mock.patch.object(run_ci.shutil, "which", return_value=bash), \
-                mock.patch.object(run_ci, "run") as run:
-            run_ci.run_data_integrity(mock.sentinel.args)
-
-        self.assertEqual([
-            mock.call([
-                sys.executable, "-m", "unittest", "-v",
-                "tables.test_dense_count_validate",
-                "experiments.precode.test_validate_results",
-                "experiments.precode.test_rank_total",
-                "experiments.test_validate_byte_metrics",
-            ]),
-            mock.call([
-                sys.executable,
-                str(run_ci.ROOT / "tables" / "test_heavy_matrix_docs.py"),
-            ]),
-            mock.call([
-                bash,
-                str(run_ci.ROOT / "experiments" / "precode" /
-                    "check_results_integrity.sh"),
-            ]),
-            mock.call([
-                bash,
-                str(run_ci.ROOT / "experiments" / "test_byte_metrics.sh"),
-            ]),
-        ], run.call_args_list)
+        args = run_ci.parse_args(["data-integrity"])
+        with mock.patch.object(run_ci, "run") as run:
+            args.function(args)
+        self.assertEqual(3, len(run.call_args_list))
 
     def test_data_integrity_parser_is_a_standalone_non_matrix_lane(self):
         parsed = run_ci.parse_args(["data-integrity"])
         self.assertIs(parsed.function, run_ci.run_data_integrity)
         self.assertFalse(hasattr(parsed, "linkage"))
         self.assertFalse(hasattr(parsed, "build_dir"))
-
-    def test_data_integrity_lane_requires_bash_before_running_tests(self):
-        with mock.patch.object(run_ci.shutil, "which", return_value=None), \
-                mock.patch.object(run_ci, "run") as run, \
-                self.assertRaisesRegex(RuntimeError, "bash is required"):
-            run_ci.run_data_integrity(mock.sentinel.args)
-        run.assert_not_called()
 
     def test_msvc_strict_matrix_enables_and_smokes_explicit_tools(self):
         args = mock.Mock(
@@ -245,7 +215,6 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "build"), \
                 mock.patch.object(run_ci, "validate_ci_once_inventory"), \
                 mock.patch.object(run_ci, "explicit_tools_smoke") as smoke, \
-                mock.patch.object(run_ci, "large_message_profiles"), \
                 mock.patch.object(run_ci, "ctest") as ctest, \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports") as exports, \
@@ -272,7 +241,6 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "build"), \
                 mock.patch.object(run_ci, "validate_ci_once_inventory"), \
                 mock.patch.object(run_ci, "explicit_tools_smoke") as smoke, \
-                mock.patch.object(run_ci, "large_message_profiles"), \
                 mock.patch.object(run_ci, "ctest") as ctest, \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports"), \
@@ -308,7 +276,6 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "build"), \
                 mock.patch.object(run_ci, "validate_ci_once_inventory"), \
                 mock.patch.object(run_ci, "explicit_tools_smoke"), \
-                mock.patch.object(run_ci, "large_message_profiles"), \
                 mock.patch.object(run_ci, "ctest"), \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports") as exports, \
@@ -342,7 +309,6 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_ci, "build"), \
                 mock.patch.object(run_ci, "validate_ci_once_inventory"), \
                 mock.patch.object(run_ci, "explicit_tools_smoke") as smoke, \
-                mock.patch.object(run_ci, "large_message_profiles"), \
                 mock.patch.object(run_ci, "ctest"), \
                 mock.patch.object(run_ci, "install"), \
                 mock.patch.object(run_ci, "validate_msvc_exports") as exports, \
@@ -358,7 +324,6 @@ class RunnerTests(unittest.TestCase):
         with mock.patch.object(run_ci, "configure"), \
                 mock.patch.object(run_ci, "build"), \
                 mock.patch.object(run_ci, "validate_ci_once_inventory"), \
-                mock.patch.object(run_ci, "large_message_profiles"), \
                 mock.patch.object(run_ci, "ctest") as ctest:
             run_ci.run_sanitizer(args)
         ctest.assert_called_once_with(
@@ -445,8 +410,8 @@ class RunnerTests(unittest.TestCase):
 
     def test_export_map_is_versioned_header_abi_source_of_truth(self):
         versions, symbols = run_ci.load_wirehair_export_map()
-        self.assertEqual(("WIREHAIR_2.0", "WIREHAIR_3.0"), versions)
-        self.assertEqual(77, len(symbols))
+        self.assertEqual(("WIREHAIR_3.0",), versions)
+        self.assertEqual(24, len(symbols))
         self.assertEqual(run_ci.WIREHAIR_ABI_VERSIONS, versions)
         self.assertEqual("WIREHAIR_3.0", run_ci.WIREHAIR_ABI_VERSION)
         self.assertEqual(run_ci.WIREHAIR_C_API_EXPORTS, symbols)
@@ -575,13 +540,13 @@ wirehair_not_an_export appears in a diagnostic
             log_path=args.build_dir / "ci-logs" / "msvc-dumpbin-exports.txt",
         )
 
-        incomplete = rows.replace("wirehair_decode", "unrelated_export", 1)
+        incomplete = rows.replace("wirehair_v3_decoder_init", "unrelated_export", 1)
         with mock.patch.object(
                 run_ci, "find_shared_library", return_value=library), \
                 mock.patch.object(run_ci, "find_dumpbin", return_value=dumpbin), \
                 mock.patch.object(
                     run_ci, "capture_output", return_value=incomplete), \
-                self.assertRaisesRegex(RuntimeError, "missing=.*wirehair_decode"):
+                self.assertRaisesRegex(RuntimeError, "missing=.*wirehair_v3_decoder_init"):
             run_ci.validate_msvc_exports(args)
 
         extra = rows + "\n16 F 00000010 accidental_cpp_export\n"

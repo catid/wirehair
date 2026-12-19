@@ -27,8 +27,8 @@ CROSS_TARGETS = {
         "elf_data": "little endian",
         "elf_machine": "AArch64",
         "backend": "neon",
-        "targets": ("gf256_inplace_test", "portability_roundtrip_test"),
-        "test_regex": r"^(gf256_inplace_test|portability_roundtrip_test)$",
+        "targets": ("wh3_c_consumer", "test_wh3_surplus_prevalidate"),
+        "test_regex": r"^(wh3_c_consumer|test_wh3_surplus_prevalidate)$",
     },
     "i686": {
         "triplet": "i686-linux-gnu",
@@ -39,8 +39,8 @@ CROSS_TARGETS = {
         "elf_data": "little endian",
         "elf_machine": "Intel 80386",
         "backend": "scalar",
-        "targets": ("allocation_overflow_test", "portability_roundtrip_test"),
-        "test_regex": r"^(allocation_overflow_test|portability_roundtrip_test)$",
+        "targets": ("wh3_c_consumer", "test_wh3_surplus_prevalidate"),
+        "test_regex": r"^(wh3_c_consumer|test_wh3_surplus_prevalidate)$",
     },
     "s390x": {
         "triplet": "s390x-linux-gnu",
@@ -51,8 +51,8 @@ CROSS_TARGETS = {
         "elf_data": "big endian",
         "elf_machine": "IBM S/390",
         "backend": "scalar",
-        "targets": ("heavy_window_test", "portability_roundtrip_test"),
-        "test_regex": r"^(heavy_window_test|portability_roundtrip_test)$",
+        "targets": ("wh3_c_consumer",),
+        "test_regex": r"^wh3_c_consumer$",
     },
     "riscv64": {
         "triplet": "riscv64-linux-gnu",
@@ -63,8 +63,8 @@ CROSS_TARGETS = {
         "elf_data": "little endian",
         "elf_machine": "RISC-V",
         "backend": "scalar",
-        "targets": ("portability_roundtrip_test",),
-        "test_regex": r"^portability_roundtrip_test$",
+        "targets": ("wh3_c_consumer",),
+        "test_regex": r"^wh3_c_consumer$",
     },
 }
 
@@ -162,10 +162,10 @@ def require_version(executable, arguments, expected, description):
 def compiler_macros(cxx):
     output = capture([
         cxx,
-        "-std=c++11",
+        "-std=c++20",
         "-I", ROOT,
         "-dM", "-E", "-x", "c++",
-        "-include", ROOT / "gf256.h",
+        "-include", ROOT / "include" / "wirehair" / "wirehair_v3.h",
         "-",
     ], input_text="", echo=False)
     macros = {}
@@ -176,43 +176,31 @@ def compiler_macros(cxx):
     return macros
 
 
-def validate_gf256_backend(macros, expected_backend, *, linux_arm):
-    if "GF256_TARGET_MOBILE" not in macros:
-        raise RuntimeError("non-x86 portability target did not select portable GF256")
-    has_neon = "GF256_TRY_NEON" in macros
+def validate_target_macros(macros, expected_backend, *, linux_arm):
+    has_neon = ("__ARM_NEON" in macros) or ("__ARM_NEON__" in macros) or ("__aarch64__" in macros)
     if (expected_backend == "neon") != has_neon:
         raise RuntimeError(
-            "GF256 backend mismatch: expected %s, GF256_TRY_NEON=%s" %
+            "Target SIMD macro mismatch: expected %s, neon=%s" %
             (expected_backend, has_neon))
-    has_linux_arm = "LINUX_ARM" in macros
+    has_linux_arm = ("__linux__" in macros) and has_neon
     if linux_arm != has_linux_arm:
         raise RuntimeError(
-            "Linux ARM auxv guard mismatch: expected LINUX_ARM=%s, got %s" %
+            "Linux ARM macro mismatch: expected linux_arm=%s, got %s" %
             (linux_arm, has_linux_arm))
-    forbidden = (
-        "GF256_TARGET_X86_SIMD", "GF256_TRY_SSSE3", "GF256_TRY_AVX2",
-        "GF256_TRY_GFNI", "GF256_TRY_AVX512",
-    )
+    forbidden = ("__SSE3__", "__SSSE3__", "__AVX__", "__AVX2__", "__AVX512F__")
     enabled_forbidden = [name for name in forbidden if name in macros]
     if enabled_forbidden:
         raise RuntimeError(
-            "non-x86 portability target enabled x86 kernels: " +
+            "non-x86 portability target defined x86 SIMD macros: " +
             ", ".join(enabled_forbidden))
-    print(
-        "GF256 compile diagnostics: backend=%s LINUX_ARM=%s" %
-        (expected_backend, has_linux_arm),
-        flush=True,
-    )
 
 
 def common_cmake_arguments(build_dir, *, shared):
     return [
         "cmake", "-S", ROOT, "-B", build_dir, "-G", "Ninja",
         "-DBUILD_TESTS=ON",
-        "-DBUILD_CODEC_V2=OFF",
         "-DBUILD_SHARED_LIBS=" + ("ON" if shared else "OFF"),
         "-DWIREHAIR_BUILD_BOTH=OFF",
-        "-DWIREHAIR_BUILD_TOOLS=OFF",
         "-DWIREHAIR_BUILD_BENCHMARKS=OFF",
         "-DWIREHAIR_STRICT_WARNINGS=ON",
         "-DMARCH_NATIVE=OFF",
@@ -268,7 +256,7 @@ def validate_elf_header(output, spec):
 
 def validate_cross_artifact(build_dir, spec):
     readelf = require_executable(spec["triplet"] + "-readelf")
-    binary = find_executable(build_dir, "portability_roundtrip_test")
+    binary = find_executable(build_dir, "wh3_c_consumer")
     output = capture(
         [readelf, "-h", binary],
         log_path=Path(build_dir) / "ci-logs" / "architecture.txt",
@@ -334,7 +322,7 @@ def run_cross(args):
         raise RuntimeError("cross sysroot was not found: " + spec["sysroot"])
 
     macros = compiler_macros(cxx)
-    validate_gf256_backend(
+    validate_target_macros(
         macros, spec["backend"], linux_arm=args.target == "aarch64")
     cross_arguments = cross_cmake_arguments(spec, cc, cxx, emulator)
     run([
@@ -375,16 +363,16 @@ def run_native_arm64(args):
     cxx = require_executable("g++-13")
     require_version(cc, ["-dumpfullversion"], GCC_VERSION_RE, "native ARM GCC")
     macros = compiler_macros(cxx)
-    validate_gf256_backend(macros, "neon", linux_arm=True)
+    validate_target_macros(macros, "neon", linux_arm=True)
 
     run([
         *common_cmake_arguments(args.build_dir, shared=True),
         "-DCMAKE_C_COMPILER=" + cc,
         "-DCMAKE_CXX_COMPILER=" + cxx,
     ])
-    targets = ("wirehair", "gf256_inplace_test", "portability_roundtrip_test")
+    targets = ("wirehair", "wh3_c_consumer", "test_wh3_surplus_prevalidate")
     build_targets(args.build_dir, args.jobs, targets)
-    binary = find_executable(args.build_dir, "portability_roundtrip_test")
+    binary = find_executable(args.build_dir, "wh3_c_consumer")
     readelf = require_executable("readelf")
     output = capture(
         [readelf, "-h", binary],
@@ -392,7 +380,7 @@ def run_native_arm64(args):
     validate_elf_header(output, CROSS_TARGETS["aarch64"])
     run_ctest(
         args.build_dir,
-        r"^(gf256_inplace_test|portability_roundtrip_test)$")
+        r"^(wh3_c_consumer|test_wh3_surplus_prevalidate)$")
     install_and_consume(
         args.build_dir, args.install_dir, args.jobs, cc, cxx,
         runtime_key="LD_LIBRARY_PATH")
@@ -482,7 +470,7 @@ def run_macos_arm64(args):
     cc = require_executable("clang")
     cxx = require_executable("clang++")
     macros = compiler_macros(cxx)
-    validate_gf256_backend(macros, "neon", linux_arm=False)
+    validate_target_macros(macros, "neon", linux_arm=False)
 
     run([
         *common_cmake_arguments(args.build_dir, shared=True),
@@ -492,7 +480,7 @@ def run_macos_arm64(args):
     ])
     build_targets(
         args.build_dir, args.jobs,
-        ("wirehair", "portability_roundtrip_test"))
+        ("wirehair", "wh3_c_consumer"))
     run_ctest(args.build_dir, r"^portability_roundtrip_test$")
     install_and_consume(
         args.build_dir, args.install_dir, args.jobs, cc, cxx,

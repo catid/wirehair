@@ -13,18 +13,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  v2-randomized-state-soak:
-    name: V2 randomized profile, state, and borrowed-facade sanitizer soak
+  v3-randomized-state-soak:
+    name: Wirehair V3 stateful libFuzzer + ASan/UBSan soak
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
-      - name: Configure Clang coverage-guided property targets
+      - name: Configure Clang coverage-guided V3 target
         run: >-
-          cmake -S . -B build/ci-v2-property-soak -G Ninja
+          cmake -S . -B build/ci-v3-soak -G Ninja
           -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_C_COMPILER=clang
           -DCMAKE_CXX_COMPILER=clang++
@@ -33,65 +33,35 @@ jobs:
           "-DCMAKE_C_FLAGS=-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
           "-DCMAKE_CXX_FLAGS=-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
           "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
-      - name: Build V2 property targets
+      - name: Build V3 stateful fuzz target
         run: >-
-          cmake --build build/ci-v2-property-soak --parallel 2
-          --target wirehair_v2_profile_fuzz wirehair_v2_stateful_fuzz
-          wirehair_v2_borrowed_facade_fuzz wirehair_v3_stateful_fuzz
-      - name: Prepare preserved-input directories
+          cmake --build build/ci-v3-soak --parallel 2
+          --target wirehair_v3_stateful_fuzz
+      - name: Run V3 stateful fuzz target for 30 minutes
+        timeout-minutes: 35
         run: >-
-          mkdir -p build/ci-v2-property-soak/fuzz-artifacts/profile
-          build/ci-v2-property-soak/fuzz-artifacts/stateful
-          build/ci-v2-property-soak/fuzz-artifacts/borrowed-facade
-          build/ci-v2-property-soak/fuzz-artifacts/v3-stateful
-      - name: Run profile/property target for 30 minutes
-        timeout-minutes: 32
-        run: >-
-          build/ci-v2-property-soak/codec/wirehair_v2_profile_fuzz
-          -seed=608135816 -max_total_time=1800 -max_len=65536 -timeout=5
+          mkdir -p build/ci-v3-soak/fuzz-artifacts/v3-stateful &&
+          build/ci-v3-soak/wirehair_v3_stateful_fuzz
+          -seed=1464358449 -max_total_time=1800 -max_len=65536 -timeout=5
           -rss_limit_mb=1024
-          -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/profile/
-          codec/fuzz/corpus/profile
-      - name: Run state-sequence target for 30 minutes
-        timeout-minutes: 32
-        run: >-
-          build/ci-v2-property-soak/codec/wirehair_v2_stateful_fuzz
-          -seed=3221344269 -max_total_time=1800 -max_len=65536 -timeout=5
-          -rss_limit_mb=1024
-          -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/stateful/
-          codec/fuzz/corpus/stateful
-      - name: Run borrowed-facade target for 30 minutes
-        timeout-minutes: 32
-        run: >-
-          build/ci-v2-property-soak/codec/wirehair_v2_borrowed_facade_fuzz
-          -seed=2752512 -max_total_time=1800 -max_len=65536 -timeout=5
-          -rss_limit_mb=1024
-          -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/borrowed-facade/
-          codec/fuzz/corpus/stateful
-      - name: Run V3 stateful target for 15 minutes
-        timeout-minutes: 17
-        run: >-
-          build/ci-v2-property-soak/codec/wirehair_v3_stateful_fuzz
-          -seed=1464358449 -max_total_time=900 -max_len=65536 -timeout=5
-          -rss_limit_mb=1024
-          -artifact_prefix=build/ci-v2-property-soak/fuzz-artifacts/v3-stateful/
+          -artifact_prefix=build/ci-v3-soak/fuzz-artifacts/v3-stateful/
           codec/fuzz/corpus/v3_stateful
       - name: Upload preserved inputs and sanitizer diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v2-randomized-state-soak
+          name: v3-randomized-state-soak
           if-no-files-found: ignore
           retention-days: 14
           path: |
-            build/ci-v2-property-soak/fuzz-artifacts/**
-            build/ci-v2-property-soak/CMakeCache.txt
-            build/ci-v2-property-soak/CMakeFiles/CMakeConfigureLog.yaml
+            build/ci-v3-soak/fuzz-artifacts/**
+            build/ci-v3-soak/CMakeCache.txt
+            build/ci-v3-soak/CMakeFiles/CMakeConfigureLog.yaml
 
   deterministic-e2e:
-    name: Small, medium, maximum-N, large-block, and fuzz E2E
+    name: Full 14-suite V3 verification & deterministic fuzz E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Run deterministic scheduled coverage
@@ -155,13 +125,13 @@ jobs:
             gcc-13-s390x-linux-gnu g++-13-s390x-linux-gnu \
             gcc-13-riscv64-linux-gnu g++-13-riscv64-linux-gnu \
             qemu-user
-      - name: Run big-endian heavy oracle and golden round trip
+      - name: Run big-endian s390x V3 ABI and round-trip gates
         run: >-
           python3 ci/run_portability.py cross --target s390x
           --build-dir build/ci-portability-s390x
           --install-dir build/install-portability-s390x
           --jobs 2
-      - name: Run scalar RISC-V compile and smoke round trip
+      - name: Run scalar RISC-V V3 ABI and round-trip gates
         run: >-
           python3 ci/run_portability.py cross --target riscv64
           --build-dir build/ci-portability-riscv64

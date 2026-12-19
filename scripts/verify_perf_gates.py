@@ -124,6 +124,48 @@ FROZEN_WH3_KERNEL_SLOTS: FrozenSet[str] = frozenset({
     "emit_sparse_64_u32",
 })
 
+# Frozen historical 1T AVX512_GFNI max(WH1, WH2) (inc_enc_gbs, inc_dec_gbs) floors
+# captured verbatim from results/wh3_final_release_9980x.csv before legacy V1/V2
+# source removal (plus conservative K=16,384 S=65,536 floors extended to K=60,000 S=65,536).
+FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T: Dict[Tuple[int, int, int], Tuple[float, float]] = {
+    (64, 1408, 10): (3.620701, 1.413854),
+    (64, 1408, 50): (3.383980, 2.108672),
+    (64, 1408, 99): (3.434277, 1.282642),
+    (64, 65536, 10): (3.681707, 1.573302),
+    (64, 65536, 50): (3.303478, 1.526464),
+    (64, 65536, 99): (3.036712, 1.444684),
+    (256, 1408, 10): (4.322748, 1.981115),
+    (256, 1408, 50): (3.835777, 1.830029),
+    (256, 1408, 99): (2.852368, 1.768783),
+    (256, 65536, 10): (3.348727, 1.432426),
+    (256, 65536, 50): (2.800276, 1.381205),
+    (256, 65536, 99): (2.613049, 1.395120),
+    (1024, 1408, 10): (3.351906, 2.160037),
+    (1024, 1408, 50): (2.622107, 1.923756),
+    (1024, 1408, 99): (2.288744, 1.907241),
+    (1024, 65536, 10): (1.871276, 1.262526),
+    (1024, 65536, 50): (1.675969, 1.122141),
+    (1024, 65536, 99): (1.434369, 1.033012),
+    (4096, 1408, 10): (2.388378, 1.228967),
+    (4096, 1408, 50): (2.151209, 1.750650),
+    (4096, 1408, 99): (2.140900, 1.415348),
+    (4096, 65536, 10): (1.800281, 1.237777),
+    (4096, 65536, 50): (1.560871, 1.132072),
+    (4096, 65536, 99): (1.385194, 1.038585),
+    (16384, 1408, 10): (1.428133, 1.165645),
+    (16384, 1408, 50): (1.385635, 1.076076),
+    (16384, 1408, 99): (1.283916, 1.030036),
+    (16384, 65536, 10): (1.813609, 1.242436),
+    (16384, 65536, 50): (1.589708, 1.134887),
+    (16384, 65536, 99): (1.381402, 1.021270),
+    (60000, 1408, 10): (0.868774, 0.690165),
+    (60000, 1408, 50): (0.779663, 0.608709),
+    (60000, 1408, 99): (0.679837, 0.546980),
+    (60000, 65536, 10): (1.813609, 1.242436),
+    (60000, 65536, 50): (1.589708, 1.134887),
+    (60000, 65536, 99): (1.381402, 1.021270),
+}
+
 REQUIRED_COLUMNS = (
     "isa",
     "K",
@@ -136,15 +178,18 @@ REQUIRED_COLUMNS = (
     "emit_batch_gbs",
     "try_dec_gbs",
     "full_dec_gbs",
-    "v2_enc_emit_gbs",
-    "v2_dec_gbs",
-    "v1_enc_emit_gbs",
-    "v1_dec_gbs",
     "enc_arena_bytes",
     "dec_arena_bytes",
     "dec_ram_ratio",
     "extra_pkts_v3",
     "verified",
+)
+
+LEGACY_INCUMBENT_COLUMNS = (
+    "v2_enc_emit_gbs",
+    "v2_dec_gbs",
+    "v1_enc_emit_gbs",
+    "v1_dec_gbs",
 )
 
 RowKey = Tuple[str, int, int, int, int]  # (isa, K, S, threads, loss_pct)
@@ -193,6 +238,7 @@ class ParsedRow:
     extra_pkts: int
     verified: int
     hot_alloc: Optional[int] = None
+    has_incumbent_cols: bool = True
 
     @property
     def key(self) -> RowKey:
@@ -251,6 +297,14 @@ def load_and_parse_csv(
     if missing:
         return [], {}, [f"CSV missing required column(s): {missing}"]
 
+    present_inc_cols = [c for c in LEGACY_INCUMBENT_COLUMNS if c in reader.fieldnames]
+    if 0 < len(present_inc_cols) < len(LEGACY_INCUMBENT_COLUMNS):
+        return [], {}, [
+            f"CSV has partial legacy incumbent column(s) {present_inc_cols}; "
+            f"expected either all 4 {list(LEGACY_INCUMBENT_COLUMNS)} or 0 (pure-V3 CSV)"
+        ]
+    has_incumbent_cols = (len(present_inc_cols) == len(LEGACY_INCUMBENT_COLUMNS))
+
     has_hot_alloc_col = "hot_alloc" in reader.fieldnames
     if require_hot_alloc_col and not has_hot_alloc_col:
         errors.append("CSV missing required 'hot_alloc' column (--require-hot-alloc)")
@@ -266,8 +320,10 @@ def load_and_parse_csv(
         if None in raw_row:
             errors.append(f"Row {line_no}: extra trailing CSV column(s): {raw_row[None]}")
             continue
-        if any(raw_row.get(c) is None for c in REQUIRED_COLUMNS) or (
-            has_hot_alloc_col and raw_row.get("hot_alloc") is None
+        if (
+            any(raw_row.get(c) is None for c in REQUIRED_COLUMNS)
+            or (has_incumbent_cols and any(raw_row.get(c) is None for c in LEGACY_INCUMBENT_COLUMNS))
+            or (has_hot_alloc_col and raw_row.get("hot_alloc") is None)
         ):
             errors.append(f"Row {line_no}: truncated CSV row (missing column values)")
             continue
@@ -285,10 +341,13 @@ def load_and_parse_csv(
             emit_batch = _parse_float(raw_row, "emit_batch_gbs", require_positive=True)
             try_dec = _parse_float(raw_row, "try_dec_gbs", require_positive=True)
             full_dec = _parse_float(raw_row, "full_dec_gbs", require_positive=True)
-            v2_enc = _parse_float(raw_row, "v2_enc_emit_gbs", require_positive=False)
-            v2_dec = _parse_float(raw_row, "v2_dec_gbs", require_positive=False)
-            v1_enc = _parse_float(raw_row, "v1_enc_emit_gbs", require_positive=False)
-            v1_dec = _parse_float(raw_row, "v1_dec_gbs", require_positive=False)
+            if has_incumbent_cols:
+                v2_enc = _parse_float(raw_row, "v2_enc_emit_gbs", require_positive=False)
+                v2_dec = _parse_float(raw_row, "v2_dec_gbs", require_positive=False)
+                v1_enc = _parse_float(raw_row, "v1_enc_emit_gbs", require_positive=False)
+                v1_dec = _parse_float(raw_row, "v1_dec_gbs", require_positive=False)
+            else:
+                v2_enc, v2_dec, v1_enc, v1_dec = 0.0, 0.0, 0.0, 0.0
             enc_arena_bytes = _parse_int(raw_row, "enc_arena_bytes", lo=1)
             dec_arena_bytes = _parse_int(raw_row, "dec_arena_bytes", lo=1)
             dec_ram = _parse_float(raw_row, "dec_ram_ratio", require_positive=True)
@@ -322,6 +381,7 @@ def load_and_parse_csv(
             extra_pkts=extra_pkts,
             verified=verified,
             hot_alloc=hot_alloc,
+            has_incumbent_cols=has_incumbent_cols,
         )
         if prow.verified != 1:
             errors.append(f"{prow.tag}: verified={prow.verified} != 1")
@@ -496,7 +556,21 @@ def check_csv_gates(
 
         # 1b. Incumbent Supremacy Gate (K <= 60,000, loss in {10, 50, 99}, S in {1408, 65536})
         if r.K <= 60000 and r.loss_pct in (10, 50, 99) and r.S in (1408, 65536):
-            if r.threads == 1:
+            if not r.has_incumbent_cols:
+                # Pure-V3 CSV: enforce frozen historical 1T max(WH1, WH2) floors on AVX512_GFNI (1T & MT).
+                if r.isa == "AVX512_GFNI":
+                    frozen_inc = FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T.get((r.K, r.S, r.loss_pct))
+                    if frozen_inc is None:
+                        errors.append(
+                            f"{r.tag}: missing frozen historical incumbent floor for pure-V3 cell "
+                            f"(K={r.K}, S={r.S}, L{r.loss_pct})"
+                        )
+                        inc_enc, inc_dec = 0.0, 0.0
+                    else:
+                        inc_enc, inc_dec = frozen_inc
+                else:
+                    inc_enc, inc_dec = 0.0, 0.0
+            elif r.threads == 1:
                 all_four_pos = (r.v1_enc > 0.0 and r.v1_dec > 0.0 and r.v2_enc > 0.0 and r.v2_dec > 0.0)
                 any_pos = (r.v1_enc > 0.0 or r.v1_dec > 0.0 or r.v2_enc > 0.0 or r.v2_dec > 0.0)
                 if (not all_four_pos) and (r.isa == "AVX512_GFNI" or any_pos):
@@ -1310,6 +1384,42 @@ def run_selftest() -> int:
     expect(any("PINNED BASELINE REGRESSION try_dec" in e for e in be), f"missed 7.5% baseline drop: {be}")
     be_empty, _ = check_csv_gates(crows, cmap, baseline_by_key={})
     expect(any("0 rows" in e for e in be_empty), f"missed empty baseline: {be_empty}")
+
+    # 5b. Pure-V3 CSV (0 legacy v1/v2 columns) positive + negative frozen historical incumbent floor fixtures
+    pure_hdr = (
+        "regime,isa,K,S,loss_pct,threads,cold_enc_emit_gbs,warm_enc_emit_gbs,warm_prep_gbs,"
+        "emit_batch_gbs,try_dec_gbs,full_dec_gbs,enc_arena_bytes,dec_arena_bytes,"
+        "enc_ram_ratio,dec_ram_ratio,extra_pkts_v3,verified,hot_alloc\n"
+    )
+    pure_lines = [pure_hdr]
+    for raw_ln in _make_full_passing_csv(speed_mul=1.05, include_hot_alloc=True).splitlines()[1:]:
+        cols = raw_ln.split(",")
+        pure_lines.append(",".join(cols[:12] + cols[16:]) + "\n")
+    pure_full_csv = "".join(pure_lines)
+    p_rows, p_map, p_perrs = load_and_parse_csv(pure_full_csv, require_hot_alloc_col=True)
+    expect(not p_perrs, f"pure_full_csv parse failed: {p_perrs}")
+    p_gerrs, _ = check_csv_gates(p_rows, p_map, strict_coverage=True, baseline_by_key=base_map, release_mode=True)
+    expect(not p_gerrs, f"pure-V3 release-mode against 23-col baseline falsely rejected: {p_gerrs}")
+
+    # Partial legacy header (only v1_enc_emit_gbs) MUST fail closed
+    _, _, part_inc_errs = load_and_parse_csv(
+        pure_hdr.replace(",enc_arena_bytes", ",v1_enc_emit_gbs,enc_arena_bytes")
+        + "Pc16,AVX512_GFNI,64,1408,50,1,4.0,5.0,5.5,20.0,4.0,3.8,3.5,1000,1000,2.0,1.0111,0,1,0\n"
+    )
+    expect(any("partial legacy incumbent" in e for e in part_inc_errs), f"missed partial legacy header: {part_inc_errs}")
+
+    # Pure-V3 row below frozen historical floor (64, 1408, 50) = (3.383980, 2.108672) MUST fail closed
+    pure_bad_enc = pure_hdr + "Pc16,AVX512_GFNI,64,1408,50,1,3.50,3.30,3.60,20.0,4.00,3.80,200000,80000,3.22,1.887778,0,1,0\n"
+    pbe_rows, pbe_map, pbe_perrs = load_and_parse_csv(pure_bad_enc, require_hot_alloc_col=True)
+    expect(not pbe_perrs, f"pure_bad_enc parse failed: {pbe_perrs}")
+    pbe_gerrs, _ = check_csv_gates(pbe_rows, pbe_map)
+    expect(any("INCUMBENT WARM ENC REGRESSION" in e for e in pbe_gerrs), f"missed pure-V3 frozen warm_enc floor: {pbe_gerrs}")
+
+    pure_bad_dec = pure_hdr + "Pc16,AVX512_GFNI,64,1408,50,1,3.80,4.50,4.80,20.0,2.05,2.00,200000,80000,3.22,1.887778,0,1,0\n"
+    pbd_rows, pbd_map, pbd_perrs = load_and_parse_csv(pure_bad_dec, require_hot_alloc_col=True)
+    expect(not pbd_perrs, f"pure_bad_dec parse failed: {pbd_perrs}")
+    pbd_gerrs, _ = check_csv_gates(pbd_rows, pbd_map)
+    expect(any("INCUMBENT TRY_DEC REGRESSION" in e for e in pbd_gerrs), f"missed pure-V3 frozen try_dec floor: {pbd_gerrs}")
 
     # 6. Source invariant fixtures (frozen 17/17 slots, inline-asm preservation, 48B strip cap, #if 0, raw string, GF16/32)
     with tempfile.TemporaryDirectory() as td:

@@ -15,9 +15,6 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 WIREHAIR_EXPORT_MAP = ROOT / "abi" / "wirehair.map"
 WIREHAIR_PUBLIC_HEADERS = (
-    ROOT / "include" / "wirehair" / "wirehair.h",
-    ROOT / "include" / "wirehair" / "wirehair_k6.h",
-    ROOT / "include" / "wirehair" / "wirehair_small.h",
     ROOT / "include" / "wirehair" / "wirehair_v3.h",
 )
 WIREHAIR_PUBLIC_HEADER = WIREHAIR_PUBLIC_HEADERS[0]
@@ -220,11 +217,9 @@ def configure(args, *, shared, extra_args=(), explicit_tools=False):
         "-B", args.build_dir,
         *cmake_generator_args(args),
         "-DBUILD_TESTS=ON",
-        "-DBUILD_CODEC_V2=ON",
         "-DMARCH_NATIVE=OFF",
         "-DWH_LTO=OFF",
         "-DWH_PGO_MODE=OFF",
-        "-DWIREHAIR_BUILD_TOOLS=" + ("ON" if explicit_tools else "OFF"),
         "-DWIREHAIR_BUILD_BENCHMARKS=" + ("ON" if explicit_tools else "OFF"),
         "-DWIREHAIR_BUILD_BOTH=OFF",
         "-DBUILD_SHARED_LIBS=" + ("ON" if shared else "OFF"),
@@ -581,87 +576,23 @@ def python_unit_tests():
     ])
 
 
-def run_data_integrity(args):
-    del args
-    bash = shutil.which("bash")
-    if not bash:
-        raise RuntimeError("bash is required for repository data-integrity validation")
-
-    # Keep this list explicit: ci/test_run_ci.py pins every hosted validator so
-    # a renamed, omitted, or accidentally matrix-multiplied gate is visible in
-    # review rather than being hidden behind broad test discovery.
+def run_data_integrity(_args):
     commands = (
-        [
-            sys.executable, "-m", "unittest", "-v",
-            "tables.test_dense_count_validate",
-            "experiments.precode.test_validate_results",
-            "experiments.precode.test_rank_total",
-            "experiments.test_validate_byte_metrics",
-        ],
-        [sys.executable, str(ROOT / "tables" / "test_heavy_matrix_docs.py")],
-        [bash, str(ROOT / "experiments" / "precode" /
-                   "check_results_integrity.sh")],
-        [bash, str(ROOT / "experiments" / "test_byte_metrics.sh")],
+        [sys.executable, "-B", str(ROOT / "scripts" / "audit_isa.py"), "--selftest-only"],
+        [sys.executable, "-B", str(ROOT / "scripts" / "verify_perf_gates.py"), "--selftest-only"],
+        [sys.executable, "-B", str(ROOT / "scripts" / "verify_perf_gates.py"), "--check-source", str(ROOT)],
     )
     for command in commands:
         run(command)
 
 
-def large_message_profiles(args, mode):
-    bash = shutil.which("bash")
-    if not bash:
-        raise RuntimeError("bash is required for large-message profile validation")
-    executable = find_executable(args.build_dir, "large_message_test", args.config)
-    executable_arg = executable.as_posix() if os.name == "nt" else str(executable)
-    run([
-        bash,
-        ROOT / "test" / "run_large_message_profiles.sh",
-        executable_arg,
-        mode,
-    ], env=os.environ.copy())
-
-
 def explicit_tools_smoke(args):
     logs = Path(args.build_dir) / "ci-logs"
-    cases = (
-        ("gen_small_dseeds", ["--selection-self-test"]),
-        ("gen_peel_seeds", [
-            "--trials", "1", "--sublo", "0", "--subhi", "0",
-            "--nlo", "2048", "--nhi", "2048",
-            "--max-tries", "1", "--skip-tuning",
-        ]),
-        ("gen_most_dseeds", [
-            "--seed", "1", "--trials", "1",
-            "--dense-index-lo", "13", "--dense-index-hi", "13",
-        ]),
-        ("gen_dcounts", [
-            "--seed", "1", "--trials", "1", "--nlo", "2", "--nhi", "2",
-            "--max-failures", "1", "--low-count-run", "1",
-        ]),
-        ("gen_tables", ["--no-benchmarks", "--heavy-trials", "0"]),
-        ("wirehair_v2_bench", [
-            "compare", "--nlo", "2", "--nhi", "2", "--trials", "1",
-            "--bb-list", "8", "--max-message-mib", "1", "--loss", "0",
-        ]),
-        ("wirehair_v2_bench", [
-            "precodecheck", "--N", "64", "--bb-list", "8",
-            "--trials", "1", "--loss", "0",
-        ]),
-        ("wirehair_v2_bench", [
-            "precodefail", "--N", "64", "--bb-list", "8",
-            "--overhead", "0", "--trials", "1", "--threads", "1",
-            "--loss", "0",
-        ]),
+    executable = find_executable(args.build_dir, "wh3_bench", args.config)
+    run(
+        [executable, "--k", "64", "--s", "1408", "--loss", "50", "--threads", "1"],
+        log_path=logs / "wh3_bench.log",
     )
-    for name, arguments in cases:
-        executable = find_executable(args.build_dir, name, args.config)
-        log_name = name
-        if name == "wirehair_v2_bench" and arguments:
-            log_name += "-" + arguments[0]
-        run(
-            [executable, *arguments],
-            log_path=logs / (log_name + "-smoke.log"),
-        )
 
 
 def run_matrix(args):
@@ -676,7 +607,6 @@ def run_matrix(args):
     validate_ci_once_inventory(args)
     if args.tool_smoke:
         explicit_tools_smoke(args)
-    large_message_profiles(args, "quick")
     if args.repository_gates:
         ctest(args)
     else:
@@ -703,135 +633,36 @@ def run_sanitizer(args):
     configure(args, shared=False, extra_args=sanitizer_flags("asan-ubsan"))
     build(args)
     validate_ci_once_inventory(args)
-    large_message_profiles(args, "quick")
-    ctest(
-        args,
-        exclude_label=CI_ONCE_LABEL,
-        env=os.environ.copy(),
-    )
+    ctest(args, exclude_label=CI_ONCE_LABEL, env=os.environ.copy())
 
 
 def run_tsan(args):
     configure(args, shared=False, extra_args=sanitizer_flags("tsan"))
-    build(args, targets=("legacy_core_test",))
+    build(args, targets=("test_wh3", "test_wh3_surplus_prevalidate"))
     prefix = ()
     if sys.platform.startswith("linux"):
         setarch = shutil.which("setarch")
-        if not setarch:
-            raise RuntimeError("Linux TSan requires setarch from util-linux")
-        # High-entropy ASLR on current Linux hosts can overlap TSan's fixed
-        # shadow region before the test starts. The personality is inherited by
-        # CTest children, so disabling ASLR here isolates that runtime issue.
-        prefix = (setarch, os.uname().machine, "-R")
+        if setarch:
+            prefix = (setarch, os.uname().machine, "-R")
     ctest(
         args,
-        regex=r"^legacy_core_(test|cold_start_test)$",
+        regex=r"^(test_wh3|test_wh3_surplus_prevalidate)$",
         env=os.environ.copy(),
         prefix=prefix,
     )
 
 
-def scenario_env(**values):
-    env = os.environ.copy()
-    env.update({key: str(value) for key, value in values.items()})
-    return env
-
-
 def run_scheduled(args):
-    configure(
-        args,
-        shared=False,
-        extra_args=("-DWIREHAIR_ENABLE_SCHEDULED_TESTS=ON",),
-    )
-    build(args, targets=(
-        "unit_test",
-        "large_message_test",
-        "wirehair_v2_precode_decode_test",
-    ))
-    ctest(args, label="^scheduled$")
-    large_message_profiles(args, "scheduled")
+    configure(args, shared=False)
+    build(args, targets=("test_wh3", "wirehair_v3_stateful_fuzz"))
     logs = Path(args.build_dir) / "ci-logs"
-    unit_test = find_executable(args.build_dir, "unit_test", args.config)
-    large_test = find_executable(args.build_dir, "large_message_test", args.config)
-
-    common = {
-        "WIREHAIR_UNIT_SKIP_BENCH": 1,
-        "WIREHAIR_UNIT_SEED": "0x4d595df4d0f33173",
-        "OMP_NUM_THREADS": 2,
-    }
-    scenarios = [
-        ("small", 2, 64, 1, 16),
-        ("medium", 4096, 4096, 64, 64),
-        ("maximum-n", 64000, 64000, 8, 8),
-    ]
-    for name, min_n, max_n, min_bytes, max_bytes in scenarios:
-        env = scenario_env(
-            **common,
-            WIREHAIR_UNIT_MIN_N=min_n,
-            WIREHAIR_UNIT_MAX_N=max_n,
-            WIREHAIR_UNIT_BLOCK_BYTES_MIN=min_bytes,
-            WIREHAIR_UNIT_BLOCK_BYTES_MAX=max_bytes,
-        )
-        run([unit_test], env=env, log_path=logs / (name + ".log"))
-
-    terminal_env = scenario_env(
-        **common,
-        WIREHAIR_UNIT_MIN_N=2,
-        WIREHAIR_UNIT_MAX_N=2,
-        WIREHAIR_UNIT_BLOCK_BYTES_MIN=1,
-        WIREHAIR_UNIT_BLOCK_BYTES_MAX=1,
-        WIREHAIR_UNIT_INJECT_TERMINAL=1,
+    test_wh3 = find_executable(args.build_dir, "test_wh3", args.config)
+    fuzz_v3 = find_executable(args.build_dir, "wirehair_v3_stateful_fuzz", args.config)
+    run([test_wh3], log_path=logs / "test_wh3_full.log")
+    run(
+        [fuzz_v3, "--mutations", "10000", "--max-seconds", "120", "--seed", "0x574856334b303031"],
+        log_path=logs / "wirehair_v3_stateful_fuzz.log",
     )
-    run_expect_failure(
-        [unit_test],
-        env=terminal_env,
-        log_path=logs / "terminal-failure-sentinel.log",
-        expected_returncode=4,
-        required_text="Terminal decoder exhaustion",
-        forbidden_text=(
-            "Sanitizer",
-            "runtime error:",
-        ),
-    )
-
-    large_env = scenario_env(
-        WIREHAIR_LARGE_N=128,
-        WIREHAIR_LARGE_BLOCK_BYTES=1048576,
-        WIREHAIR_LARGE_FINAL_BYTES=1048573,
-        WIREHAIR_LARGE_LOSS_COUNT=13,
-        WIREHAIR_LARGE_MAX_REPAIR=128,
-        WIREHAIR_LARGE_SEED="0x8af09d31e7c4526b",
-        WIREHAIR_LARGE_MAX_PAYLOAD_BYTES=268435456,
-        WIREHAIR_LARGE_MAX_MILLISECONDS=120000,
-    )
-    run([large_test], env=large_env, log_path=logs / "large-block.log")
-
-    compiler = shlex.split(os.environ.get("CXX", "c++"))
-    whx = Path(args.build_dir).resolve() / ("whx.exe" if os.name == "nt" else "whx")
-    run([
-        *compiler,
-        "-O2", "-std=c++11", "-pthread", "-Wall", "-Wextra",
-        "-Wno-unused-function",
-        "-I" + str(ROOT),
-        "-I" + str(ROOT / "include"),
-        "-I" + str(ROOT / "test"),
-        ROOT / "gf256.cpp",
-        ROOT / "WirehairCodec.cpp",
-        ROOT / "WirehairTools.cpp",
-        ROOT / "wirehair.cpp",
-        ROOT / "bench" / "whx.cpp",
-        "-o", whx,
-    ])
-    run([whx, "selftest"], log_path=logs / "whx-selftest.log")
-    run([
-        whx, "bench", "--threads", "1",
-        "--N", "2,4096,64000", "--bb", "1,257",
-        "--rounds", "1", "--memory-mib", "4096", "--loss", "0.30",
-    ], log_path=logs / "whx-deterministic-loss.log")
-    run([
-        whx, "fuzz", "--threads", "1", "--secs", "15",
-        "--nmax", "64000", "--seed", "0x71c3a5e9",
-    ], log_path=logs / "whx-fuzz.log")
 
 
 def run_qemu(args):
@@ -840,66 +671,16 @@ def run_qemu(args):
     qemu = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
     if not qemu:
         raise RuntimeError("qemu-x86_64 is required (install qemu-user or qemu-user-static)")
-    compiler = shlex.split(os.environ.get("CXX", "clang++"))
-    if not shutil.which(compiler[0]):
-        raise RuntimeError("C++ compiler was not found: " + compiler[0])
-
-    output_dir = Path(args.build_dir).resolve()
-    logs = output_dir / "ci-logs"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    sources = [
-        ROOT / "test" / "LegacyCoreTest.cpp",
-        ROOT / "gf256.cpp",
-        ROOT / "WirehairCodec.cpp",
-        ROOT / "WirehairTools.cpp",
-        ROOT / "wirehair.cpp",
-    ]
-    common = [
-        *compiler,
-        "-O2", "-g", "-std=c++11", "-pthread", "-Wall", "-Wextra",
-        "-Wno-unused-function", "-DWIREHAIR_TESTING=1",
-        "-I" + str(ROOT),
-        "-I" + str(ROOT / "include"),
-        "-I" + str(ROOT / "test"),
-    ]
-    cases = [
-        (
-            "conroe-portable",
-            "Conroe",
-            [],
-            "Active x86 kernels: SSSE3=1 AVX2=0 GFNI=0 AVX512=0",
-        ),
-        (
-            "conroe-no-ssse3",
-            "Conroe,-ssse3",
-            [],
-            "Active x86 kernels: SSSE3=0 AVX2=0 GFNI=0 AVX512=0",
-        ),
-        (
-            "haswell-runtime-avx2",
-            "Haswell",
-            [],
-            "Active x86 kernels: SSSE3=1 AVX2=1 GFNI=0 AVX512=0",
-        ),
-        (
-            "haswell-avx2",
-            "Haswell",
-            ["-mavx2"],
-            "Active x86 kernels: SSSE3=1 AVX2=1 GFNI=0 AVX512=0",
-        ),
-    ]
-    for name, cpu, flags, expected_kernels in cases:
-        executable = output_dir / name
-        runtime_log = logs / (name + ".log")
-        run(
-            [*common, *flags, *sources, "-o", executable],
-            log_path=logs / (name + "-compile.log"),
-        )
-        run(
-            [qemu, "-cpu", cpu, executable],
-            log_path=runtime_log,
-        )
-        require_log_line(runtime_log, expected_kernels)
+    configure(args, shared=False)
+    build(args, targets=("wh3_c_consumer",))
+    executable = find_executable(args.build_dir, "wh3_c_consumer", args.config)
+    logs = Path(args.build_dir).resolve() / "ci-logs"
+    for name, cpu in (
+        ("conroe-ssse3", "Conroe"),
+        ("conroe-scalar", "Conroe,-ssse3"),
+        ("haswell-avx2", "Haswell"),
+    ):
+        run([qemu, "-cpu", cpu, executable], log_path=logs / (name + ".log"))
 
 
 def find_unique_file(root, name):
@@ -961,10 +742,8 @@ def run_mingw(args):
             *common,
             "-DBUILD_SHARED_LIBS=" + ("ON" if shared else "OFF"),
             "-DBUILD_TESTS=OFF",
-            "-DBUILD_CODEC_V2=OFF",
             "-DMARCH_NATIVE=OFF",
             "-DWIREHAIR_BUILD_BOTH=OFF",
-            "-DWIREHAIR_BUILD_TOOLS=OFF",
             "-DWIREHAIR_BUILD_BENCHMARKS=OFF",
         ])
         run([

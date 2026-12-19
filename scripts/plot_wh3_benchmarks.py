@@ -5,10 +5,9 @@ Reads exclusively from verified CSV files (zero hardcoded performance numbers)
 and writes crisp 200-DPI PNGs using strictly honest one-shot Cold Encode and
 Full End-to-End Decode metrics (no reused-plan warm numbers or solve-only bars):
   1. wh3_vs_raptorq.png   - Wirehair V3 vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, 1T, S = 1,408 B)
-  2. wh3_1t_vs_v1_v2.png  - 1T Cold Encode & Full Decode vs Wirehair V2 & V1 (S = 1,408 B)
-  3. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, Cold Encode MTU & Full Decode Bulk)
-  4. wh3_loss_and_ram.png - Loss-Rate Stability (Full Decode L10/L50/L99) & Zero-Copy RAM Overhead (%)
-  5. wh3_isa_speedup.png  - Multi-ISA Speedup (Cold Encode & Full Decode, Scalar through AVX-512+GFNI)
+  2. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, Cold Encode MTU & Full Decode Bulk)
+  3. wh3_loss_and_ram.png - Loss-Rate Stability (Full Decode L10/L50/L99) & Zero-Copy RAM Overhead (%)
+  4. wh3_isa_speedup.png  - Multi-ISA Speedup (Cold Encode & Full Decode, Scalar through AVX-512+GFNI)
 
 Strict integrity gates:
   - Rejects any unverified row (`verified != 1`), non-zero `hot_alloc`, non-positive
@@ -47,7 +46,6 @@ GRID_COLOR = "#E2E8F0"
 REQUIRED_COLS = (
     "regime", "isa", "K", "S", "loss_pct", "threads",
     "cold_enc_emit_gbs", "full_dec_gbs",
-    "v2_enc_emit_gbs", "v2_dec_gbs", "v1_enc_emit_gbs", "v1_dec_gbs",
     "dec_ram_ratio", "verified", "hot_alloc",
 )
 
@@ -140,11 +138,6 @@ def load_wh3_csv(path: str) -> list[dict[str, Any]]:
                 val = float(raw[col])
                 if not math.isfinite(val) or val <= 0.0:
                     raise ValueError(f"{path}:{line_no}: invalid non-positive {col}={val}")
-                rec[col] = val
-            for col in ("v2_enc_emit_gbs", "v2_dec_gbs", "v1_enc_emit_gbs", "v1_dec_gbs"):
-                val = float(raw[col])
-                if not math.isfinite(val) or val < 0.0:
-                    raise ValueError(f"{path}:{line_no}: invalid {col}={val}")
                 rec[col] = val
             ram_val = float(raw["dec_ram_ratio"])
             if not math.isfinite(ram_val) or ram_val < 1.0:
@@ -264,9 +257,6 @@ def validate_inputs(
     ks_c1 = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 1408 and t == 1 and l == loss_pct})
     if len(ks_c1) < 4:
         raise ValueError(f"Chart 1: expected >= 4 K points at {primary_isa} S=1408 1T L{loss_pct}, got {ks_c1}")
-    v2_rows = [k for k in ks_c1 if main_idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_dec_gbs"] > 0.0]
-    if not v2_rows:
-        raise ValueError(f"Chart 1: no nonzero Wirehair V2 baseline rows found at {primary_isa} S=1408 1T L{loss_pct}")
 
     ks_mtu = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 1408 and t == 63 and l == loss_pct and k >= 1024})
     ks_bulk = sorted({k for (isa, k, s, t, l) in main_idx if isa == primary_isa and s == 65536 and t == 8 and l == loss_pct and k >= 64})
@@ -467,114 +457,6 @@ def plot_chart_vs_raptorq(
         f"Left & Center: Higher is better (strictly one-shot cold encode & full end-to-end decode, {loss_pct}% systematic loss, S = 1,408 B, 1T)\n"
         "Right: Lower is better (live decoder RAM / message size)  ·  AMD Ryzen Threadripper 9980X, all 3 codecs verified AVX-512+GFNI  ·  Wirehair V3 scales to K = 262,144",
         ha="center", fontsize=8.8, color=MUTED,
-    )
-    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
-    plt.close(fig)
-
-
-def plot_chart1_1t_vs_v1_v2(
-    idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
-    primary_isa: str,
-    loss_pct: int,
-    out_path: str,
-) -> None:
-    """Chart 1: Single-Core Cold Encode & Full Decode vs Wirehair V2 & V1 (S = 1,408 B)."""
-    ks = sorted({k for (isa, k, s, t, l) in idx if isa == primary_isa and s == 1408 and t == 1 and l == loss_pct})
-    x = np.arange(len(ks))
-    xlabels = [fmt_k(k) for k in ks]
-    isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
-
-    v3_cold = [idx[(primary_isa, k, 1408, 1, loss_pct)]["cold_enc_emit_gbs"] for k in ks]
-    v3_full = [idx[(primary_isa, k, 1408, 1, loss_pct)]["full_dec_gbs"] for k in ks]
-
-    v2_enc = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_enc_emit_gbs"] or np.nan for k in ks]
-    v1_enc = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v1_enc_emit_gbs"] or np.nan for k in ks]
-    v2_dec = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v2_dec_gbs"] or np.nan for k in ks]
-    v1_dec = [idx[(primary_isa, k, 1408, 1, loss_pct)]["v1_dec_gbs"] or np.nan for k in ks]
-
-    fig, (ax_e, ax_d) = plt.subplots(1, 2, figsize=(14.2, 5.4), constrained_layout=True)
-
-    ceil_idx = next((i for i, k in enumerate(ks) if k > 64000), None)
-
-    for ax in (ax_e, ax_d):
-        style_axis(ax)
-        ax.set_xticks(x)
-        ax.set_xticklabels(xlabels, fontsize=9.1)
-        ax.set_xlabel("Source Packets per Block (K)")
-        ax.set_ylabel("Throughput (GB/s)")
-        if ceil_idx is not None:
-            ax.axvspan(ceil_idx - 0.45, len(ks) - 0.35, color="#F1F5F9", zorder=0)
-            ax.axvline(ceil_idx - 0.45, color="#94A3B8", linestyle=":", linewidth=1.1, zorder=1)
-
-    # Left: Cold Encode
-    ax_e.plot(x, v3_cold, color=NAVY, lw=2.8, marker="o", ms=7.0, mec="white", mew=1.0,
-              label="Wirehair V3 (cold one-shot)", zorder=5)
-    ax_e.plot(x, v2_enc, color=AMBER, lw=2.2, ls="-.", marker="^", ms=6.5, mec="white", mew=0.9,
-              label="Wirehair V2", zorder=4)
-    ax_e.plot(x, v1_enc, color=CRIMSON, lw=2.0, ls=":", marker="D", ms=5.8, mec="white", mew=0.9,
-              label="Wirehair V1", zorder=3)
-
-    ymax_e = safe_max([v3_cold, v2_enc, v1_enc]) * 1.26
-    ax_e.set_ylim(0, ymax_e)
-    ax_e.set_title("Single-Core Cold Encode (One-Shot)", pad=10, color=SLATE)
-    ax_e.legend(loc="upper right", fontsize=9.0)
-
-    enc_offsets = {0: (-6, 10), 1: (0, 9), 2: (4, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
-    for i, off in enc_offsets.items():
-        if i < len(ks):
-            ax_e.annotate(
-                f"{v3_cold[i]:.2f}", (x[i], v3_cold[i]), xytext=off,
-                textcoords="offset points", ha="center",
-                fontsize=8.6, fontweight="bold", color=NAVY,
-            )
-    if ceil_idx is not None:
-        ax_e.text(
-            ceil_idx - 0.35, ymax_e * 0.56,
-            "Beyond V1/V2\n64,000 limit",
-            fontsize=8.4, color=MUTED, style="italic", va="center",
-        )
-
-    # Right: Full Decode
-    ax_d.plot(x, v3_full, color=NAVY, lw=2.8, marker="o", ms=7.0, mec="white", mew=1.0,
-              label="Wirehair V3 (full end-to-end)", zorder=5)
-    ax_d.plot(x, v2_dec, color=AMBER, lw=2.2, ls="-.", marker="^", ms=6.5, mec="white", mew=0.9,
-              label="Wirehair V2", zorder=4)
-    ax_d.plot(x, v1_dec, color=CRIMSON, lw=2.0, ls=":", marker="D", ms=5.8, mec="white", mew=0.9,
-              label="Wirehair V1", zorder=3)
-
-    ymax_d = safe_max([v3_full, v2_dec, v1_dec]) * 1.26
-    ax_d.set_ylim(0, ymax_d)
-    ax_d.set_title(f"Single-Core Full Decode ({loss_pct}% Systematic Loss)", pad=10, color=SLATE)
-    ax_d.legend(loc="upper right", fontsize=9.0)
-
-    dec_offsets = {0: (-6, 10), 1: (0, 9), 2: (4, 9), 3: (6, 9), 5: (4, 9), len(ks) - 1: (0, 9)}
-    for i, off in dec_offsets.items():
-        if i < len(ks):
-            ax_d.annotate(
-                f"{v3_full[i]:.2f}", (x[i], v3_full[i]), xytext=off,
-                textcoords="offset points", ha="center",
-                fontsize=8.6, fontweight="bold", color=NAVY,
-            )
-    if ceil_idx is not None:
-        ax_d.text(
-            ceil_idx - 0.35, ymax_d * 0.56,
-            "Beyond V1/V2\n64,000 limit",
-            fontsize=8.4, color=MUTED, style="italic", va="center",
-        )
-
-    v2_ks = [k for i, k in enumerate(ks) if not math.isnan(v2_dec[i]) and v2_dec[i] > 0.0]
-    enc_vs_v2 = [v3_cold[i] / v2_enc[i] for i in range(len(ks)) if not math.isnan(v2_enc[i]) and v2_enc[i] > 0.0]
-    dec_vs_v2 = [v3_full[i] / v2_dec[i] for i in range(len(ks)) if not math.isnan(v2_dec[i]) and v2_dec[i] > 0.0]
-
-    fig.suptitle(
-        f"Wirehair V3 vs. V2 & V1: {min(enc_vs_v2):.2f}×–{max(enc_vs_v2):.2f}× Faster Cold Encode & "
-        f"{min(dec_vs_v2):.2f}×–{max(dec_vs_v2):.2f}× Faster Full Decode (K = {v2_ks[0]:,}–{v2_ks[-1]:,})",
-        fontsize=12.6, fontweight="bold", color="#0F172A",
-    )
-    fig.text(
-        0.5, -0.025,
-        f"Higher is better  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, 1T, S = 1,408 B packets, {loss_pct}% systematic drops, verified byte-exact)",
-        ha="center", fontsize=8.9, color=MUTED,
     )
     fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
     plt.close(fig)
@@ -915,7 +797,6 @@ def main() -> int:
     )
 
     os.makedirs(args.out_dir, exist_ok=True)
-    c1 = os.path.join(args.out_dir, "wh3_1t_vs_v1_v2.png")
     c2 = os.path.join(args.out_dir, "wh3_mt_scaling.png")
     c3 = os.path.join(args.out_dir, "wh3_loss_and_ram.png")
     c4 = os.path.join(args.out_dir, "wh3_isa_speedup.png")
@@ -925,10 +806,8 @@ def main() -> int:
         plot_chart_vs_raptorq(rq_idx, args.loss, c0)
         print(f"Wrote: {c0}")
 
-    plot_chart1_1t_vs_v1_v2(main_idx, primary_isa, args.loss, c1)
     plot_chart2_mt_scaling(main_idx, primary_isa, args.loss, c2)
     plot_chart3_loss_and_ram(main_idx, primary_isa, c3)
-    print(f"Wrote: {c1}")
     print(f"Wrote: {c2}")
     print(f"Wrote: {c3}")
 

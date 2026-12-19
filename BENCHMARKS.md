@@ -68,36 +68,32 @@ Release builds leave PGO **OFF** by default. Enabling balanced PGO on `Clang 20`
 
 ---
 
-## 2. Wirehair V3 vs. Wirehair V1 & V2 — Up to `2.73×` Faster Encoding and `2.87×` Faster Decoding Than V2 (`1T`, `AVX-512+GFNI`)
+## 2. Single-Thread Throughput Across `K = 64`–`262,144` (`1T`, `AVX-512+GFNI`, `50%` Loss)
 
-Measured with `Wh3Bench` on the same pinned **AMD Ryzen Threadripper 9980X** ([`results/wh3_final_release_9980x.csv`](results/wh3_final_release_9980x.csv), `50%` simulated original-packet loss, strictly one-shot **Cold Encode** and **Full End-to-End Decode** alongside warm plan-reuse and `try_decode` columns; the chart's headline `2.73×` encode / `2.87×` decode ratios at `S = 1,408 B` are relative to **Wirehair V2**, while V3 is `1.13×–2.58×` faster at encoding and `2.07×–3.77×` faster at decoding than **Wirehair V1**):
-
-![Wirehair V3 vs V1 and V2 — Up to 2.73x faster encoding and 2.87x faster decoding than V2](docs/charts/wh3_1t_vs_v1_v2.png)
+Measured with `wh3_bench` on the pinned **AMD Ryzen Threadripper 9980X** ([`results/wh3_final_release_9980x.csv`](results/wh3_final_release_9980x.csv), `50%` simulated original-packet loss, `hot_alloc = 0`, reporting both one-shot **Cold Encode / Full End-to-End Decode** and reusable-plan **Warm Encode / Solve-Only `try_decode`** across both the `Pc16` (`K <= 58,368`) and `Pc32` (`K >= 58,369`) regimes):
 
 ### 2.1 Single-Thread UDP MTU (`S = 1,408 B`, `50%` Loss)
 
-| `K` | Message | V3 Cold Enc / Full Dec | V3 Warm Enc / `try_decode` | V3 Batch Emit | V2 Enc / Dec | V1 Enc / Dec | V3 vs. V2 (Cold / Full) |
-| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `64` | `90.1 KB` | **3.84 / 3.12 GB/s** | 7.19 / 3.35 GB/s | 35.86 GB/s | 2.14 / 2.11 GB/s | 3.38 / 1.50 GB/s | **1.79× / 1.48×** |
-| `256` | `360.4 KB` | **5.35 / 5.25 GB/s** | 8.91 / 5.91 GB/s | 32.81 GB/s | 1.96 / 1.83 GB/s | 3.84 / 1.54 GB/s | **2.73× / 2.87×** |
-| `1,024` | `1.44 MB` | **4.89 / 4.78 GB/s** | 8.16 / 5.36 GB/s | 27.82 GB/s | 2.13 / 1.92 GB/s | 2.62 / 1.32 GB/s | **2.30× / 2.49×** |
-| `4,096` | `5.77 MB` | **3.94 / 3.82 GB/s** | 6.47 / 4.61 GB/s | 25.13 GB/s | 1.73 / 1.75 GB/s | 2.15 / 1.15 GB/s | **2.28× / 2.18×** |
-| `16,384` | `23.07 MB` | **2.43 / 2.14 GB/s** | 3.18 / 2.84 GB/s | 9.63 GB/s | 1.39 / 1.08 GB/s | 1.20 / 0.73 GB/s | **1.75× / 1.99×** |
-| `60,000` | `84.48 MB` | **1.60 / 1.60 GB/s** | 1.94 / 1.97 GB/s | 5.04 GB/s | 0.78 / 0.61 GB/s | 0.62 / 0.42 GB/s | **2.05× / 2.63×** |
-| `65,536` | `92.27 MB` | **1.58 / 1.55 GB/s** | 1.92 / 1.89 GB/s | 4.93 GB/s | — | — | — |
-| `262,144` | `369.10 MB` | **1.02 / 1.08 GB/s** | 1.26 / 1.24 GB/s | 4.43 GB/s | — | — | — |
-
-*`—` exceeds Wirehair V1/V2's `K_max = 64,000` single-block limit.*
+| `K` | Message | Cold Enc / Full Dec | Warm Enc / `try_decode` | Batch Repair Emit | Live Decoder RAM |
+| ---: | ---: | :---: | :---: | :---: | :---: |
+| `64` | `90.1 KB` | **3.84 / 3.12 GB/s** | 7.19 / 3.35 GB/s | 35.86 GB/s | `1.901×` |
+| `256` | `360.4 KB` | **5.35 / 5.25 GB/s** | 8.91 / 5.91 GB/s | 32.81 GB/s | `1.322×` |
+| `1,024` | `1.44 MB` | **4.89 / 4.78 GB/s** | 8.16 / 5.36 GB/s | 27.82 GB/s | `1.125×` |
+| `4,096` | `5.77 MB` | **3.94 / 3.82 GB/s** | 6.47 / 4.61 GB/s | 25.13 GB/s | `1.090×` |
+| `16,384` | `23.07 MB` | **2.43 / 2.14 GB/s** | 3.18 / 2.84 GB/s | 9.63 GB/s | `1.085×` |
+| `60,000` | `84.48 MB` | **1.60 / 1.60 GB/s** | 1.94 / 1.97 GB/s | 5.04 GB/s | `1.090×` |
+| `65,536` | `92.27 MB` | **1.58 / 1.55 GB/s** | 1.92 / 1.89 GB/s | 4.93 GB/s | `1.094×` |
+| `262,144` | `369.10 MB` | **1.02 / 1.08 GB/s** | 1.26 / 1.24 GB/s | 4.43 GB/s | `1.095×` |
 
 ### 2.2 Single-Thread Bulk Chunks (`S = 65,536 B`, `50%` Loss)
 
-| `K` | Message | V3 Cold Enc / Full Dec | V3 Warm Enc / `try_decode` | V3 Batch Emit | V2 Enc / Dec | V1 Enc / Dec | V3 vs. V2 (Cold / Full) |
-| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `64` | `4.19 MB` | **4.44 / 4.62 GB/s** | 5.14 / 5.13 GB/s | 11.60 GB/s | 1.49 / 1.26 GB/s | 3.30 / 1.53 GB/s | **2.99× / 3.65×** |
-| `256` | `16.78 MB` | **3.33 / 5.64 GB/s** | 3.61 / 7.01 GB/s | 8.78 GB/s | 1.62 / 1.38 GB/s | 2.80 / 1.31 GB/s | **2.06× / 4.08×** |
-| `1,024` | `67.11 MB` | **3.11 / 3.28 GB/s** | 3.14 / 3.92 GB/s | 5.83 GB/s | 1.68 / 1.12 GB/s | 1.50 / 0.79 GB/s | **1.85× / 2.93×** |
-| `4,096` | `268.44 MB` | **3.12 / 2.05 GB/s** | 3.15 / 2.28 GB/s | 5.84 GB/s | 1.56 / 1.13 GB/s | 1.42 / 0.78 GB/s | **2.00× / 1.81×** |
-| `16,384` | `1.07 GB` | **2.69 / 1.70 GB/s** | 2.71 / 1.85 GB/s | 5.53 GB/s | 1.59 / 1.13 GB/s | 1.31 / 0.75 GB/s | **1.69× / 1.49×** |
+| `K` | Message | Cold Enc / Full Dec | Warm Enc / `try_decode` | Batch Repair Emit | Live Decoder RAM |
+| ---: | ---: | :---: | :---: | :---: | :---: |
+| `64` | `4.19 MB` | **4.44 / 4.62 GB/s** | 5.14 / 5.13 GB/s | 11.60 GB/s | `1.523×` |
+| `256` | `16.78 MB` | **3.33 / 5.64 GB/s** | 3.61 / 7.01 GB/s | 8.78 GB/s | `1.138×` |
+| `1,024` | `67.11 MB` | **3.11 / 3.28 GB/s** | 3.14 / 3.92 GB/s | 5.83 GB/s | `1.037×` |
+| `4,096` | `268.44 MB` | **3.12 / 2.05 GB/s** | 3.15 / 2.28 GB/s | 5.84 GB/s | `1.010×` |
+| `16,384` | `1.07 GB` | **2.69 / 1.70 GB/s** | 2.71 / 1.85 GB/s | 5.53 GB/s | `1.004×` |
 
 ---
 
@@ -235,7 +231,7 @@ cmake --build build -j
 python3 -B scripts/verify_perf_gates.py --check-source .
 python3 -B scripts/audit_isa.py --build-dir build
 
-# 2. Measure the full 96-row V3/V2/V1 release grid, 48-row ISA sweep, and pinned 1T RaptorQ shootout
+# 2. Measure the full 96-row V3 release grid, 48-row ISA sweep, and pinned 1T RaptorQ shootout
 #    into a separate output directory so results/wh3_final_release_9980x.csv stays intact as the baseline
 out="$PWD/build/benchmark-results"
 mkdir -p "$out"
@@ -244,22 +240,22 @@ mkdir -p "$out"
 for loss in 10 50 99; do
   for threads in 1 8; do
     ./build/wh3_bench --threads "$threads" --loss "$loss" \
-      --s 1408 --with-v12 1 --csv >> "$out/release.csv"
+      --s 1408 --csv >> "$out/release.csv"
     for k in 64 256 1024 4096 16384; do
       ./build/wh3_bench --threads "$threads" --loss "$loss" \
-        --s 65536 --k "$k" --with-v12 1 --csv >> "$out/release.csv"
+        --s 65536 --k "$k" --csv >> "$out/release.csv"
     done
   done
   for k in 1024 4096 16384 60000 65536 262144; do
     ./build/wh3_bench --threads 63 --loss "$loss" \
-      --s 1408 --k "$k" --with-v12 0 --csv >> "$out/release.csv"
+      --s 1408 --k "$k" --csv >> "$out/release.csv"
   done
 done
 
 ./build/wh3_bench --header > "$out/isa.csv"
 for isa in scalar ssse3 avx2 avx2_gfni avx512 avx512_gfni; do
   ./build/wh3_bench --threads 1 --loss 50 --s 1408 \
-    --isa "$isa" --with-v12 0 --csv >> "$out/isa.csv"
+    --isa "$isa" --csv >> "$out/isa.csv"
 done
 
 CORE=16 bench/raptorq_shootout/run_shootout.sh "$out/raptorq.csv"
@@ -270,7 +266,7 @@ python3 -B scripts/verify_perf_gates.py \
   --baseline-csv results/wh3_final_release_9980x.csv \
   "$out/release.csv"
 
-# 4. Regenerate all five 200-DPI PNG charts from the newly measured CSVs
+# 4. Regenerate all four 200-DPI PNG charts from the newly measured CSVs
 python3 -B -W error::UserWarning scripts/plot_wh3_benchmarks.py \
   --csv "$out/release.csv" \
   --isa-csv "$out/isa.csv" \
@@ -285,5 +281,3 @@ python3 -B -W error::UserWarning scripts/plot_wh3_benchmarks.py \
   ```
   Then reconfigure **in the same build directory** (required for GCC `.gcda` path matching) with `-DWH_PGO_MODE=USE -DWH_PGO_DIR="$PWD/build/pgo"` and rebuild.
 - **Cargo RaptorQ shootout (`bench/raptorq_shootout/`):** Pass `WH_PGO_MODE=GENERATE` / `WH_PGO_MODE=USE` and `WH_PGO_DIR=/abs/path/to/pgo` as environment variables (consumed by `bindings/rust/wirehair-sys/build.rs`), running `llvm-profdata-20 merge -output="$WH_PGO_DIR/default.profdata" "$WH_PGO_DIR"/*.profraw` between the `GENERATE` training pass and the `USE` build on Clang.
-
-Historical Wirehair V1 vs. V2 public-API diagnostic notes remain preserved in **[docs/benchmarks/README.md](docs/benchmarks/README.md)**.

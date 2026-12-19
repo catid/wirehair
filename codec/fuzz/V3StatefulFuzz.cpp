@@ -3,7 +3,7 @@
 //
 // Stateful + Untrusted-Descriptor Fuzz Harness for Wirehair V3 (WIREHAIR_3.0, 24/24 C ABI Exports).
 
-#include "V2FuzzDriver.h"
+#include "Wh3FuzzDriver.h"
 
 #include <wirehair/wirehair_v3.h>
 
@@ -112,7 +112,7 @@ void FillDeterministicMessage(std::vector<uint8_t>& msg, uint64_t seed)
 bool ExerciseDiagnosticAndDescriptorSurface(
     const uint8_t* raw_data,
     size_t raw_size,
-    wirehair_v2::fuzz::Input& input,
+    wirehair_v3::fuzz::Input& input,
     std::string& failure)
 {
     // Exports 1-2: wirehair_v3_result_string, wirehair_v3_active_isa_name
@@ -206,8 +206,8 @@ bool FuzzV3StatefulCase(
     size_t size,
     std::string& failure)
 {
-    if (size > wirehair_v2::fuzz::kMaxFuzzInputBytes) return true;
-    wirehair_v2::fuzz::Input input(data, size);
+    if (size > wirehair_v3::fuzz::kMaxFuzzInputBytes) return true;
+    wirehair_v3::fuzz::Input input(data, size);
 
     if (!ExerciseDiagnosticAndDescriptorSurface(data, size, input, failure)) {
         return false;
@@ -591,14 +591,14 @@ bool FuzzV3StatefulCase(
 #if defined(WIREHAIR_ENABLE_LIBFUZZER)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
-    wirehair_v2::fuzz::RunCoverageGuidedCaseOrAbort(
+    wirehair_v3::fuzz::RunCoverageGuidedCaseOrAbort(
         WIREHAIR_FUZZ_TARGET_NAME, FuzzV3StatefulCase, data, size);
     return 0;
 }
 #else
 int main(int argc, char** argv)
 {
-    return wirehair_v2::fuzz::RunDeterministicFuzzer(
+    return wirehair_v3::fuzz::RunDeterministicFuzzer(
         argc,
         argv,
         WIREHAIR_FUZZ_TARGET_NAME,
