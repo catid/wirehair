@@ -920,6 +920,14 @@ if (BUILD_TESTS)
     add_test(NAME test_wh3 COMMAND test_wh3)
     set_tests_properties(test_wh3 PROPERTIES LABELS "v3;e2e;isa;megascale" TIMEOUT 180)
 
+    add_executable(test_wh3_surplus_prevalidate test/Wh3SurplusPrevalidateTest.cpp)
+    set_target_properties(test_wh3_surplus_prevalidate PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    wirehair_apply_project_options(test_wh3_surplus_prevalidate)
+    target_link_libraries(test_wh3_surplus_prevalidate PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
+    add_test(NAME test_wh3_surplus_prevalidate COMMAND test_wh3_surplus_prevalidate)
+    set_tests_properties(test_wh3_surplus_prevalidate PROPERTIES LABELS "v3;e2e;surplus" TIMEOUT 120)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(WIREHAIR_ELF_SHARED_TARGET "")
         if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")

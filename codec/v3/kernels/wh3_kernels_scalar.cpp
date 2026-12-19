@@ -1629,6 +1629,7 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
     if (!scalar_execute_pencil_64(plan->pencil, plan->orig_A, plan->orig_B, rh_buf, if_buf, shared_stage)) {
         return false;
     }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
 
     if (reidx) {
         if (plan->free_f > 0u) {

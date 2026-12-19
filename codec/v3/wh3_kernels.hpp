@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #if defined(_MSC_VER)
 #define WH3_RESTRICT __restrict
@@ -126,7 +127,8 @@ struct Wh3SparseStripPlanT {
     uint32_t h2_blk;         // (2 * h) / 8 (6, 8, or 12)
     uint32_t num_piv_runs;
     uint8_t  reindexed_d_stripe;
-    uint8_t  pad_reidx[3];
+    uint8_t  checks_only;
+    uint8_t  pad_reidx[2];
 
     const uint32_t* pre_offsets;
     const ColIdx*   pre_cols;
@@ -263,6 +265,13 @@ struct Wh3Piv4Cursor<uint32_t> {
 
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
+static constexpr size_t kExpectedWh3StripPlanBytes =
+    (sizeof(void*) == 8u) ? 320u : (84u + 29u * sizeof(void*));
+static_assert(sizeof(Wh3SparseStripPlanU16) == kExpectedWh3StripPlanBytes &&
+              sizeof(Wh3SparseStripPlanU32) == kExpectedWh3StripPlanBytes,
+              "Wh3SparseStripPlanT must remain zero-bloat size (320 B on 64-bit, 200 B on 32-bit)");
+static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3SparseStripPlanU32>,
+              "Wh3SparseStripPlanT must remain trivial POD");
 
 // High-bit flag OR'd into `max_supp_deg` of `emit_sparse_64_u{16,32}` ONLY on cold,
 // write-once aligned batch output buffers (`strip_len == 64`, `block_bytes <= 4096`, batch >= 4 MiB).

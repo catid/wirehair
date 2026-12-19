@@ -125,30 +125,44 @@ static GF256_GFNI_TARGET void ApplyTarget(
 #endif
 } // namespace
 
-bool Available()
-{
-#if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
-    return CpuHasTargetGFNI && CpuHasAVX2;
-#else
-    return false;
-#endif
-}
-
-void Apply(void* output, const void* const* sources, const std::uint8_t* scales)
+Backend ActiveBackend()
 {
 #if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && defined(__aarch64__) && !defined(GF256_IS_BIG_ENDIAN)
     if (CpuHasNeon) {
-        ApplyNeon64(output, sources, scales);
-        return;
+        return Backend::Neon;
     }
 #endif
 #if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
     if (CpuHasTargetGFNI && CpuHasAVX2) {
-        ApplyTarget(output, sources, scales);
-        return;
+        return Backend::Gfni;
     }
 #endif
-    Scalar(output, sources, scales);
+    return Backend::Scalar;
+}
+
+bool Available()
+{
+    return ActiveBackend() == Backend::Gfni;
+}
+
+void Apply(void* output, const void* const* sources, const std::uint8_t* scales)
+{
+    switch (ActiveBackend()) {
+#if defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_NEON) && defined(__aarch64__) && !defined(GF256_IS_BIG_ENDIAN)
+    case Backend::Neon:
+        ApplyNeon64(output, sources, scales);
+        return;
+#endif
+#if !defined(GF256_TARGET_MOBILE) && defined(GF256_TRY_TARGET_GFNI)
+    case Backend::Gfni:
+        ApplyTarget(output, sources, scales);
+        return;
+#endif
+    case Backend::Scalar:
+    default:
+        Scalar(output, sources, scales);
+        return;
+    }
 }
 
 } // namespace wirehair_k6_payload
