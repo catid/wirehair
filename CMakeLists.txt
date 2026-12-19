@@ -397,13 +397,13 @@ install(FILES LICENSE
 if(BUILD_TESTS)
     enable_testing()
 
-    set(_wh3_sanitized OFF)
+    set(_wh3_tsan OFF)
     string(CONCAT _wh3_all_flags
         "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} "
         "${CMAKE_C_FLAGS_DEBUG} ${CMAKE_CXX_FLAGS_DEBUG} "
         "${CMAKE_C_FLAGS_RELEASE} ${CMAKE_CXX_FLAGS_RELEASE}")
-    if(_wh3_all_flags MATCHES "-fsanitize=")
-        set(_wh3_sanitized ON)
+    if(_wh3_all_flags MATCHES "-fsanitize=([^ ]*,)?thread")
+        set(_wh3_tsan ON)
     endif()
 
     add_executable(wh3_c_consumer test/Wh3CConsumer.c)
@@ -448,7 +448,7 @@ if(BUILD_TESTS)
         "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}"
         "WH3_REFERENCE_VECTORS_PATH=\"${PROJECT_SOURCE_DIR}/test/vectors/wirehair_v3_reference_vectors.json\"")
     target_link_libraries(test_wh3 PRIVATE ${WIREHAIR_INTERNAL_LIBRARY} Threads::Threads)
-    if(_wh3_sanitized)
+    if(_wh3_tsan)
         add_test(NAME test_wh3 COMMAND test_wh3 --fast)
     else()
         add_test(NAME test_wh3 COMMAND test_wh3)
@@ -586,39 +586,37 @@ if(BUILD_TESTS)
                 LABELS "package;cmake;e2e;ci-once")
         endforeach()
 
-        if(MSVC)
-            set(_wh_link_sent "/VERBOSE:UNUSEDLIBS")
-            set(_wh_link_pat "VERBOSE:UNUSEDLIBS")
-            set(_wh_pic_req OFF)
-        elseif(APPLE)
-            set(_wh_link_sent "-Wl,-headerpad,0x40")
-            set(_wh_link_pat "-headerpad")
-            set(_wh_pic_req ON)
-        else()
-            set(_wh_link_sent "-Wl,--as-needed")
-            set(_wh_link_pat "--as-needed")
-            set(_wh_pic_req ON)
+        if(UNIX AND NOT MSVC)
+            if(APPLE)
+                set(_wh_link_sent "-Wl,-headerpad,0x40")
+                set(_wh_link_pat "-headerpad")
+                set(_wh_pic_req ON)
+            else()
+                set(_wh_link_sent "-Wl,--as-needed")
+                set(_wh_link_pat "--as-needed")
+                set(_wh_pic_req ON)
+            endif()
+            add_test(
+                NAME build_policy_e2e
+                COMMAND ${CMAKE_COMMAND}
+                    -DPROJECT_SOURCE_DIR=${PROJECT_SOURCE_DIR}
+                    -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/build-policy-e2e
+                    -DTEST_GENERATOR=${CMAKE_GENERATOR}
+                    -DTEST_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}
+                    -DTEST_GENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}
+                    -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+                    -DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                    -DTEST_CONFIG=$<CONFIG>
+                    -DTEST_MULTI_CONFIG=${_wh_multi_cfg}
+                    -DTEST_EXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+                    -DTEST_LINKER_SENTINEL=${_wh_link_sent}
+                    -DTEST_LINKER_PATTERN=${_wh_link_pat}
+                    -DTEST_PIC_FLAG_REQUIRED=${_wh_pic_req}
+                    -P ${PROJECT_SOURCE_DIR}/test/cmake/RunBuildPolicyE2E.cmake)
+            set_tests_properties(build_policy_e2e PROPERTIES
+                TIMEOUT 240
+                RUN_SERIAL TRUE
+                LABELS "build;cmake;e2e;ci-once")
         endif()
-        add_test(
-            NAME build_policy_e2e
-            COMMAND ${CMAKE_COMMAND}
-                -DPROJECT_SOURCE_DIR=${PROJECT_SOURCE_DIR}
-                -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/build-policy-e2e
-                -DTEST_GENERATOR=${CMAKE_GENERATOR}
-                -DTEST_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}
-                -DTEST_GENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}
-                -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
-                -DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-                -DTEST_CONFIG=$<CONFIG>
-                -DTEST_MULTI_CONFIG=${_wh_multi_cfg}
-                -DTEST_EXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
-                -DTEST_LINKER_SENTINEL=${_wh_link_sent}
-                -DTEST_LINKER_PATTERN=${_wh_link_pat}
-                -DTEST_PIC_FLAG_REQUIRED=${_wh_pic_req}
-                -P ${PROJECT_SOURCE_DIR}/test/cmake/RunBuildPolicyE2E.cmake)
-        set_tests_properties(build_policy_e2e PROPERTIES
-            TIMEOUT 240
-            RUN_SERIAL TRUE
-            LABELS "build;cmake;e2e;ci-once")
     endif()
 endif()

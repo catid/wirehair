@@ -924,10 +924,57 @@ def strip_cpp20_for_audit(text: str) -> str:
     return "\n".join(kept)
 
 
+def verify_wh3_bench_floor_sync(bench_cpp_path: Path) -> List[str]:
+    """Verify bench/Wh3Bench.cpp kFrozenHistoricalIncumbentFloors1T matches FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T."""
+    if not bench_cpp_path.is_file():
+        return [f"Missing benchmark source file for floor-sync audit: {bench_cpp_path}"]
+    raw_src = bench_cpp_path.read_text(encoding="utf-8", errors="replace")
+    text = strip_cpp20_for_audit(raw_src)
+    m = re.search(
+        r"kFrozenHistoricalIncumbentFloors1T\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;",
+        text,
+        re.S,
+    )
+    if m is None:
+        return [f"{bench_cpp_path}: missing kFrozenHistoricalIncumbentFloors1T[] floor table"]
+    body = m.group(1)
+    entry_re = re.compile(
+        r"\{\s*(\d+)[uUlL]*\s*,\s*(\d+)[uUlL]*\s*,\s*(\d+)[uUlL]*\s*,\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\}"
+    )
+    parsed: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
+    errors: List[str] = []
+    for em in entry_re.finditer(body):
+        key = (int(em.group(1)), int(em.group(2)), int(em.group(3)))
+        val = (float(em.group(4)), float(em.group(5)))
+        if key in parsed:
+            errors.append(f"{bench_cpp_path}: duplicate kFrozenHistoricalIncumbentFloors1T key {key}")
+        parsed[key] = val
+    exp_keys = set(FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T.keys())
+    got_keys = set(parsed.keys())
+    if got_keys != exp_keys:
+        errors.append(
+            f"{bench_cpp_path}: kFrozenHistoricalIncumbentFloors1T key mismatch vs verify_perf_gates.py: "
+            f"missing={sorted(exp_keys - got_keys)}, extra={sorted(got_keys - exp_keys)}"
+        )
+    for k in sorted(exp_keys & got_keys):
+        ee, ed = FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T[k]
+        ge, gd = parsed[k]
+        if abs(ee - ge) > 1e-9 or abs(ed - gd) > 1e-9:
+            errors.append(
+                f"{bench_cpp_path}: floor drift at {k}: Wh3Bench=({ge:.6f}, {gd:.6f}) != "
+                f"verify_perf_gates=({ee:.6f}, {ed:.6f})"
+            )
+    if "--gate" not in raw_src or "beats_incumbent" not in text:
+        errors.append(f"{bench_cpp_path}: missing beats_incumbent enforcement in standalone --gate mode")
+    return errors
+
+
 def check_source_invariants(
     repo_root: Path,
     *,
     enforce_frozen_slots: bool = True,
+    require_bench_floor_sync: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Structural anti-regression checks on codec/v3/:
     1. Exact frozen 17/17 Wh3KernelTable slot manifest + strict indirect-only production callers outside kernels/.
@@ -1027,8 +1074,13 @@ def check_source_invariants(
                 f"{p.relative_to(repo_root)}: sub-64B strip width '{m.group(0)}' violates 64B AVX-512 strip invariant"
             )
 
+    bench_cpp = repo_root / "bench" / "Wh3Bench.cpp"
+    if require_bench_floor_sync or bench_cpp.is_file():
+        errors.extend(verify_wh3_bench_floor_sync(bench_cpp))
+
     notes.append(
-        f"Source audit scanned {len(all_files)} codec/v3/ file(s), {len(declared_slots)} indirect kernel slot(s)."
+        f"Source audit scanned {len(all_files)} codec/v3/ file(s), {len(declared_slots)} indirect kernel slot(s)"
+        + (", plus Wh3Bench.cpp 36/36 frozen floor sync." if (require_bench_floor_sync or bench_cpp.is_file()) else ".")
     )
     return errors, notes
 
@@ -1421,6 +1473,19 @@ def run_selftest() -> int:
     pbd_gerrs, _ = check_csv_gates(pbd_rows, pbd_map)
     expect(any("INCUMBENT TRY_DEC REGRESSION" in e for e in pbd_gerrs), f"missed pure-V3 frozen try_dec floor: {pbd_gerrs}")
 
+    # 5c. Standalone Wh3Bench.cpp <-> verify_perf_gates.py 36/36 floor-table synchronization self-test
+    repo_bench_cpp = Path(__file__).resolve().parent.parent / "bench" / "Wh3Bench.cpp"
+    sync_errs = verify_wh3_bench_floor_sync(repo_bench_cpp)
+    expect(not sync_errs, f"live bench/Wh3Bench.cpp floor sync failed: {sync_errs}")
+    with tempfile.TemporaryDirectory() as td_bs:
+        drifted_cpp = Path(td_bs) / "Wh3Bench.cpp"
+        drifted_cpp.write_text(
+            repo_bench_cpp.read_text(encoding="utf-8").replace("3.383980", "3.380000", 1),
+            encoding="utf-8",
+        )
+        drift_errs = verify_wh3_bench_floor_sync(drifted_cpp)
+        expect(any("floor drift" in e for e in drift_errs), f"missed Wh3Bench.cpp floor drift: {drift_errs}")
+
     # 6. Source invariant fixtures (frozen 17/17 slots, inline-asm preservation, 48B strip cap, #if 0, raw string, GF16/32)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1616,7 +1681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_notes.extend(f"{csv_path}: {n}" for n in g_notes)
 
     if args.check_source is not None:
-        s_errs, s_notes = check_source_invariants(args.check_source)
+        s_errs, s_notes = check_source_invariants(args.check_source, require_bench_floor_sync=True)
         all_errors.extend(s_errs)
         all_notes.extend(s_notes)
 

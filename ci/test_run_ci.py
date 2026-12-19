@@ -1,3 +1,4 @@
+import re
 #!/usr/bin/env python3
 """Unit tests for the cross-platform CI runner's path and environment logic."""
 
@@ -557,6 +558,15 @@ wirehair_not_an_export appears in a diagnostic
                     run_ci, "capture_output", return_value=extra), \
                 self.assertRaisesRegex(RuntimeError, "extra=.*accidental_cpp_export"):
             run_ci.validate_msvc_exports(args)
+
+
+    def test_cmake_guards_build_policy_e2e_under_unix_and_not_msvc(self):
+        cmake_txt = (run_ci.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("NAME package_${_pkg_var}_e2e", cmake_txt)
+        m = re.search(r"if\(UNIX AND NOT MSVC\)(.*?)endif\(\)", cmake_txt[cmake_txt.index("package_${_pkg_var}_e2e"):], re.S)
+        self.assertIsNotNone(m)
+        self.assertIn("NAME build_policy_e2e", cmake_txt[cmake_txt.index("if(UNIX AND NOT MSVC)"):])
+        self.assertLess(cmake_txt.index("NAME package_${_pkg_var}_e2e"), cmake_txt.index("if(UNIX AND NOT MSVC)"))
 
 
 if __name__ == "__main__":

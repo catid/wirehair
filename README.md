@@ -1,12 +1,12 @@
 # <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle">&nbsp; Wirehair — High-Speed Rateless Fountain Code
 
-**Wirehair is a high-speed rateless fountain code (erasure coding without retransmissions) for C99, C++20, Rust, Go, and Python.** Split a message into $`K`$ packets (`2`–`262,144` packets, `7 B`–`64 MiB` each), stream unlimited repair packets on demand, and recover the original data from any $`\approx K`$ distinct packets arriving in any order.
+**Wirehair is a high-speed rateless fountain code (erasure coding without retransmissions) for C99, C++20, Rust, Go, and Python.** Split a message into $`K`$ packets (`2`–`262,144` packets, `7 B`–`64 MiB` each), generate repair packets on demand, and recover the original data — usually as soon as $`K`$ distinct packets arrive in any order.
 
 ## How It Works
 
-From a shared session seed and each packet's `32`-bit ID, Wirehair deterministically selects `5`–`6` intermediate blocks to XOR together alongside compact binary and heavy check rows — requiring zero out-of-band generator matrices or coordination packets. Linear-time sparse XOR peeling resolves almost the entire system on decode, while **the key trick** confines finite-field algebra to a fixed **`32`- or `48`-row dense core** solved as a binary matrix pencil over $`\mathbb{F}_{2^{64}}`$ instead of $`\mathbb{F}_{2^8}`$ byte tables, keeping solve overhead tiny up to $`K = 262{,}144`$.
+From a shared session seed and each packet's `32`-bit ID, each repair packet XORs just `5` or `6` intermediate blocks alongside compact binary and heavy check rows — requiring zero out-of-band generator matrices or coordination packets. Sparse XOR peeling handles most of the decoding work in linear time. **The key trick** confines the expensive arithmetic to `32` or `48` dense check rows, even when a message contains hundreds of thousands of packets, and solves that core as a binary matrix pencil over $`\mathbb{F}_{2^{64}}`$ instead of $`\mathbb{F}_{2^8}`$ byte tables.
 
-Moving the dense core from $`\mathbb{F}_{2^8}`$ to $`\mathbb{F}_{2^{64}}`$ also eliminates the exact-$`K`$ rank bottleneck of byte-field fountain codes: **RFC 6330 RaptorQ** and earlier **Wirehair V2** have an inherent **`~0.4%`** failure-to-recover rate at exact $`K`$ ($`\approx 1/256 \approx 0.39\%`$ byte-field dense-core rank floor; RFC 6330 specifies $`\lt 1\%`$ at $`K + 0`$, and both [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq) and [`cberner/raptorq`](https://github.com/cberner/raptorq) missed exact-$`K`$ recovery in **`0.28%`** — `3 / 1,065` — of our unique shootout patterns), whereas **Wirehair's exact-$`K`$ failure rate is `~0.00002%`** ($`2.20 \times 10^{-7}`$ — `33` misses across `150,000,000` trials, about **1 in 4.5 million**, and **`0 / 1,080`** in the shootout — over **`10,000×` rarer**), resolving rare misses with additional repair packets (`100%` at $`K + 0`$ across all `1,080` unique shootout patterns). [Explore the mathematics →](math.md)
+Byte-field ($`\mathbb{F}_{2^8}`$) fountain codes often need an extra repair packet in roughly **`~0.4%`** of exact-$`K`$ trials (matching the $`1/256 \approx 0.39\%`$ rank-deficit heuristic for a random $`\mathbb{F}_{2^8}`$ dense core, within IETF RFC 6330 §5.8's $`\le 1\%`$ average failure ceiling at exact $`K'`$). Earlier **Wirehair V2** measured **`0.37%`** (`4 / 1,088` trials with `1,280 B` packets), and both **RFC 6330 RaptorQ** implementations ([`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq) and [`cberner/raptorq`](https://github.com/cberner/raptorq)) measured **`0.28%`** (`3 / 1,065` deterministic recovery trials) in our shootout. **Wirehair V3** recorded `33` misses in `150,000,000` Monte Carlo trials — **`~0.000022%`** ($`2.20 \times 10^{-7}`$, or about **1 in 4.5 million**, over four orders of magnitude lower across those observed campaigns) — and **`0 / 1,080`** deterministic recovery trials in the shootout. Additional independent repair packets resolve rare rank deficits. [Explore the mathematics →](math.md)
 
 ## Where It's Useful
 
@@ -20,30 +20,30 @@ Avoid `600 ms` ARQ round-trip stalls by pacing continuous forward repair packets
 
 **Distributed object storage and AI checkpoint fan-in**
 
-Read stripes in parallel from multiple storage nodes and reconstruct as soon as any $`K`$ distinct chunks arrive, cutting tail-latency stragglers. Whereas **RFC 6330 RaptorQ** caps symbol sizes at `65,535 B` ($`\lt 64\text{ KiB}`$), Wirehair supports chunks up to **`64 MiB`** and decoded `65,472 B` blocks **1.54×–4.05× as fast** (`50%` loss).
+Read stripes in parallel from multiple storage nodes and reconstruct — usually after $`K`$ distinct chunks arrive — cutting tail-latency stragglers. Whereas **RFC 6330 RaptorQ** caps symbol sizes at `65,535 B` ($`\lt 64\text{ KiB}`$), Wirehair supports chunks up to **`64 MiB`** and decoded `65,472 B` blocks **1.54×–4.05× as fast** (`50%` loss).
 
 **Multi-path Wi-Fi and cellular UDP bonding**
 
-Stripe distinct fountain packets across Wi-Fi and 5G/LTE simultaneously so the receiver reconstructs from whichever path delivers $`K`$ packets first, avoiding the `2×` bandwidth waste of full-stream duplication and the stall of active-passive failover. A single x86-64 core (`1,408 B` MTU, `50%` loss) sustains **3.84–5.47 GB/s** cold encode and **3.12–5.34 GB/s** full decode across $`K = 64\text{–}4{,}096`$, while a single ARM64 Neoverse-V2 core sustains **1.64 / 1.62 GB/s** cold encode / full decode (**3.94 GB/s** warm encode on Apple M5 Max) at $`K = 1{,}024`$.
+Stripe distinct fountain packets across Wi-Fi and 5G/LTE simultaneously so the receiver reconstructs — usually after $`K`$ distinct packets arrive across the combined paths — avoiding the `2×` bandwidth waste of full-stream duplication and the stall of active-passive failover. Across the single-thread release grid and RaptorQ shootout (`1,408 B` MTU, `50%` loss), one x86-64 core sustains **3.84–5.47 GB/s** cold encode and **3.12–5.34 GB/s** full decode over $`K = 64\text{–}4{,}096`$, while one ARM64 Neoverse-V2 core sustains **1.64 / 1.62 GB/s** cold encode / full decode (**3.94 GB/s** warm encode on Apple M5 Max) at $`K = 1{,}024`$.
 
 **Unidirectional broadcasts, data diodes, and animated QR streams**
 
-Join an air-gapped optical or radio transmission mid-stream and finish as soon as $`K`$ distinct frames are captured. Unlike **carousel file repetition**, where a receiver must wait for specific missed offsets to cycle back around, every newly emitted frame contributes fresh linearly independent rank.
+Join an air-gapped optical or radio transmission mid-stream and finish without a backchannel once enough distinct frames are captured. Unlike **carousel file repetition**, where a receiver must wait for specific missed offsets to cycle back around, fresh repair frames give receivers another opportunity to recover missing information.
 
 ## Wirehair vs. RFC 6330 RaptorQ
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
-At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO=OFF`), Wirehair reaches **5.47 GB/s** cold encode and **5.34 GB/s** full end-to-end decode, outperforming both RFC 6330 RaptorQ engines at every shared block count while holding live decoder RAM near `1.09×–1.13×` for $`K \ge 1{,}024`$. [Full benchmarks →](BENCHMARKS.md)
+At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO=OFF`), Wirehair reaches **5.47 GB/s** cold encode and **5.34 GB/s** full end-to-end decode in the shootout, outperforming both RFC 6330 RaptorQ engines at every shared block count while holding live decoder RAM at `1.09×–1.13×` for $`K \ge 1{,}024`$. [Full benchmarks →](BENCHMARKS.md)
 
 - **Throughput (`GB/s` = $`10^9`$ `B/s`):** Original message bytes (`K * S`) processed per second on one CPU core, including encoder/decoder setup.
-- **Overhead (`K + 0`):** Extra packets beyond $`K`$ needed to decode (`0` extra packets across all `60` throughput cells and all `1,080` unique shootout trials for Wirehair).
+- **Overhead (`K + 0`):** Extra packets beyond $`K`$ needed to decode (`0` extra packets across all `60` throughput cells and all `1,080` deterministic recovery trials in the shootout for Wirehair).
 - **Decoder RAM (`×` message size):** Live decoder workspace divided by `K * S` (`1.09×` = `+9%` arena overhead beyond the output buffer).
 
 ## Engineering Highlights
 
 - **Wide block & symbol range, zero wire padding:** $`K = 2\text{–}262{,}144`$ packets per block and `7 B`–`64 MiB` per packet with exact unpadded tail blocks.
-- **Zero hot-path allocations & zero-copy receive:** Operates strictly inside caller-owned `64`-byte-aligned arenas (`hot_alloc = 0`), with `reserve_slot` / `commit_slot` socket/DMA staging (`1.004×–1.095×` live decoder RAM for $`K \ge 4{,}096`$) and reusable `WirehairV3EncoderPlan` instances.
+- **Zero hot-path allocations & zero-copy receive:** Operates strictly inside caller-owned `64`-byte-aligned arenas (`hot_alloc = 0`), with `reserve_slot` / `commit_slot` socket/DMA staging (`1.004×–1.095×` live decoder RAM for $`K \ge 4{,}096`$ across the single-thread release grid, and `1.002×` at `64 KiB`, $`K = 262{,}144`$ in the shootout) and reusable `WirehairV3EncoderPlan` instances.
 - **Runtime SIMD dispatch & strip parallelism:** Single binary dispatches `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON` (baseline `ARMv8.0-A` and `ARMv8+Crypto`), and `Scalar` with bit-identical wire packets, plus caller-driven multi-thread strip execution (`1`–`63` threads, up to **27.09 GB/s** cold encode / **19.36 GB/s** full decode at `8T`, and **177.57 GB/s** batch repair emission).
 - **24-function C99 ABI & first-party bindings:** Strict `-fno-exceptions -fno-rtti -fno-lto` C++20 core behind `<wirehair/wirehair_v3.h>` (`WIREHAIR_3.0`), with **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** packages under the **BSD 3-Clause License**.
 
@@ -121,7 +121,7 @@ done:
 
 Software created and maintained by **Christopher A. Taylor** (`catid/wirehair`, `<mrcatid@gmail.com>`) and released under the **BSD 3-Clause License**. Please reach out if you need support or would like to collaborate on a project.
 
-Wirehair builds on foundational work in erasure coding, binary linear algebra, unbiased sampling, and symmetric cryptography:
+Wirehair V3 builds on foundational work in erasure coding, binary linear algebra, unbiased sampling, and symmetric cryptography:
 
 - **LT & Fountain Codes:** M. Luby, *"LT Codes,"* *Proc. 43rd Annual IEEE Symposium on Foundations of Computer Science (FOCS 2002)*, pp. 271–280, 2002.
 - **Raptor Codes & Inactivation Decoding:** A. Shokrollahi, *"Raptor Codes,"* *IEEE Transactions on Information Theory*, vol. 52, no. 6, pp. 2551–2567, 2006; M. Luby, A. Shokrollahi, M. Watson, and T. Stockhammer, *IETF RFC 5053*, 2007; M. Luby, A. Shokrollahi, M. Watson, T. Stockhammer, and L. Minder, *"RaptorQ Forward Error Correction Scheme for Object Delivery,"* *IETF RFC 6330*, 2011. Benchmarked against [`cberner/raptorq`](https://github.com/cberner/raptorq) and [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq).
@@ -130,4 +130,4 @@ Wirehair builds on foundational work in erasure coding, binary linear algebra, u
 - **Matrix Pencils, Krylov Algebra & Batch Inversion:** F. R. Gantmacher, *The Theory of Matrices*, Vol. 2, Ch. XII (*"Singular Pencils of Matrices"*), Chelsea Publishing, 1959; D. H. Wiedemann, *"Solving Sparse Linear Equations over Finite Fields,"* *IEEE Transactions on Information Theory*, vol. 32, no. 1, pp. 54–62, 1986; D. Coppersmith, *"Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm,"* *Mathematics of Computation*, vol. 62, no. 205, pp. 333–350, 1994; P. L. Montgomery, *"Speeding the Pollard and Elliptic Curve Methods of Factorization,"* *Mathematics of Computation*, vol. 48, no. 177, pp. 243–264, 1987; R. Lidl and H. Niederreiter, *Finite Fields*, 2nd ed., Cambridge University Press, 1997.
 - **Finite-Field Arithmetic & Carry-Less Multiplication:** A. Karatsuba and Yu. Ofman, *"Multiplication of Many-Digital Numbers by Automatic Computers,"* *Doklady Akademii Nauk SSSR*, vol. 145, pp. 293–294, 1962; M. O. Rabin, *"Probabilistic Algorithms in Finite Fields,"* *SIAM Journal on Computing*, vol. 9, no. 2, pp. 273–280, 1980; S. Gueron and M. E. Kounavis, *Intel Carry-Less Multiplication Instruction and its Usage for Computing the GCM Mode*, Intel Corporation, rev. 2.02, 2014; ARM Limited, *Arm Architecture Reference Manual for A-profile Architecture (ARMv8.0-A)*.
 - **Deterministic sampling (SipHash-2-4):** J.-P. Aumasson and D. J. Bernstein, *"SipHash: A Fast Short-Input PRF,"* *INDOCRYPT 2012*, LNCS 7668, pp. 489–508, 2012.
-- **Prior Generations:** Earlier Wirehair fountain-code generations (`catid/wirehair`, Christopher A. Taylor, BSD 3-Clause).
+- **Prior Generations:** Original Wirehair V1 and Wirehair V2 (`catid/wirehair`, Christopher A. Taylor, BSD 3-Clause; historical code archived on branch `archive/wirehair-v1-v2`).

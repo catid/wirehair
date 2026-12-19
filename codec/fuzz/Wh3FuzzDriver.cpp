@@ -479,7 +479,7 @@ int RunDeterministicFuzzer(
             "[--seed n] [--mutations n] [--max-seconds n] "
             "[--duration-seconds n] [--replay path|--replay-index n] "
             "[--trace-current]\n",
-            argc > 0 ? argv[0] : "v2-fuzz");
+            argc > 0 ? argv[0] : "wh3-fuzz");
         return 2;
     }
 
@@ -578,7 +578,7 @@ int RunDeterministicFuzzer(
         return 1;
     }
     std::printf(
-        "v2 fuzz target=%s corpus=%zu mutations=%" PRIu64
+        "V3 fuzz target=%s corpus=%zu mutations=%" PRIu64
         " seed=0x%016" PRIx64 " seconds=%.3f: PASS\n",
         target_name, corpus.size(), completed, options.Seed, elapsed);
     return 0;

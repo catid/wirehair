@@ -636,10 +636,72 @@ struct CellResult {
     uint64_t    dec_arena_bytes = 0ULL;
     double      enc_ram_ratio   = 0.0;
     double      dec_ram_ratio   = 0.0;
-    uint32_t    extra_pkts_v3   = 0u;
-    uint64_t    hot_alloc       = 0ULL;
-    bool        verified        = false;
+    uint32_t    extra_pkts_v3       = 0u;
+    uint64_t    hot_alloc           = 0ULL;
+    bool        verified            = false;
+    bool        has_incumbent_floor = false;
+    bool        beats_incumbent     = false;
+    double      inc_enc_floor_gbs   = 0.0;
+    double      inc_dec_floor_gbs   = 0.0;
 };
+
+struct FrozenIncumbentFloor {
+    uint32_t K;
+    uint32_t S;
+    uint32_t loss_pct;
+    double   inc_enc_gbs;
+    double   inc_dec_gbs;
+};
+
+// Synchronized verbatim with FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T in scripts/verify_perf_gates.py
+// (enforced mechanically by verify_perf_gates.py --selftest-only and --check-source).
+static constexpr FrozenIncumbentFloor kFrozenHistoricalIncumbentFloors1T[] = {
+    {64u,    1408u,  10u, 3.620701, 1.413854},
+    {64u,    1408u,  50u, 3.383980, 2.108672},
+    {64u,    1408u,  99u, 3.434277, 1.282642},
+    {64u,    65536u, 10u, 3.681707, 1.573302},
+    {64u,    65536u, 50u, 3.303478, 1.526464},
+    {64u,    65536u, 99u, 3.036712, 1.444684},
+    {256u,   1408u,  10u, 4.322748, 1.981115},
+    {256u,   1408u,  50u, 3.835777, 1.830029},
+    {256u,   1408u,  99u, 2.852368, 1.768783},
+    {256u,   65536u, 10u, 3.348727, 1.432426},
+    {256u,   65536u, 50u, 2.800276, 1.381205},
+    {256u,   65536u, 99u, 2.613049, 1.395120},
+    {1024u,  1408u,  10u, 3.351906, 2.160037},
+    {1024u,  1408u,  50u, 2.622107, 1.923756},
+    {1024u,  1408u,  99u, 2.288744, 1.907241},
+    {1024u,  65536u, 10u, 1.871276, 1.262526},
+    {1024u,  65536u, 50u, 1.675969, 1.122141},
+    {1024u,  65536u, 99u, 1.434369, 1.033012},
+    {4096u,  1408u,  10u, 2.388378, 1.228967},
+    {4096u,  1408u,  50u, 2.151209, 1.750650},
+    {4096u,  1408u,  99u, 2.140900, 1.415348},
+    {4096u,  65536u, 10u, 1.800281, 1.237777},
+    {4096u,  65536u, 50u, 1.560871, 1.132072},
+    {4096u,  65536u, 99u, 1.385194, 1.038585},
+    {16384u, 1408u,  10u, 1.428133, 1.165645},
+    {16384u, 1408u,  50u, 1.385635, 1.076076},
+    {16384u, 1408u,  99u, 1.283916, 1.030036},
+    {16384u, 65536u, 10u, 1.813609, 1.242436},
+    {16384u, 65536u, 50u, 1.589708, 1.134887},
+    {16384u, 65536u, 99u, 1.381402, 1.021270},
+    {60000u, 1408u,  10u, 0.868774, 0.690165},
+    {60000u, 1408u,  50u, 0.779663, 0.608709},
+    {60000u, 1408u,  99u, 0.679837, 0.546980},
+    {60000u, 65536u, 10u, 1.813609, 1.242436},
+    {60000u, 65536u, 50u, 1.589708, 1.134887},
+    {60000u, 65536u, 99u, 1.381402, 1.021270},
+};
+
+const FrozenIncumbentFloor* lookup_frozen_incumbent_floor(uint32_t K, uint32_t S, uint32_t loss_pct) noexcept {
+    for (const auto& entry : kFrozenHistoricalIncumbentFloors1T) {
+        if (entry.K == K && entry.S == S && entry.loss_pct == loss_pct) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
 
 CellResult bench_cell(
     PersistentPool& pool,
@@ -999,6 +1061,19 @@ CellResult bench_cell(
                            batch_checks == expected_checks && dec_checks == expected_checks &&
                            total_hot_allocs == 0ULL && !v3_cold_enc.empty() && !v3_try_dec.empty());
 
+    if (std::strcmp(res.isa_name, "AVX512_GFNI") == 0 && K <= 60000u) {
+        const FrozenIncumbentFloor* fl = lookup_frozen_incumbent_floor(K, S, loss_pct);
+        if (fl != nullptr) {
+            res.has_incumbent_floor = true;
+            res.inc_enc_floor_gbs   = fl->inc_enc_gbs;
+            res.inc_dec_floor_gbs   = fl->inc_dec_gbs;
+            res.beats_incumbent     =
+                (res.warm_enc_gbs >= fl->inc_enc_gbs) &&
+                (res.cold_enc_gbs >= 0.90 * fl->inc_enc_gbs) &&
+                (res.try_dec_gbs  >= fl->inc_dec_gbs) &&
+                (res.full_dec_gbs >= fl->inc_dec_gbs);
+        }
+    }
     return res;
 }
 
@@ -1033,7 +1108,7 @@ void print_table_row(const CellResult& r) {
         r.cold_enc_gbs, r.warm_enc_gbs, r.warm_prep_gbs, r.emit_batch_gbs,
         r.try_dec_gbs, r.full_dec_gbs,
         r.enc_ram_ratio, r.dec_ram_ratio,
-        r.verified ? "PASS" : "FAIL"
+        !r.verified ? "FAIL" : ((r.has_incumbent_floor && !r.beats_incumbent) ? "FAIL(FLOOR)" : "PASS")
     );
     std::fflush(stdout);
 }
@@ -1221,8 +1296,9 @@ int main(int argc, char** argv) {
         );
     }
 
-    uint32_t gate_failures = 0u;
-    uint32_t gate_checked  = 0u;
+    uint32_t gate_failures   = 0u;
+    uint32_t gate_checked    = 0u;
+    uint32_t verify_failures = 0u;
     for (uint32_t t : thread_list) {
         std::unique_ptr<PersistentPool> pool;
         PinPolicy cur_policy = PinPolicy::Auto;
@@ -1250,19 +1326,45 @@ int main(int argc, char** argv) {
                     print_stage_prof(r, *pool);
                 }
             }
-            ++gate_checked;
             if (!r.verified) {
-                ++gate_failures;
+                ++verify_failures;
+            }
+            if (r.has_incumbent_floor) {
+                ++gate_checked;
+                if (!r.beats_incumbent || !r.verified) {
+                    ++gate_failures;
+                    if (gate_mode) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL (--gate) [%s K=%u S=%u L%u %uT]: warm=%.6f/cold=%.6f "
+                            "(floor=%.6f, 0.90*floor=%.6f) try=%.6f/full=%.6f (floor=%.6f) verified=%d\n",
+                            r.isa_name, r.K, r.S, r.loss_pct, r.threads,
+                            r.warm_enc_gbs, r.cold_enc_gbs,
+                            r.inc_enc_floor_gbs, 0.90 * r.inc_enc_floor_gbs,
+                            r.try_dec_gbs, r.full_dec_gbs,
+                            r.inc_dec_floor_gbs, r.verified ? 1 : 0);
+                    }
+                }
             }
         }
     }
 
+    if (!csv_mode && gate_checked > 0u) {
+        std::printf("\nIncumbent Floor Supremacy Summary (K <= 60,000 vs frozen max(WH1, WH2)): %u/%u WIN (%u FAIL)\n",
+                    gate_checked - gate_failures, gate_checked, gate_failures);
+    }
+
+    if (gate_mode && verify_failures > 0u) {
+        std::fprintf(stderr, "FAIL (--gate): %u cell(s) failed byte verification or hot_alloc == 0!\n",
+                     verify_failures);
+        return 1;
+    }
     if (gate_mode && gate_checked == 0u) {
-        std::fprintf(stderr, "FAIL (--gate): 0 cells were evaluated (refusing empty pass)!\n");
+        std::fprintf(stderr, "FAIL (--gate): 0 incumbent-gated performance cells were evaluated (refusing empty pass)!\n");
         return 1;
     }
     if (gate_mode && gate_failures > 0u) {
-        std::fprintf(stderr, "FAIL (--gate): %u/%u cell(s) failed verification or hot_alloc == 0!\n",
+        std::fprintf(stderr, "FAIL (--gate): %u/%u performance cell(s) regressed below frozen max(WH1, WH2) floors!\n",
                      gate_failures, gate_checked);
         return 1;
     }

@@ -320,7 +320,7 @@ function(wirehair_v3_build_variant suffix export_def pic_flag out_var)
     set(${out_var} "${_obj_exprs}" PARENT_SCOPE)
 endfunction()
 
-if(WIN32 AND (WIREHAIR_BUILD_BOTH OR (BUILD_SHARED_LIBS AND (BUILD_TESTS OR WIREHAIR_BUILD_TOOLS))))
+if(WIN32 AND (WIREHAIR_BUILD_BOTH OR (BUILD_SHARED_LIBS AND BUILD_TESTS)))
     if(BUILD_SHARED_LIBS)
         wirehair_v3_build_variant("" "WIREHAIR_DLL=1" ON _wh3_shared_exprs)
         wirehair_v3_build_variant("_static" "WIREHAIR_STATIC=1" ${WIREHAIR_STATIC_PIC} _wh3_static_exprs)
