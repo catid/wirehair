@@ -1720,6 +1720,9 @@ static GF256_NEON_SHA3_TARGET int gf256_add2_mem_neon_sha3(
     int bytes)
 {
     int offset = 0;
+#if !defined(__linux__)
+    // On Neoverse V2 the compact EOR3 loop below is faster for V1's
+    // scattered three-stream XORs. Keep the wider Apple unroll.
     for (; offset <= bytes - 64; offset += 64)
     {
         uint8x16_t r0, r1, r2, r3;
@@ -1744,6 +1747,7 @@ static GF256_NEON_SHA3_TARGET int gf256_add2_mem_neon_sha3(
         vst1q_u8(z + offset + 32, r2);
         vst1q_u8(z + offset + 48, r3);
     }
+#endif
     for (; offset <= bytes - 16; offset += 16)
     {
         uint8x16_t r0;
