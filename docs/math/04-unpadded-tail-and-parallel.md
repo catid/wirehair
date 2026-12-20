@@ -44,7 +44,7 @@ All seven polynomials (plus `0x1B` for $`\mathbb{F}_{2^{64}}`$) pass Rabin's irr
 | $`13`$ | $`104`$ | `0x1B` | $`X^{104} + X^4 + X^3 + X + 1`$ | $`S \bmod 8 = 5`$ ($`S \ge 13`$) |
 | $`14`$ | $`112`$ | `0x39` | $`X^{112} + X^5 + X^4 + X^3 + 1`$ | $`S \bmod 8 = 6`$ ($`S \ge 14`$) |
 
-Because $`\delta \le 112 \lt 128`$, each tail element lives in a portable 128-bit pair `Wh3U128 { uint64_t lo, hi; }` (LSB-first: `lo` holds bits $`0\text{..}63`$, `hi` holds bits $`64\text{..}\delta - 1`$). Tail multiplication uses a 16-entry 4-bit nibble table; chain inversion $`p_i(\theta_\delta)^{-1} = p_i(\theta_\delta)^{2^\delta - 2}`$ runs via binary square-and-multiply once per chain per tail execution (including during read-only prevalidation when required).
+Because $`\delta \le 112 \lt 128`$, each tail element lives in a portable 128-bit pair `Wh3U128 { uint64_t lo, hi; }` (LSB-first: `lo` holds bits $`0\text{..}63`$, `hi` holds bits $`64\text{..}\delta - 1`$). Tail multiplication uses a 16-entry 4-bit nibble table; chain inversion $`p_i(\theta_\delta)^{-1} = p_i(\theta_\delta)^{2^\delta - 2}`$ runs via binary square-and-multiply at most once per chain per tail execution, with adjacent identical companion-polynomial inverses reused (including during read-only prevalidation when required).
 
 ---
 

@@ -1,0 +1,77 @@
+name: Lean 4 Proofs (WirehairV3Bounds)
+
+on:
+  push:
+    branches: [master, main, "palomar/**"]
+    paths:
+      - "proofs/wirehair_v3_bounds/**"
+      - ".github/workflows/lean-proofs.yml"
+  pull_request:
+    paths:
+      - "proofs/wirehair_v3_bounds/**"
+      - ".github/workflows/lean-proofs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean-metadata:
+    name: Validate Palomar Metadata & Proof Subdirectory License
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: proofs/wirehair_v3_bounds
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b
+        with:
+          ruby-version: "3.3.12"
+          working-directory: proofs/wirehair_v3_bounds
+          bundler-cache: true
+      - name: Validate formalization.yaml, unit tests, and Apache-2.0 proof license
+        run: |
+          python3 -B scripts/check-lean-sources.py
+          ruby test/validate_formalization_test.rb
+          ruby scripts/validate-formalization.rb formalization.yaml
+          bundle exec licensee detect LICENSE --json --no-packages --no-readme > "$RUNNER_TEMP/license.json"
+          ruby -rjson -e '
+            report = JSON.parse(File.read(ARGV.fetch(0)))
+            identifiers = report.fetch("licenses").map { |item| item.fetch("spdx_id") }
+            abort "proofs/wirehair_v3_bounds/LICENSE is not detected exactly as Apache-2.0" unless identifiers == ["Apache-2.0"]
+          ' "$RUNNER_TEMP/license.json"
+
+  lean-build-and-comparator:
+    name: Build Proofs, AxiomAudit, leanchecker & Multi-Kernel Comparator
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: proofs/wirehair_v3_bounds
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check Lean source requirements
+        run: python3 -B scripts/check-lean-sources.py
+      - uses: leanprover/lean-action@38fbc41a8c28c4cbaec22d7f7de508ec2e7c0dd9
+        with:
+          lake-package-directory: proofs/wirehair_v3_bounds
+          build: false
+      - name: Build Challenge, WirehairV3Bounds, Solution, AxiomAudit & run leanchecker
+        run: |
+          lake build Challenge WirehairV3Bounds Solution AxiomAudit
+          lake env leanchecker Solution
+          lake env leanchecker AxiomAudit
+      - name: Install bubblewrap and run multi-kernel lake comparator
+        run: |
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq bubblewrap >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          ./scripts/verify-comparator.sh

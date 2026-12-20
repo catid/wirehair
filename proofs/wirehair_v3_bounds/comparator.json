@@ -1,0 +1,31 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "WirehairV3Bounds.binary_pencil_schwartz_zippel_root_bound",
+    "WirehairV3Bounds.binary_pencil_bad_irreducible_moduli_bound",
+    "WirehairV3Bounds.rectangular_binary_pencil_full_col_rank_iff_of_deg_gt",
+    "WirehairV3Bounds.binary_pencil_small_field_collapse_and_tight_moduli",
+    "WirehairV3Bounds.gf256_0x11D_vs_gf2_64_0x1B_concrete_separation",
+    "WirehairV3Bounds.frobenius_orbit_binary_pencil_invariance_and_nonsingularity",
+    "WirehairV3Bounds.singular_B_binary_deflation_step",
+    "WirehairV3Bounds.companion_pencil_det_eq_aeval",
+    "WirehairV3Bounds.companion_horner_one_mul_solve_iff",
+    "WirehairV3Bounds.cyclic_krylov_orbit_minimal_companion",
+    "WirehairV3Bounds.upper_companion_chain_decomposition_bounds_and_det",
+    "WirehairV3Bounds.multi_chain_reverse_backsubstitution_equivalence",
+    "WirehairV3Bounds.rabin_irreducibility_criterion_f2",
+    "WirehairV3Bounds.wh3_all_eight_extension_polys_irreducible",
+    "WirehairV3Bounds.unpadded_tail_partition_complete_and_bounded",
+    "WirehairV3Bounds.s_tail_krylov_schedule_invariance_and_rank_equivalence",
+    "WirehairV3Bounds.two_stage_schur_pencil_unique_recovery_iff",
+    "WirehairV3Bounds.nonvacuous_wirehair_v3_end_to_end_witness"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": true
+}
