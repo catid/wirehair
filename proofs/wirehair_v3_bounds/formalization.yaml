@@ -1,0 +1,332 @@
+version: "v0.4"
+
+project:
+  name: "WirehairV3Bounds"
+  description: >-
+    Lean 4 + Mathlib formalization (17 public definitions — 16 definitions and
+    1 abbreviation — plus 18 theorems) of the algebraic and linear-algebraic
+    foundations of Wirehair V3 (catid/wirehair), a pure-binary inactivation
+    fountain code with a 32/48-row GF(2^64) Krylov matrix-pencil finish and
+    unpadded S-TAIL exact-field embeddings. Distinguishes classical and
+    supporting results (Rabin's 1980 irreducibility criterion over F_2[X],
+    elementary zero-padding byte division, and a multi-pillar constructive
+    non-vacuity witness bundle) from Wirehair V3's algebraic constructions
+    across three pillars: (1) Binary matrix-pencil rank-deficit separation over
+    F_{2^m} (m = 64 vs m = 8 and general m), including the Schwartz-Zippel
+    singular-evaluation bound <= f under det(A + X B) != 0, fixed-generator bad
+    irreducible-modulus counting bound <= floor(f / m) under det(A + X B) != 0
+    (collapsing to 0 when f < m), rectangular h x f polynomial-minor to
+    extension-field column-rank equivalence, simultaneous small-field collapse
+    witness construction for any set S of <= floor(H / m) available distinct
+    monic irreducible degree-m moduli, concrete GF(2^8) (0x11D) vs GF(2^64)
+    (0x1B) separation at production heavy-core heights H in {32, 48}, and
+    Galois/Frobenius orbit determinant invariance; (2) One-step binary
+    singular-B' involution deflation (V^2 = I_f, E^2 = I_h) and cyclic Krylov
+    companion-chain algebra, including companion pencil determinant
+    det(C + theta I_{L+1}) = p(theta), algebraic 1-scalar-product Horner fold +
+    backward-shift solver equivalence under p(theta) * p_inv = 1, minimal cyclic
+    Krylov orbit companion representation dividing minpoly_{F_2}(T) and
+    charpoly(T), 2(m_c - c) shift-count identity and block-triangular
+    determinant factorization for supplied companion chains U and GL_{m_c}(F_2)-similar
+    cores T, and multi-chain reverse back-substitution with earlier final-column
+    XOR updates; and (3) Rabin's (1980) irreducibility criterion over F_2[X],
+    kernel-certified irreducibility (zero native_decide) for all eight
+    production Wirehair V3 extension moduli (56, 64, 72, 80, 88, 96, 104, and
+    112 bits), complete zero-padding byte partition S = 8 * ell + t (S >= 7),
+    algebraic rank equivalence and Fermat 2^(8t) - 2 companion invertibility
+    supporting S-TAIL schedule reuse, two-stage binary Schur-complement
+    elimination with explicit peeled heavy-row RHS z_peel (under full
+    polynomial column rank hasFullPolyColRank A_f B_f, at most one solution —
+    hence unique recovery for every consistent RHS — and when the reduced
+    pencil is also square, f = h, every RHS admits exactly one solution), and
+    a multi-pillar constructive non-vacuity witness bundle.
+    On master of catid/wirehair (BSD-3-Clause), this package lives under
+    proofs/wirehair_v3_bounds/ under Apache-2.0 attribution; for Palomar
+    Registry submission it is published on the standalone Apache-2.0 orphan root
+    branch palomar/wirehair-v3-bounds so repository-root LICENSE is Apache-2.0.
+  authors:
+    - "Christopher Taylor"
+  license: "Apache-2.0"
+  responsible_maintainers:
+    - "Christopher Taylor"
+
+classification:
+  arxiv: ["cs.IT", "math.NT", "math.RA"]
+  msc2020: ["94B35", "94B05", "11T06", "15A22", "12E20"]
+
+sources:
+  - title: "Mathematical Foundations of Wirehair V3"
+    type: "other"
+    relationship: "adapts"
+    authors:
+      - "Christopher Taylor"
+    id: "https://github.com/catid/wirehair"
+    location: "math.md, math_details.md, docs/math/02-peeling-m4ri-and-panels.md, docs/math/03-binary-pencil-and-krylov.md, and docs/math/04-unpadded-tail-and-parallel.md"
+    license: "BSD-3-Clause"
+    author_endorsement: "participated"
+    note: >-
+      Adapts and formalizes the algebraic theorems of the Wirehair V3
+      erasure-coding library in Lean 4 + Mathlib (re-licensed under Apache-2.0
+      for this formalization by sole copyright holder Christopher Taylor and
+      packaged on the standalone Apache-2.0 orphan root branch
+      palomar/wirehair-v3-bounds for Palomar Registry submission): binary
+      matrix-pencil rank-deficit separation between byte-field GF(2^8) (0x11D)
+      and GF(2^64) (0x1B) at H in {32, 48}, one-step involutive singular-B'
+      binary deflation, cyclic Krylov companion-chain algebra and algebraic
+      1-multiply Horner/backward-shift solvers, kernel-certified irreducibility
+      of all eight production extension moduli (56..112 bits), and unpadded
+      S-TAIL rank equivalence and two-stage Schur-complement elimination with
+      explicit peeled heavy-row RHS.
+  - title: "Probabilistic Algorithms in Finite Fields"
+    type: "paper"
+    authors:
+      - "Michael O. Rabin"
+    id: "https://doi.org/10.1137/0209024"
+    location: "SIAM Journal on Computing, vol. 9, no. 2, pp. 273-280, 1980"
+    relationship: "formalizes"
+    note: >-
+      Classical irreducibility test over finite fields, formalized directly over
+      F_2[X] in Pillar III (Theorem 13) and instantiated with kernel-checked
+      Frobenius and Bezout certificates on all eight Wirehair V3 lane moduli
+      (56..112 bits) and GF(2^8) (0x11D).
+  - title: "The Theory of Matrices, Vol. 2"
+    type: "book"
+    authors:
+      - "Felix R. Gantmacher"
+    id: "https://zbmath.org/0085.01001"
+    location: "Chelsea Publishing, Chapter XII (Singular Pencils of Matrices), 1959"
+    relationship: "background"
+    note: >-
+      Classical reference on matrix pencils A + X B and companion reduction,
+      providing background for binary involutive singular-B' deflation and upper
+      block-triangular cyclic Krylov companion chains over F_2.
+  - title: "Solving Sparse Linear Equations over Finite Fields"
+    type: "paper"
+    authors:
+      - "Douglas H. Wiedemann"
+    id: "https://doi.org/10.1109/TIT.1986.1057137"
+    location: "IEEE Transactions on Information Theory, vol. 32, no. 1, pp. 54-62, 1986"
+    relationship: "background"
+    note: >-
+      Background reference for cyclic Krylov subspaces and minimal annihilating
+      polynomials over finite fields.
+  - title: "Raptor Codes"
+    type: "paper"
+    authors:
+      - "Amin Shokrollahi"
+    id: "https://doi.org/10.1109/TIT.2006.874390"
+    location: "IEEE Transactions on Information Theory, vol. 52, no. 6, pp. 2551-2567, 2006"
+    relationship: "background"
+    note: >-
+      Background reference for inactivation fountain codes and dense-core
+      linear recovery systems.
+
+related_formalizations: []
+
+status:
+  scope: >-
+    All 17 public definitions/abbreviations (16 def declarations and 1 abbrev)
+    in Challenge.lean, WirehairV3Bounds/Defs.lean, and
+    WirehairV3Bounds/KrylovDefs.lean carry complete bodies (zero definition
+    sorrys), and all 18 advertised theorems in Challenge.lean and
+    comparator.json are proved completely in Solution.lean (WirehairV3Bounds/*)
+    in Lean v4.35.0-rc2 + Mathlib without custom axioms, sorry (confined
+    strictly to Challenge.lean's 18 statement stubs), or native_decide (zero
+    Lean.ofReduceBool / Lean.trustCompiler). Formalized results cover:
+    (1) Pillar I — binary pencil polynomial-determinant degree bound <= f and
+    Schwartz-Zippel root bound under det(A + X B) != 0 over arbitrary finite
+    F_2-extension fields, fixed-generator bad irreducible-modulus divisibility
+    equivalence and floor(f / m) counting bound under det(A + X B) != 0,
+    rectangular h x f polynomial-minor to extension-field injectivity
+    equivalence for deg p > f, simultaneous collapse witness construction for
+    any set S of <= floor(H / m) distinct monic irreducible degree-m moduli,
+    concrete H in {32, 48} separation between GF(2^8) (0x11D) and GF(2^64)
+    (0x1B), and Frobenius orbit determinant invariance (and nonsingularity under
+    det(A + X B) != 0 and orbit size > f); (2) Pillar II — one-step involutive
+    binary singular-B' column/row deflation (V^2 = I_f, E^2 = I_h) and bijective
+    row-p decoupling, companion pencil determinant det(C + theta I) = p(theta),
+    algebraic 1-scalar-product Horner + backward-shift solver equivalence under
+    p(theta) * p_inv = 1, minimal cyclic Krylov orbit companion matrix and
+    divisibility into minpoly(T) and charpoly(T), upper block-triangular
+    multi-chain shift-count identity and determinant factorization for supplied
+    chains U and GL_{m_c}(F_2)-similar cores T, and multi-chain reverse
+    back-substitution with earlier final-column updates; and (3) Pillar III —
+    Rabin's irreducibility criterion over F_2[X], kernel-certified irreducibility
+    of all eight Wirehair V3 extension moduli (56..112 bits), complete
+    zero-padding byte partition S = 8 * ell + t (S >= 7), algebraic rank
+    equivalence and Fermat 2^(8t) - 2 companion invertibility supporting S-TAIL
+    schedule reuse, two-stage binary Schur-complement elimination with explicit
+    peeled heavy-row RHS z_peel (full polynomial column rank guarantees at most
+    one solution — hence unique recovery for every consistent RHS — and when
+    the reduced pencil is also square, f = h, every RHS admits exactly one
+    solution),
+    and a multi-pillar constructive non-vacuity witness bundle. Procedural
+    termination of the multi-step sifting compiler, C++ SIMD instruction-cost
+    models, and empirical SipHash-2-4 graph-expansion failure rates are outside
+    the scope of this algebraic formalization.
+  sorry_count: 0
+  sorry_in_definitions: 0
+  axioms: ["propext", "Quot.sound", "Classical.choice"]
+
+automation:
+  methods:
+    - method: "agent"
+      models: ["gemini-4-carbon-high", "gpt-6.3-astra"]
+      framework: "Antigravity CLI + Codex CLI"
+      tool_setup: >-
+        Lean v4.35.0-rc2 + Mathlib v4.35.0-rc2 with warningAsError = true across
+        WirehairV3Bounds, Solution, and AxiomAudit, compile-time cross-environment
+        isDefEq and constructive non-vacuity witness verification (AxiomAudit.lean),
+        cross-model statement-fidelity and LLVM-IR differential solver audit,
+        leanchecker replay, and three-kernel verification via lake comparator
+        (Lean default kernel, nanoda, and con-ron).
+      cost:
+        wall_time: "~3 hours"
+        spend_usd: "subscription-based"
+        hardware: "local Linux x86_64 workstation"
+      prompting_notes: >-
+        Curated 18-theorem formalization focusing on Wirehair V3's binary
+        matrix-pencil rank-deficit separation, cyclic Krylov companion-chain
+        algebra, Rabin-certified extension moduli (56..112 bits), and unpadded
+        S-TAIL Schur-pencil recovery, refined via adversarial audit of
+        consistent-RHS rectangular uniqueness, peeled heavy-row RHS
+        correspondence, and non-identity deflation witnesses.
+  spend_usd: "subscription-based"
+  notes: >-
+    AI-assisted formalization and cross-model adversarial review under human
+    direction, verified independently by Lean's default kernel, leanchecker,
+    nanoda, con-ron, and AxiomAudit.lean.
+
+fidelity:
+  divergences: >-
+    Generalizes algebraic hypotheses where natural: companion_pencil_det_eq_aeval,
+    companion_horner_one_mul_solve_iff,
+    upper_companion_chain_decomposition_bounds_and_det, and
+    multi_chain_reverse_backsubstitution_equivalence are proved over an arbitrary
+    commutative ZMod 2-algebra R ([CommRing R] [Algebra (ZMod 2) R]);
+    singular_B_binary_deflation_step is proved over any nontrivial commutative
+    ZMod 2-algebra L; and binary_pencil_schwartz_zippel_root_bound and
+    frobenius_orbit_binary_pencil_invariance_and_nonsingularity are proved over
+    arbitrary finite field extensions L / F_2. Theorem 7 formalizes one binary
+    deflation step, Theorem 11 assumes the GL_{m_c}(F_2) similarity relation
+    when relating a binary core T to a supplied upper companion-chain matrix U,
+    and Theorem 16 proves the algebraic rank, cardinality, Fermat-inverse, and
+    root-bound properties underlying S-TAIL schedule reuse rather than defining
+    an imperative schedule record. All eight production extension polynomials
+    (wh3_internal.hpp:246-256 and kGf64Poly = 0x1B), the Horner / backward-shift /
+    earlier-column Krylov recurrence (wh3_pencil_solver.cpp:4181-4212), and the
+    peeled + pivot heavy RHS decomposition Z = z_peel + (A_piv + theta_t B_piv) w
+    (wh3_pencil_solver.cpp:4443-4485) correspond by inspection to the C++20
+    implementation.
+
+review:
+  status: "self-assessed"
+  reviewers:
+    - "gpt-6.3-astra (independent kernel elaboration, LLVM-IR C++ differential solver verification across 410 schedules and 3,280 tail solves, and statement-fidelity audit)"
+    - "AxiomAudit.lean (compile-time cross-environment isDefEq, YAML/JSON manifest sync, transitive axiom closure, constant scan, and 18 ground non-vacuity witnesses)"
+  notes: >-
+    Verified end-to-end with zero warnings under warningAsError = true across
+    WirehairV3Bounds, Solution, and AxiomAudit (Challenge.lean carries only the
+    18 intentional sorry stubs), independent leanchecker verification on Solution
+    and AxiomAudit, and three-kernel replay via lake comparator (Lean default
+    kernel, nanoda, and con-ron). Published on the standalone Apache-2.0 orphan
+    root branch palomar/wirehair-v3-bounds for Palomar Registry submission.
+
+alignment:
+  namespace: "WirehairV3Bounds"
+  statements:
+    - source: "Pillar I (Ch. 3 §3.1 & math.md §5): Binary Matrix-Pencil Degree & Schwartz-Zippel Singular-Evaluation Bound"
+      lean: "WirehairV3Bounds.binary_pencil_schwartz_zippel_root_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Under det(A + X B) != 0, proves deg det(A + X B) <= f and #{alpha in L : det(A + alpha B) = 0} <= deg det(A + X B) <= f over any finite field extension L / F_2."
+    - source: "Pillar I (Ch. 3 §3.1 & Ch. 4 §4.1): Fixed-Generator Bad Irreducible-Moduli Divisibility & floor(f / m) Ceiling"
+      lean: "WirehairV3Bounds.binary_pencil_bad_irreducible_moduli_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Under det(A + X B) != 0 and m >= 1, proves det(A + theta_p B) = 0 in F_2[X]/(p) <-> p | det(A + X B), m * |S| <= deg det(A + X B), |S| <= f / m, and S = empty when f < m."
+    - source: "Pillar I (Ch. 3 §3.3 & math.md §5): Rectangular h x f Binary Pencil Extension-Field Column-Rank Equivalence"
+      lean: "WirehairV3Bounds.rectangular_binary_pencil_full_col_rank_iff_of_deg_gt"
+      module: "Challenge"
+      status: "proved"
+      note: "For irreducible p with deg p > f and aeval theta p = 0 in L, proves trivial kernel of (A + theta B) over L iff existence of a nonzero f x f polynomial minor in F_2[X]."
+    - source: "Pillar I (Ch. 3 §3.1 & README.md): Simultaneous Small-Field Collapse & Large-Field Survival Witness Construction"
+      lean: "WirehairV3Bounds.binary_pencil_small_field_collapse_and_tight_moduli"
+      module: "Challenge"
+      status: "proved"
+      note: "For any set S of <= H / m distinct monic irreducible degree-m polynomials (attaining H / m whenever at least H / m degree-m irreducibles exist), constructs an H x H binary pencil with det(A + X B) = prod_{p in S} p != 0 collapsing over F_2[X]/(p) for all p in S while remaining invertible over F_2[X]/(q) for every irreducible q with deg q > m."
+    - source: "Pillar I (Ch. 3 §3.1 & math.md §5): Concrete GF(2^8) (0x11D) vs GF(2^64) (0x1B) Separation at H in {32, 48}"
+      lean: "WirehairV3Bounds.gf256_0x11D_vs_gf2_64_0x1B_concrete_separation"
+      module: "Challenge"
+      status: "proved"
+      note: "At both production heavy-core sizes H in {32, 48}, proves irreducibility of 0x11D and 0x1B, exact minor-to-GF(2^64) column-rank equivalence for all f <= H, and an explicit H x H full-F_2[X]-rank pencil collapsing over GF(2^8) while surviving over GF(2^64)."
+    - source: "Pillar I (Ch. 3 §3.1): Galois / Frobenius Orbit Binary-Pencil Invariance and Nonsingularity"
+      lean: "WirehairV3Bounds.frobenius_orbit_binary_pencil_invariance_and_nonsingularity"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves det(A + theta^(2^k) B) = (det(A + theta B))^(2^k) for all k, and simultaneous nonsingularity across all Frobenius conjugates under det(A + X B) != 0 whenever orbit cardinality exceeds f."
+    - source: "Pillar II (Ch. 3 Theorem 3.1): One-Step Binary Singular-B' Involution Deflation & Decoupling"
+      lean: "WirehairV3Bounds.singular_B_binary_deflation_step"
+      module: "Challenge"
+      status: "proved"
+      note: "For v in ker(B) with v_q = 1, proves universal pencil singularity if A v = 0, and V^2 = I_f, E^2 = I_h, column-q annihilation in E B V, unit pivot e_p in E A V, and bijective (h - 1) x (f - 1) decoupling + row-p back-substitution when (A v)_p = 1."
+    - source: "Pillar II (Ch. 3 Theorem 3.2(1)): Companion Pencil Determinant Identity det(C + theta I_{L+1}) = p(theta)"
+      lean: "WirehairV3Bounds.companion_pencil_det_eq_aeval"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves monicity and degree L + 1 of companionPolyF2 L c, det(C + X I_{L+1}) = p(X) in F_2[X], and det(C + theta I_{L+1}) = aeval theta p over any ZMod 2-algebra R."
+    - source: "Pillar II (Ch. 3 Theorem 3.2(2) & wh3_pencil_solver.cpp:4188-4210): Algebraic 1-Multiply Horner + Backward-Shift Companion Solver"
+      lean: "WirehairV3Bounds.companion_horner_one_mul_solve_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves (C + theta I_{L+1}) x = y <-> p(theta) x_L = krylovHornerFold(theta, y) and x = krylovBackwardSolve(theta, c, y, x_L), yielding unique recovery via 1 algebraic product by p_inv and 2 L multiplications by theta whenever p(theta) * p_inv = 1."
+    - source: "Pillar II (Ch. 3 §3.4): Cyclic Krylov Orbit Minimal Companion Representation & Minpoly Divisibility"
+      lean: "WirehairV3Bounds.cyclic_krylov_orbit_minimal_companion"
+      module: "Challenge"
+      status: "proved"
+      note: "For T in F_2^{m x m} and v != 0, constructs minimal Krylov basis (v, T v, ..., T^L v) with L + 1 <= deg minpoly(T) <= m, unique recurrence c, exact companion action, and companionPolyF2 L c dividing both minpoly(T) and charpoly(T)."
+    - source: "Pillar II (Ch. 3 §3.4): Upper Block-Triangular Multi-Chain Shift-Count Identity & Determinant Factorization"
+      lean: "WirehairV3Bounds.upper_companion_chain_decomposition_bounds_and_det"
+      module: "Challenge"
+      status: "proved"
+      note: "For a supplied c-chain upper companion matrix U of dimension m_c = sum_i (d_i + 1), proves c <= m_c, 2 * sum d_i + 2 * c = 2 * m_c, 1 <= deg p_i <= m_c, det(U + theta I) = prod_i p_i(theta), and det(T + theta I) = prod_i p_i(theta) for any binary core T given to be GL_{m_c}(F_2)-similar to U."
+    - source: "Pillar II (Ch. 3 §3.5 & wh3_pencil_solver.cpp:4181-4212): Multi-Chain Reverse Back-Substitution with earlier Column Coupling"
+      lean: "WirehairV3Bounds.multi_chain_reverse_backsubstitution_equivalence"
+      module: "Challenge"
+      status: "proved"
+      note: "When p_i(theta) * p_inv_i = 1 for all 0 <= i < c, proves unique solvability of (U + theta I) x = y and equivalence to reverse-order 1-multiply companion solves after folding x_{i_2, d_{i_2}} against earlier(i_1, i_2)."
+    - source: "Pillar III (Ch. 4 §4.1 & Rabin 1980): Rabin Irreducibility Criterion over F_2[X]"
+      lean: "WirehairV3Bounds.rabin_irreducibility_criterion_f2"
+      module: "Challenge"
+      status: "proved"
+      note: "Formalizes Rabin's criterion over F_2[X]: any monic g in F_2[X] of degree delta >= 1 dividing X^(2^delta) + X and coprime to X^(2^(delta / q)) + X for every prime q | delta is irreducible."
+    - source: "Pillar III (Ch. 4 Table 4.1 & wh3_internal.hpp:246-256): Kernel-Certified Irreducibility of All Eight Production Extension Moduli (56..112 Bits)"
+      lean: "WirehairV3Bounds.wh3_all_eight_extension_polys_irreducible"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves monicity, exact degree 8 * t, and irreducibility over F_2 (zero native_decide) for wh3LanePoly t across all t in {7, 8, 9, 10, 11, 12, 13, 14}."
+    - source: "Pillar III (Ch. 4 §4.1 & math.md §4): Supporting Zero-Padding Byte Partition S = 8 * ell + t (S >= 7)"
+      lean: "WirehairV3Bounds.unpadded_tail_partition_complete_and_bounded"
+      module: "Challenge"
+      status: "proved"
+      note: "Elementary supporting partition lemma proving S = 8 * wh3MainLanes S + wh3TailBytes S for every S >= 7 with wh3TailBytes S in {0} union {7, 9, 10, 11, 12, 13, 14} and 48 < 56 <= 8 * t <= 112 whenever t != 0."
+    - source: "Pillar III (Ch. 4 Theorem 4.1): S-TAIL Algebraic Rank Equivalence, Companion Fermat Invertibility & Root Bounds"
+      lean: "WirehairV3Bounds.s_tail_krylov_schedule_invariance_and_rank_equivalence"
+      module: "Challenge"
+      status: "proved"
+      note: "For f <= h <= 48 and every tail width t in {7, 9..14}, proves tail-lane column-rank equivalence to main-lane GF(2^64) column rank, unconditional invertibility and Fermat 2^(8t) - 2 inverse of every monic degree-<= h companion polynomial, |F_2[X]/(g_{8t})| = 2^(8t), and <= f <= h singular evaluations for any square f x f pencil with det(A_sq + X B_sq) != 0."
+    - source: "Pillar III (Ch. 2 §2.5 & wh3_pencil_solver.cpp:4443-4485): Two-Stage Binary Schur-Complement Elimination, Rectangular Uniqueness & Square Recovery"
+      lean: "WirehairV3Bounds.two_stage_schur_pencil_unique_recovery_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "Across all eight lane widths t in {7..14} (f <= h <= 48) and peeled heavy-row RHS z_peel, proves equivalence between the full system (retaining D_piv = w + U_p D_free and the heavy-row equation) and the reduced system (retaining D_piv = w + U_p D_free and replacing the heavy-row equation with (A_f + theta_t B_f) D_free = z_peel + (A_piv + theta_t B_piv) w); full polynomial column rank (hasFullPolyColRank A_f B_f) guarantees at most one solution (hence unique recovery for every consistent RHS), and when the reduced pencil is also square (f = h), every RHS admits exactly one solution (exists!)."
+    - source: "Pillar III (Multi-Pillar Non-Vacuity Bundle): Constructive MTU Partition, H = 48 Separation, Non-Identity Singular-B' Deflation & Coupled 2-Chain Solve"
+      lean: "WirehairV3Bounds.nonvacuous_wirehair_v3_end_to_end_witness"
+      module: "Challenge"
+      status: "proved"
+      note: "Multi-pillar witness bundle exhibiting S in [1407, 1414] unpadded decompositions, an H = 48 full-F_2[X]-rank pencil collapsing over GF(2^8) while surviving across all eight Wirehair V3 lane fields, a 2 x 2 singular-B' deflation step with both involutions non-identity (V != I_2, E != I_2), and unique 2-chain coupled Krylov recovery over GF(2^64)."
+
+acknowledgements: >-
+  Built on Lean 4, Mathlib4, Wirehair V3, and the Palomar Registry template and
+  multi-kernel comparator infrastructure (Lean kernel, leanchecker, nanoda, and
+  con-ron).
