@@ -2,6 +2,8 @@
 
 **Wirehair is a high-speed rateless fountain code (erasure coding without retransmissions) for C99, C++20, Rust, Go, and Python.** Split a message into $`K`$ packets (`2`–`262,144` packets, `7 B`–`64 MiB` each), generate repair packets on demand, and recover the original data — usually as soon as $`K`$ distinct packets arrive in any order.
 
+![Wirehair fountain code animation: data blocks streaming across a lossy network with repair symbols filling in missing blocks](docs/charts/wirehair_fountain_demo.gif)
+
 ## How It Works
 
 From a shared session seed and each packet's `32`-bit ID, each repair packet XORs just `5` or `6` intermediate blocks alongside compact binary and heavy check rows — requiring zero out-of-band generator matrices or coordination packets. Sparse XOR peeling handles most of the decoding work in linear time. **The key trick** confines the expensive arithmetic to `32` or `48` dense check rows, even when a message contains hundreds of thousands of packets, and solves that core as a binary matrix pencil over $`\mathbb{F}_{2^{64}}`$ instead of $`\mathbb{F}_{2^8}`$ byte tables.
