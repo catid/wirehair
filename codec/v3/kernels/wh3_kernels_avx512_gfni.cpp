@@ -3770,7 +3770,7 @@ bool avx512_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uin
                                     size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                     uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (plan->group_four) {
-        return solve_four_strips(*plan, input_ptrs, off, d_stripe, shared_stage, ab_buf,
+        return solve_four_strips(*plan, input_ptrs, off, d_stripe, w_buf, shared_stage, ab_buf,
                                  avx512_gfni_solve_strip_64_impl<uint16_t, const uint8_t* const*, true>);
     }
     if (plan->slot_inputs) {

@@ -25,7 +25,7 @@ __attribute__((noinline))
 #endif
 void pivot_four(const Wh3SparseStripPlanU16& plan, const uint8_t* const* inputs,
                 size_t off, uint8_t* base, uint8_t* buckets) noexcept {
-    const size_t ds = size_t(plan.n + 8u) * 64u;
+    const size_t ds = size_t(plan.n + (plan.group_four == 1u ? 8u : 0u)) * 64u;
     const size_t bs = size_t(plan.m3_blk) * 512u;
     const auto* cols = Taps == 4 ? plan.piv4_cols : plan.piv5_cols;
     uint32_t step = 0;
@@ -85,9 +85,14 @@ void pivot_four(const Wh3SparseStripPlanU16& plan, const uint8_t* const* inputs,
 }
 
 template<class Solve>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
 bool solve_four_strips(const Wh3SparseStripPlanU16& plan, const uint8_t* const* inputs,
-                       size_t off, uint8_t* base, uint8_t* shared, uint8_t* ab, Solve solve) noexcept {
-    const size_t ds = size_t(plan.n + 8u) * 64u;
+                       size_t off, uint8_t* base, uint8_t* w_buf, uint8_t* shared, uint8_t* ab, Solve solve) noexcept {
+    const size_t ds = size_t(plan.n + (plan.group_four == 1u ? 8u : 0u)) * 64u;
     const size_t bs = size_t(plan.m3_blk) * 512u;
     const bool composed = plan.composed_Z_panels && plan.q_chk == 0u &&
                           (plan.r_blk == 0u || plan.composed_W_panels);
@@ -102,7 +107,8 @@ bool solve_four_strips(const Wh3SparseStripPlanU16& plan, const uint8_t* const* 
     // buckets and all higher addresses, so only three extra slices are live.
     for (unsigned g = 4; g-- > 0;) {
         auto* stripe = base + g * ds;
-        if (!solve(&plan, inputs, off + g * 64u, 64u, stripe, stripe + plan.p0 * 64u,
+        uint8_t* wb = (plan.group_four == 1u) ? (stripe + plan.p0 * 64u) : w_buf;
+        if (!solve(&plan, inputs, off + g * 64u, 64u, stripe, wb,
                    shared + g * bs, ab)) return false;
     }
     if (plan.piv5_cols) pivot_four<false, 5>(plan, inputs, off, base, nullptr);
