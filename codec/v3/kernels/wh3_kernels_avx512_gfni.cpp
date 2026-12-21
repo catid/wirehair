@@ -3523,7 +3523,7 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     }
 }
 
-template <typename ColIdx, typename Inputs>
+template <typename ColIdx, typename Inputs, bool GroupFour = false>
 bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                      Inputs input_ptrs,
                                      size_t off,
@@ -3579,7 +3579,7 @@ bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         }
         avx512_gfni_panel_matvec_t<false, true>(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk);
     } else {
-        if (!plan->group_four) {
+        if constexpr (!GroupFour) {
             if (reidx) {
                 for (uint32_t i = p0; i < plan->n; ++i) {
                     _mm512_storeu_si512(d_stripe + static_cast<size_t>(i) * 64u, vzero);
@@ -3758,7 +3758,7 @@ bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                _mm512_loadu_si512(if_buf + static_cast<size_t>(c) * 64u));
         }
     }
-    if (!plan->group_four) avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+    if constexpr (!GroupFour) avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
     return true;
 }
 
@@ -3771,7 +3771,7 @@ bool avx512_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uin
                                     uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (plan->group_four) {
         return solve_four_strips(*plan, input_ptrs, off, d_stripe, shared_stage, ab_buf,
-                                 avx512_gfni_solve_strip_64_impl<uint16_t, const uint8_t* const*>);
+                                 avx512_gfni_solve_strip_64_impl<uint16_t, const uint8_t* const*, true>);
     }
     if (plan->slot_inputs) {
         return avx512_gfni_solve_strip_64_impl<uint16_t>(
