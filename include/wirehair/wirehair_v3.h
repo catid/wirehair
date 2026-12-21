@@ -42,8 +42,10 @@
       - Flat-CSR + DSU inactivation peeling + SWAR/M4RI 8x8 bit-panels + 32/48-row
         GF(2^64) (0x1B) Krylov companion-chain pencil (plus pure-binary S-TAIL Krylov
         for unpadded odd packet sizes >= 7 bytes).
-      - Pc16 (2 <= K <= 58,368)      : 16-bit uint16_t indices for all max_extra_repairs <= 1,024
-      - Pc32 (58,369 <= K <= 262,144): 32-bit uint32_t indices + slabbed symbolic F
+      - Pc16 uses 16-bit indices when K <= 58,368, n <= 65,533 and
+        K + s + extra <= 65,533. Pc32 uses 32-bit indices otherwise.
+        Here n = K + s + h and extra is the decoder's repair allowance
+        (zero for encoders and plans). Read regime from the requirements.
 
     Transport Framing & Integrity Contract:
       - Wirehair V3 is a pure erasure codec and does NOT embed a cryptographic MAC
@@ -133,7 +135,11 @@ typedef enum WirehairV3Regime_t WIREHAIR_V3_ENUM_U32
     WirehairV3Regime_Padding = 0x7fffffff
 } WirehairV3Regime;
 
-/* Explicit overrides require both a compiled leaf and host CPU/OS support. */
+/* Only Auto selects a fallback. Requirements and initialization reject an
+   unavailable explicit override with WirehairV3_UnsupportedIsa and an unknown
+   value with WirehairV3_InvalidInput. Auto inherits the plan ISA when using
+   a plan. WirehairV3Isa_NEON_SHA3 requires both PMULL and SHA3 (EOR3) and
+   a build containing that separate kernel. */
 typedef enum WirehairV3IsaOverride_t WIREHAIR_V3_ENUM_U32
 {
     WirehairV3Isa_Auto        = 0,
@@ -175,6 +181,9 @@ typedef void (*WirehairV3ParallelForFn)(
      from multiple caller threads when sharing a `const WirehairV3Encoder*` or
      `const WirehairV3EncoderPlan*`, and `task_fn` callbacks MUST NOT re-enter any
      Wirehair V3 API on the active encoder/decoder handle.
+   - Release stack budgets apply to individual codec frames. Worker frames
+     use < 12 KiB and the caller's phase-4 dispatch frame uses < 2 KiB.
+     Allow additional stack for nested calls and the executor itself.
    - Multi-CCD guidance: for `K >= 16,384`, striding workers across distinct CCD/L3
      slices avoids single-CCD L3 thrash on strip-local working sets. */
 typedef struct WirehairV3Exec_t
@@ -440,7 +449,9 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_abort_slot(
    Before decode completes, duplicate packet_ids (< K or >= K) are byte-checked
    against the previously staged copy (returning WirehairV3_DuplicateConflict
    on mismatch). Once decoded, systematic packets are compared with the
-   message and repairs are checked against the decoded equations. */
+   message and repairs are checked against the decoded equations. A mismatch
+   in either case returns WirehairV3_DuplicateConflict, even for a new repair
+   ID. The decoded message remains valid. push_packet uses the same checks. */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_commit_slot(
     WirehairV3Decoder* decoder,
     uint32_t slot,
@@ -448,8 +459,12 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_commit_slot(
     uint32_t data_bytes);
 
 /* Attempt full message recovery from committed packets (>= K unique IDs).
-   Transactional: returns WirehairV3_NeedMore (or WirehairV3_CorruptPayload on
-   inconsistent overdetermined input, latched until reinitialization) without mutating staged payloads. */
+   WirehairV3_NeedMore means more independent packets are needed.
+   Inconsistent surplus equations return WirehairV3_CorruptPayload. Neither
+   result changes staged payloads. Corruption latches until decoder init.
+   Subsequent reserve_slot, commit_slot, push_packet and try_decode calls
+   return WirehairV3_CorruptPayload. Outstanding slots can still be aborted.
+   A duplicate conflict alone does not latch corruption. */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_try_decode(
     WirehairV3Decoder* decoder);
 

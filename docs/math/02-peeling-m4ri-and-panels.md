@@ -50,13 +50,28 @@ F_{\mathrm{slab}}[C[k]] = \bigoplus_{c \in \mathrm{row}(O[k]) \setminus \{C[k]\}
 
 ## 2.3 Small-$`u`$ SWAR & 8-Pivot Method of Four Russians (M4RI) Binary RREF
 
-Reducing the word-aligned augmented matrix $`[H_{\mathrm{res}} \mid I_q]`$ over $`\mathbb{F}_2`$ to reduced row echelon form (RREF) dispatches across two specialized paths:
+For positive $`u,q`$, the compiler selects the smallest representation that holds both the residual coefficients and the identity rows. The first three paths propagate $`F`$ and reduce $`[H_{\mathrm{res}}\mid I_q]`$ with wordwise XORs (SWAR), without a lookup table.
 
-1. **Small-$`u`$ 1/2/3-word SWAR fastpaths:** When $`u, q \le 64`$, $`\le 128`$, or $`\le 192`$, dedicated register-resident 1-word, 2-word, and 3-word SWAR elimination routines reduce the system directly without building lookup tables.
-2. **Method of Four Russians (`M4RI`) Gray-code RREF:** Larger systems use Gray-code pivot tables ([Arlazarov et al., 1970](#ref-m4ri1970); [Bard, 2006](#ref-bard2006); [Albrecht et al., 2010](#ref-m4ri)) with dynamic block width $`k_{\mathrm{m4}} \in \{4, \dots, 8\}`$ (up to **8 pivots = 256 table entries**), tuned per ISA (`q >= 192 / 512` thresholds on Scalar/NEON/AVX-512; `q >= 384 / 896` on AVX2/SSSE3):
-   - Select $`k_{\mathrm{m4}}`$ pivot rows and reduce their $`k_{\mathrm{m4}} \times k_{\mathrm{m4}}`$ subblock to the identity.
-   - Populate all $`2^{k_{\mathrm{m4}}}`$ linear combinations in Gray-code order (one row XOR per new entry).
-   - Eliminate all $`k_{\mathrm{m4}}`$ columns from every non-pivot row in one lookup and one row XOR.
+| $`\max(u,q)`$ | Representation | Storage per row of $`F`$ |
+| --- | --- | --- |
+| 1–64 | `F64`, one `uint64_t` | 8 B |
+| 65–128 | `F128`, two words | 16 B |
+| 129–192 | `F192`, three words and a zero pad word | 32 B, aligned to 32 B |
+| 193 and above | Slabbed propagation (Section 2.2) and M4RI | $`8s_w`$ B per slab |
+
+**M4RI table budget.** Let $`W=\lceil u/64\rceil+\lceil q/64\rceil`$. The compiler reserves space for the pivot flags and chooses the largest table of $`T`$ full rows that fits. It tries 256, 128 and 64 entries, with 16 as the minimum. The dimension cap is 64 for $`q \le 256`$, 128 for $`257 \le q \le 512`$, and 256 above that. Scalar and NEON use $`E=T`$. The x86 SIMD kernels tile the augmented rows into at most eight words, allowing $`E=\lfloor TW/\min(W,8)\rfloor`$ entries in the same space.
+
+**Pivot width.** Choose the largest $`k`$ with $`E\ge 2^k`$ and the indicated minimum $`q`$. Both GFNI variants follow their vector width. All three NEON variants share the scalar thresholds.
+
+| Maximum $`k`$ | Entries required | Minimum $`q`$ for Scalar, NEON, AVX-512 | Minimum $`q`$ for SSSE3, AVX2 |
+| ---: | ---: | ---: | ---: |
+| 8 | 256 | 512 | 896 |
+| 7 | 128 | 192 | 384 |
+| 6 | 64 | 48 | 48 |
+| 5 | 32 | 32 | 32 |
+| 4 | 16 | 1 | 1 |
+
+The kernel can also accept 8, 4 or 2 entries for widths 3, 2 or 1. The production allocator supplies at least 16. A block can end early when fewer independent pivots remain. For $`b\le k`$ pivots, reduce their subblock to the identity, form all $`2^b`$ combinations in Gray-code order, then eliminate those columns from each remaining row with one lookup and one XOR per tile ([Arlazarov et al.](#ref-m4ri1970), [Bard](#ref-bard2006), [Albrecht et al.](#ref-m4ri)).
 
 The reduced matrix $`Q [H_{\mathrm{res}} \mid I_q]`$ partitions the $`u`$ inactive columns into $`r = \mathrm{rank}_{\mathbb{F}_2}(H_{\mathrm{res}})`$ **pivot columns** $`D_{\mathrm{piv}}`$ and $`f = u - r`$ **free columns** $`D_{\mathrm{free}}`$, and partitions $`Q`$ into $`Q_{\mathrm{top}} \in \mathbb{F}_2^{r \times q}`$ and $`Q_{\mathrm{bot}} \in \mathbb{F}_2^{q_{\mathrm{chk}} \times q}`$ ($`q_{\mathrm{chk}} = q - r`$):
 
@@ -100,7 +115,7 @@ Each binary projection matrix is tiled into **`8x8` bit-blocks** applied to 8-ro
 
 1. **8x64 bit-transpose:** Every group of 8 rows is bit-transposed within each byte column so byte $`b`$ packs vertical bits $`(v_{0, b}, \dots, v_{7, b})`$.
 2. **GFNI `8x8` affine multiply:** Each `8x8` binary submatrix packs into one `uint64_t`. Multiplying a transposed `8 x 64 B` (`512 B`) input block by an `8x8` submatrix executes **8 `VGF2P8AFFINEQB` instructions** on `AVX-512+GFNI` (64 B/insn) or **16 instructions** on `AVX2+GFNI` (32 B/insn).
-3. **Opportunistic 4-bit nibble-LUT fallback (non-GFNI SIMD):** On `AVX-512`, `AVX2`, `SSSE3`, `ARMv8+Crypto` `NEON_PMULL`, and baseline `ARMv8.0-A` `NEON`, when strip count, arena slack, and a `64 KiB` cache cap permit, `8x8` blocks precompile into pairs of 16-byte nibble lookup tables (`lo_lut[16]`, `hi_lut[16]`, `32 B` per block), executing via `VPSHUFB` / `VQTBL1Q_U8` shuffles + XOR with zero byte-field arithmetic.
+3. **Opportunistic 4-bit nibble-LUT fallback (non-GFNI SIMD):** On `AVX-512`, `AVX2`, `SSSE3`, `NEON_SHA3`, `NEON_PMULL`, and baseline `ARMv8.0-A` `NEON`, when strip count, arena slack, and a `64 KiB` cache cap permit, `8x8` blocks precompile into pairs of 16-byte nibble lookup tables (`lo_lut[16]`, `hi_lut[16]`, `32 B` per block), executing via `VPSHUFB` / `VQTBL1Q_U8` shuffles + XOR with zero byte-field arithmetic.
 
 ---
 

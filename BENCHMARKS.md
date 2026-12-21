@@ -2,13 +2,15 @@
 
 Complete end-to-end throughput (`GB/s` = `10^9 B/s`), per-message latency (`µs` / `ms`), zero-copy memory footprint, exact-`K` recovery rate, multi-thread scaling, multi-ISA dispatch, and ARM64 (Linux Neoverse-V2 & Apple M5 Max) measurements for **Wirehair V3 (`WIREHAIR_3.0`)**.
 
-## Plain-English Metric Glossary & Fair Methodology
+> **Archived measurements.** The x86-64 reference CSVs and charts preserve the original Threadripper 9980X results. They remain frozen pending a fresh run on a quiet 9980X. The API names below describe the current [C99 interface](include/wirehair/wirehair_v3.h), which exports exactly 26 functions under `WIREHAIR_3.0`.
+
+## Metrics and methodology
 
 All x86-64 tables below are generated verbatim from pinned single-core and multi-core CSVs in [`results/`](results/) measured on an idle **AMD Ryzen Threadripper 9980X** (`Clang 20`, `PGO=OFF` by default). **Loss (`10%`, `50%`, `99%`)** means the percentage of original packets dropped in the simulation before supplying replacement repair packets, and **throughput (`GB/s`)** measures how fast the CPU processes the message (`K * S`) once the necessary packets are available. Wirehair V3 recorded zero hot-path heap allocations (`hot_alloc = 0`). Every decoded message was checked byte-for-byte. Timed encoding checked the final repair chunk against reference data, and standalone batch emission checked every emitted repair.
 
 - **Cold Encode (`GB/s` & elapsed time):** One-shot end-to-end sender throughput — fresh encoder creation, full symbolic/algebraic solve, and emitting all `max(1, floor(K * loss_pct / 100))` replacement packets. In the RFC 6330 shootout, `cberner/raptorq`'s internal static plan cache is explicitly bypassed so every codec runs genuinely cold.
-- **Warm Encode (`GB/s`):** Sender throughput when reusing a precompiled `WirehairV3EncoderPlan` (or `wirehair_v3_encoder_encode_block()`) for the same block count `K`.
-- **Batch Repair Emit (`GB/s`):** Pure repair-packet streaming speed (`min(K, 4096)` fresh repair packets) once intermediate blocks are prepared.
+- **Warm Encode (`GB/s`):** The sender calls `wirehair_v3_encoder_init_with_plan` and emits replacement packets with `wirehair_v3_encoder_emit_range`. Plan compilation for a given profile, `K` and seed is outside the timed interval.
+- **Batch Repair Emit (`GB/s`):** Throughput of `emit_range` for `min(K, 4096)` sequential repairs after preparation. Both `emit_range` and the explicit-ID `emit_repairs` write strided output.
 - **Full End-to-End Decode (`GB/s` & elapsed time):** Fresh decoder creation, ingesting `K` received packets across the simulated original-packet loss mask (plus any needed extra repair packets), solving, and reconstructing all `K * S` output bytes.
 - **Solve-Only `try_decode` (`GB/s`):** Algorithmic solve + reconstruction step after packets have already been staged zero-copy into `reserve_slot` / `commit_slot` buffers.
 - **Decoder RAM (`×` message size):** Estimated live decoder memory divided by `K * S` (`1.00×` = output message buffer alone; lower is better). In the shootout, Wirehair V3 counts output buffer plus exact decoder arena (`dr.arena_bytes`), `ursoid-tech/nanorq` counts the output buffer plus calculated decoder workspace, matrix storage, and schedule storage, and `cberner/raptorq` counts tracked peak heap allocations adjusted for unused packet buffers.
@@ -155,7 +157,7 @@ Full end-to-end single-core decode throughput across `10%`, `50%`, and `99%` sim
 
 ## 5. Runtime Multi-ISA Dispatch (x86-64 `Scalar` Through `AVX-512+GFNI`)
 
-All eight isolated per-TU runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and portable C++20 `Scalar`) emit **bit-exact identical wire packets**. Single-thread `S = 1,408 B`, `50%` loss sweep on the pinned **9980X** ([`results/wh3_final_isa_9980x.csv`](results/wh3_final_isa_9980x.csv)):
+All nine isolated runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON_SHA3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and portable C++20 `Scalar`) emit **bit-exact identical wire packets**. Single-thread `S = 1,408 B`, `50%` loss sweep on the pinned **9980X** ([`results/wh3_final_isa_9980x.csv`](results/wh3_final_isa_9980x.csv)):
 
 ![Wirehair V3 Multi-ISA Speedup](docs/charts/wh3_isa_speedup.png)
 
@@ -187,7 +189,7 @@ All eight isolated per-TU runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFN
 
 ## 6. ARM64 Performance (Linux Neoverse-V2 & Apple Silicon M5 Max)
 
-On `AArch64`, Wirehair V3 provides two strictly isolated SIMD paths: baseline **`ARMv8.0-A NEON`** (byte-sliced Karatsuba `VMULL.P8` + `VQTBL1Q_U8` nibble tables; zero `PMULL64`, `EOR3`, SVE, or Q-register spills) and runtime-gated **`ARMv8+Crypto NEON_PMULL`** (`PMULL.1Q` carry-less multiply with an isolated `PMULL + SHA3` `EOR3` three-input XOR leaf, `40`-op `BSL`/`SLI`/`SRI` bit-transposes, gather-gated sparse-pivot prefetch, and paired wide-strip staging). Verified absolute performance at `50%` simulated original-packet loss (`PGO=OFF`):
+AArch64 has three separately compiled kernels. Baseline `NEON` uses byte products and table lookups. `NEON_PMULL` adds 64-bit carry-less multiplication. Only `NEON_SHA3` uses three-input XOR (`EOR3`), and it requires both PMULL and SHA3. An unavailable explicit selection returns `WirehairV3_UnsupportedIsa`. The archived ARM measurements below used 50% simulated loss with PGO disabled and predate the separate `NEON_SHA3` selector.
 
 | Platform | Packet Size `S` | `K` | Message | Threads | Metric (`50%` Loss) | Throughput | Approx. Time |
 | :--- | :---: | ---: | ---: | :---: | :--- | :---: | :---: |
@@ -211,9 +213,9 @@ On `AArch64`, Wirehair V3 provides two strictly isolated SIMD paths: baseline **
 
 When all `K` original packets arrive directly, the decoder completes immediately without a matrix solve. When recovery requires a solve and batched socket drains (such as `recvmmsg()`) stage `1..B` surplus packets beyond `K` (`q_chk > 0` binary consistency rows or overdetermined heavy-pencil rows), Wirehair V3 runs a read-only **`checks_only` prevalidation pass** across every `64`-byte strip and unpadded tail lane before modifying staged or output data:
 
-- **Zero memory bloat:** Adds **`+0 B`** to compiled plan layouts and decoder arena requirements, keeping maximum worker stack frames well within the `12,288 B` ceiling (`8,960 B` on the integrated GCC stack audit), while leaving the exact-`K` square-bijection fastpath unchanged.
+- **Zero memory bloat:** Adds **`+0 B`** to compiled plan layouts and decoder arena requirements, keeping maximum worker stack frames well within the `12,288 B` ceiling, while leaving the exact-`K` square-bijection fastpath unchanged.
 - **Skips redundant payload reconstruction during prevalidation:** Evaluates binary (`Q_bot Y_res == 0`) and heavy-pencil (`Delta_r == 0`) consistency checks in the scalar, x86-64, and ARM64 kernels without reconstructing payload strips twice.
-- **Atomic fault rejection:** If any surplus check fails, `wirehair_v3_decoder_try_decode()` returns `WirehairV3_InvalidInput` and leaves staged systematic and caller output buffers intact (exercised on x86-64 ISAs by `Wh3SurplusPrevalidateTest`, including unpadded tails, `Pc32`, and multi-thread cases).
+- **Atomic fault rejection:** If any surplus check fails, `wirehair_v3_decoder_try_decode()` returns `WirehairV3_CorruptPayload` and latches that status until reinitialization. Staged payloads and output remain intact (exercised on x86-64 ISAs by `Wh3SurplusPrevalidateTest`, including unpadded tails, `Pc32`, and multi-thread cases).
 
 ---
 

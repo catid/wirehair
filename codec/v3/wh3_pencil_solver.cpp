@@ -1,21 +1,21 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License.
 //
-// Wirehair V3 Pure-Binary + 48-Row GF(2^64) (0x1B) Krylov Matrix-Pencil Solver
+// Wirehair V3 Pure-Binary + 32/48-Row GF(2^64) (0x1B) Krylov Matrix-Pencil Solver
 // (Direct Port of Serval v2 BLOCK_PC, Extended Continuously Across K = 2 .. 262,144).
 //
 // Architecture:
 //   - Dual-width internal template `<typename ColIdx>` (`uint16_t` for Pc16 K <= 58,368 (with E <= 1,024);
-//     `uint32_t` for Pc32 60,001 <= K <= 262,144) in anonymous namespace (0 weak/COMDAT leaks).
+//     `uint32_t` for Pc32 58,369 <= K <= 262,144) in anonymous namespace (0 weak/COMDAT leaks).
 //   - Flat-CSR + DSU sparse inactivation peeling (4 B/row packed `rs_hot`, 0 `rs_touch` writes).
 //   - Slabbed `symbolic_f_and_h` (`sw <= 8` u16, `sw <= 4` u32) bounding `F_slab` in L3 cache.
-//   - M4RI 4..6-bit Gray-code RREF -> deferred 8x8 GFNI bit-panel compilation.
-//   - Reverse 96-bit heavy-tag propagation -> recursive singular-B' + cyclic Krylov
+//   - SWAR or M4RI up to 8-bit Gray-code RREF -> deferred 8x8 GFNI bit-panel compilation.
+//   - Reverse 64/96-bit heavy-tag propagation -> recursive singular-B' + cyclic Krylov
 //     companion-chain `Wh3PencilSchedule` (<= 94 1-bit shifts + 1..3 GF(2^64) muls/strip).
 //   - Pure-binary `Wh3U128` S-TAIL Krylov companion solver for odd `block_bytes >= 7`
 //     (0 GF(2^8) tables, 0 wire padding, 0 extra failure probability).
 //   - Stateful 2-stage encoder (`SymbolicEncoderPlan` + Strip-Major `D_table[strip][n][64 B]`)
-//     with 100% const-pure lock-free `1T` & `63T` `strided emission` and `< 2 KiB` worker stacks.
+//     with 100% const-pure lock-free `1T` & `63T` `strided emission` and `< 12 KiB` worker frames.
 //   - 100% L99 missing-source support caching (`PackedEmit5` 12 B on Pc32, flat u16 on Pc16)
 //     achieving flat L10/L50/L99 decode throughput within <= 1.09x `1T` zero-copy live RAM.
 
@@ -272,7 +272,7 @@ inline constexpr bool isa_is_arm_neon(uint32_t isa_id) noexcept {
 }
 
 inline constexpr bool isa_direct_indices(uint32_t isa) noexcept {
-    return (isa >= WirehairV3Isa_AVX2 && isa <= WirehairV3Isa_AVX512_GFNI) || isa_is_arm_neon(isa);
+    return (isa >= WirehairV3Isa_AVX2 && isa <= WirehairV3Isa_AVX512_GFNI);
 }
 
 inline constexpr uint32_t choose_decoder_strip_group(uint32_t k,
@@ -280,6 +280,11 @@ inline constexpr uint32_t choose_decoder_strip_group(uint32_t k,
                                                      uint32_t max_strip_workers,
                                                      bool has_inplace_w) noexcept {
     if (!has_inplace_w || num_strips_64 < 64u) return 1u;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Pair two solved strips with two staged inputs. Each 128-byte read
+    // covers one Apple cache line or two Neoverse lines per packet.
+    if (num_strips_64 >= 256u && k > 64u && max_strip_workers <= 2u) return 4u;
+#endif
     if (k <= 512u) return 8u;
     if (k <= 1024u || (k <= 4096u && num_strips_64 >= 256u &&
                        num_strips_64 / max_strip_workers >= 4u)) return 4u;
@@ -4861,7 +4866,7 @@ inline void unpack_emit5(const PackedEmit5& p, uint32_t out_cols[5]) noexcept {
 }
 
 // ============================================================================
-// Worker Strip Contexts (< 1.8 KiB Worker Stack Frames on All 63 Threads!)
+// Worker Strip Contexts
 // ============================================================================
 
 // The scalar tail costs several ordinary strips. Give it the last
@@ -4912,9 +4917,16 @@ WH3_NOINLINE void encode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
             return;
         }
     }
-    const uint32_t s_beg = strip_boundary(ctx->num_strips_64, worker_idx, ctx->num_workers, has_tail);
-    const uint32_t s_end = strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, has_tail);
-    const uint32_t s_step = 1u;
+    // For wide page-multiple packets, contiguous partitions repeatedly
+    // hit the same page offset on every core. Assign adjacent cache lines
+    // to different workers to spread these loads over page offsets.
+    const bool cyclic = ctx->num_workers >= 8u && ctx->plan->pkt_count > 4096u &&
+                        ctx->block_bytes >= 32768u && (ctx->block_bytes & 4095u) == 0u;
+    const uint32_t s_beg = cyclic ? worker_idx
+        : strip_boundary(ctx->num_strips_64, worker_idx, ctx->num_workers, has_tail);
+    const uint32_t s_end = cyclic ? ctx->num_strips_64
+        : strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, has_tail);
+    const uint32_t s_step = cyclic ? ctx->num_workers : 1u;
 
     // Per-worker L1D/L2 G-strip staging for MT wide-S (`K <= 1,024, S >= 8192, 64B-aligned`):
     // Stages G <= 8 (K <= 256) or G <= 4 (K <= 1,024) strips into `[s_end - G .. s_end)` of THIS worker's
@@ -5371,6 +5383,18 @@ WH3_NOINLINE void parallel_prefix_sample_worker(void* raw_ctx, uint32_t task_idx
 }
 
 template <typename ColIdx>
+bool sample_parallel_range(const Wh3EncoderBase* enc, const ColIdx* c2s,
+                           uint32_t first, uint32_t count, ColIdx* cols, uint32_t nt) noexcept {
+    uint8_t task_ok[64]{};
+    ParallelPrefixSampleCtx<ColIdx> ctx{enc, c2s, cols, first, count, nt, task_ok};
+    enc->exec.parallel_for(enc->exec.exec_ctx, nt, &parallel_prefix_sample_worker<ColIdx>, &ctx);
+    for (uint32_t t = 0; t < nt; ++t) {
+        if (!task_ok[t]) return false;
+    }
+    return true;
+}
+
+template <typename ColIdx>
 struct EmitStripOwnedWorkerCtx {
     const Wh3EncoderBase* enc;
     const ColIdx*         pre_cols;
@@ -5809,6 +5833,14 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
     const uint32_t s_beg = strip_boundary(ctx->num_strips_64, worker_idx, ctx->num_workers, tail != 0u);
     const uint32_t s_end = strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, tail != 0u);
 
+    // Use the same store policy for grouped and single-stripe recovery.
+    const bool allow_nt =
+#if defined(__linux__) && defined(__aarch64__)
+        // Cached stores are faster on Neoverse V2 with a single worker.
+        (ctx->num_workers > 1u || !isa_is_arm_neon(ctx->kt->isa_id)) &&
+#endif
+        !(ctx->num_workers > 1u && ctx->block_bytes >= 32768u && ctx->k <= 4096u);
+
     // 8-strip L2-grouped solve + 32-packet L1-DTLB tiled emission for small-K wide-S (defeating 64 KiB L2 set aliasing!):
     if (ctx->strip_group > 1u && ctx->w_buf_bytes == 0u) {
         uint8_t* shared = base + static_cast<size_t>(ctx->strip_group) * ctx->d_stripe_bytes;
@@ -5822,13 +5854,7 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
             isa_direct_indices(ctx->kt->isa_id);
         const uint64_t total_out_b = static_cast<uint64_t>(ctx->k) * ctx->block_bytes;
         const uint64_t miss_out_b  = static_cast<uint64_t>(ctx->cached_miss) * ctx->block_bytes;
-        const bool allow_nt_grp =
-#if defined(__linux__) && defined(__aarch64__)
-            // Grouped 1T output on Neoverse V2 benefits from cached stores.
-            (ctx->num_workers > 1u || !isa_is_arm_neon(ctx->kt->isa_id)) &&
-#endif
-            !(ctx->num_workers > 1u && ctx->block_bytes >= 32768u && ctx->k <= 4096u);
-        const bool want_nt_grp = isa_is_arm_neon(ctx->kt->isa_id) && allow_nt_grp &&
+        const bool want_nt_grp = isa_is_arm_neon(ctx->kt->isa_id) && allow_nt &&
                                  ((ctx->block_bytes & 63u) == 0u) &&
                                  (total_out_b > (32ULL << 20)) &&
                                  ((ctx->block_bytes >= 32768u && miss_out_b >= (16ULL << 20)) ||
@@ -5838,7 +5864,7 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
         // K <= 512 fits eight independent stripes in L2. Preserve that loop
         // for short tapes where four simultaneous bucket updates cost more.
         const bool grouped = ctx->strip_group == 4u && sizeof(ColIdx) == 2u &&
-            direct_idx && !ctx->plan->slot_inputs &&
+            (direct_idx || isa_is_arm_neon(ctx->kt->isa_id)) && !ctx->plan->slot_inputs &&
             ctx->plan->reindexed_d_stripe && (ctx->plan->piv4_cols || ctx->plan->piv5_cols);
         auto four = *ctx->plan;
         four.group_four = 1u;
@@ -5990,7 +6016,7 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                                 ctx->sys_received_bits, ctx->k, ctx->cached_miss,
                                 *ctx->miss_view,
                                 dg, nullptr, ctx->output_blocks, ctx->block_bytes,
-                                off, sl, false, allow_nt_grp)) {
+                                off, sl, false, allow_nt)) {
                             ctx->worker_ok[worker_idx] = 0u;
                             return;
                         }
@@ -6030,14 +6056,12 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
         }
 
         if (ctx->miss_cnt > 0u) {
-            const bool allow_nt_s =
-                !(ctx->num_workers > 1u && ctx->block_bytes >= 32768u && ctx->k <= 4096u);
             if (!emit_missing_blocks_for_lane<ColIdx>(
                     *ctx->pm, *ctx->keys, *ctx->kt, ctx->c2s,
                     ctx->sys_received_bits, ctx->k, ctx->cached_miss,
                     *ctx->miss_view,
                     d_stripe, nullptr, ctx->output_blocks, ctx->block_bytes,
-                    off, sl, false, allow_nt_s)) {
+                    off, sl, false, allow_nt)) {
                 ctx->worker_ok[worker_idx] = 0u;
                 return;
             }
@@ -6811,15 +6835,7 @@ WirehairV3Result pc_encoder_emit_batch_impl(const Wh3EncoderBase* enc,
                                 const uint32_t s_cap = span / ((enc->K <= 512u) ? 64u : 128u);
                                 if (s_nt > s_cap) s_nt = s_cap;
                                 if (s_nt >= 2u) {
-                                    uint8_t s_ok[16]{};
-                                    ParallelPrefixSampleCtx<ColIdx> sctx{
-                                        enc, c2s, span_dst, enc->K + cur, span, s_nt, s_ok
-                                    };
-                                    enc->exec.parallel_for(
-                                        enc->exec.exec_ctx, s_nt, &parallel_prefix_sample_worker<ColIdx>, &sctx);
-                                    for (uint32_t t = 0u; t < s_nt; ++t) {
-                                        if (s_ok[t] == 0u) sample_ok = false;
-                                    }
+                                    sample_ok = sample_parallel_range(enc, c2s, enc->K + cur, span, span_dst, s_nt);
                                 } else {
                                     sample_ok = sample_and_remap_repair_span<ColIdx>(
                                         enc, c2s, nullptr, enc->K + cur, span, span_dst);
@@ -6847,6 +6863,9 @@ WirehairV3Result pc_encoder_emit_batch_impl(const Wh3EncoderBase* enc,
         }
     }
 
+    const size_t exec_scr_cap = enc->exec_scratch != nullptr
+        ? (enc->exec_scratch_per_worker * static_cast<size_t>(enc->max_strip_workers))
+        : 0u;
     const uint32_t min_mt_cnt = (enc->num_strips_64 >= 64u) ? 4u : (small_k_narrow ? 16u : 32u);
     if (is_mt_cand && count >= min_mt_cnt) {
         uint32_t nt = static_cast<uint32_t>(enc->exec.max_workers);
@@ -6860,14 +6879,31 @@ WirehairV3Result pc_encoder_emit_batch_impl(const Wh3EncoderBase* enc,
             }
         }
         const uint32_t eff_min_per_t = (enc->num_strips_64 >= 64u) ? 2u : (small_k_narrow ? 4u : 16u);
-        if (ready_pre_cols != nullptr && nt > 1u) {
-            // Strip-owned MT emission when `K >= 1,024` (`d_stripe >= 73 KiB > 32 KiB L1D`) and `num_strips_64 >= nt`,
-            // while `K < 1,024` (`d_stripe <= 21 KiB` fits in per-core L1D!) uses packet-owned MT!
-            if (enc->num_strips_64 >= nt && enc->K >= 1024u) {
+        if (nt > 1u && enc->num_strips_64 >= nt && enc->K >= 1024u) {
+            // Beyond the immutable prefix, share one temporary support table
+            // so each worker still reads only its own D stripes. Concurrent
+            // emitters that lose the claim fall back to packet ownership.
+            const bool transient = ready_pre_cols == nullptr;
+            if (transient && (deg == 5u || deg == 6u) && enc->exec_scratch != nullptr &&
+                count <= exec_scr_cap / (deg_sz * sizeof(ColIdx)) && try_claim_scratch()) {
+                auto* cols = start_trivial_array<ColIdx>(enc->exec_scratch, count * deg_sz);
+                const bool sampled = !repair_ids.ids && count >= 128u
+                    ? sample_parallel_range(enc, c2s, repair_ids.first, count, cols, nt)
+                    : sample_and_remap_repair_span(enc, c2s, repair_ids.ids, repair_ids.first, count, cols);
+                if (!sampled) {
+                    release_scratch();
+                    return WirehairV3_BadSeed;
+                }
+                ready_pre_cols = cols;
+            }
+            if (ready_pre_cols != nullptr) {
                 EmitStripOwnedWorkerCtx<ColIdx> sctx{enc, ready_pre_cols, repairs_out, count, nt};
                 enc->exec.parallel_for(enc->exec.exec_ctx, nt, &emit_strip_owned_worker<ColIdx>, &sctx);
+                if (transient) release_scratch();
                 return WirehairV3_Success;
             }
+        }
+        if (ready_pre_cols != nullptr && nt > 1u) {
             const uint32_t max_t = (count - 1u) / eff_min_per_t + 1u;
             if (nt > max_t) nt = max_t;
             if (nt > 1u) {
@@ -6934,10 +6970,8 @@ WirehairV3Result pc_encoder_emit_batch_impl(const Wh3EncoderBase* enc,
         release_scratch();
         return ok ? WirehairV3_Success : WirehairV3_BadSeed;
     }
-    const size_t exec_scr_cap = (enc->plan_ws == nullptr && enc->exec_scratch != nullptr)
-        ? (enc->exec_scratch_per_worker * static_cast<size_t>(enc->max_strip_workers))
-        : 0u;
-    if (count > 32u && (deg == 5u || deg == 6u) && exec_scr_cap >= 2048u && try_claim_scratch()) {
+    if (enc->plan_ws == nullptr && count > 32u && (deg == 5u || deg == 6u) &&
+        exec_scr_cap >= 2048u && try_claim_scratch()) {
         const size_t max_fit  = exec_scr_cap / (deg_sz * sizeof(ColIdx));
         uint32_t     wide_cap = (count < max_tile) ? count : max_tile;
         if (static_cast<size_t>(wide_cap) > max_fit) wide_cap = static_cast<uint32_t>(max_fit);

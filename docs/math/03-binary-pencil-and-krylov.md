@@ -178,7 +178,7 @@ Two distinct consistency checks govern overdetermined or rank-reduced systems:
 \Delta_r = \mathrm{rhs}_r \;\oplus\; \bigoplus_{j : A_f[r, j] = 1} D_{\mathrm{free}}[j] \;\oplus\; \theta \Bigl(\bigoplus_{j : B_f[r, j] = 1} D_{\mathrm{free}}[j]\Bigr) \qquad (0 \le r \lt h).
 ```
 
-If any strip or tail lane exhibits $`\Delta_r \neq 0`$, the read-only prevalidation pass ([Ch. 4](04-unpadded-tail-and-parallel.md)) aborts atomically and returns **`WirehairV3_InvalidInput`** before mutating any output memory. Note that this is strictly an **algebraic consistency check** on overdetermined equations — consistent corruptions (including square full-rank systems with $`M_{\mathrm{rx}} = K`$ or the all-systematic shortcut) pass algebraically and require a transport CRC or MAC for cryptographic integrity.
+If any strip or tail lane exhibits $`\Delta_r \neq 0`$, the read-only prevalidation pass ([Ch. 4](04-unpadded-tail-and-parallel.md)) aborts atomically and returns **`WirehairV3_CorruptPayload`** before mutating any output memory. This result remains latched until decoder reinitialization. Note that this is strictly an **algebraic consistency check** on overdetermined equations — consistent corruptions (including square full-rank systems with $`M_{\mathrm{rx}} = K`$ or the all-systematic shortcut) pass algebraically and require a transport CRC or MAC for cryptographic integrity.
 
 ---
 

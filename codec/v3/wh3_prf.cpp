@@ -1237,7 +1237,7 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
         p.rule.sel_t1       = 24u; p.rule.d1_a = 5u; p.rule.d1_p = 1u;
         p.rule.d2_a         = 6u;  p.rule.pad0 = 0u;
     } else if (k <= 128u) {
-        // Regime A1a-hi (Option A + M-01): Small K in [64 .. 128] (h = 32 -> P_sing = 6.9e-9 vs 1.29e-6 at h = 24!,
+        // Regime A1a-hi (Option A + M-01): Small K in [64 .. 128] (h = 32, h2_blk = 8,
         // s = 32 -> n = 128..192 preserved, p = 24..32, tag_m = 21 -> m3_blk = 8, c0 = 5 1-word Lehmer, P_tot <= 4.26e-7)
         p.h            = 32u;
         p.s            = 32u;
