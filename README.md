@@ -117,6 +117,7 @@ done:
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — x86-64, ARM64 (Apple M5 Max & Linux Neoverse-V2), multi-core scaling, zero-copy memory, and RFC 6330 RaptorQ shootout tables.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/wirehair_v3_bounds/README.md)** — 5-minute overview, full derivations (`docs/math/`), and `18` machine-checked Lean 4 theorems.
+- **[Whitepaper / Defensive Prior Art](docs/papers/01_block_tower_storage_fec.pdf)** ([Markdown](docs/papers/01_block_tower_storage_fec.md), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — `38`-page block fountain, tower-FFT, and distributed storage erasure-coding technical whitepaper and open defensive publication (`INV-W1..W3`, `INV-C1..C3`, `INV-L1..L3`).
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, CMake (`wirehair::wirehair`), and `pkg-config`.
 
 ## Credits, Prior Art & References
