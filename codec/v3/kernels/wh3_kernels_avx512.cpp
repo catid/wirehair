@@ -16,6 +16,8 @@
 
 #include <cstring>
 #include <immintrin.h>
+#include "wh3_emit_prefetch.hpp"
+#include "wh3_direct_four_x86.hpp"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -2683,16 +2685,18 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         avx512_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false, cz_lut);
         for (uint32_t bi = 0u; bi < h2_blk; ++bi) avx512_transpose_8x64_inline(ab_buf + static_cast<size_t>(bi) * 512u);
     } else {
-        if (reidx) {
-            for (uint32_t i = p0; i < plan->n; ++i) _mm512_storeu_si512(d_stripe + static_cast<size_t>(i) * 64u, vzero);
-        } else {
-            for (uint32_t i = 0u; i < u; ++i) _mm512_storeu_si512(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, vzero);
-        }
+        if (!plan->group_four) {
+            if (reidx) {
+                for (uint32_t i = p0; i < plan->n; ++i) _mm512_storeu_si512(d_stripe + static_cast<size_t>(i) * 64u, vzero);
+            } else {
+                for (uint32_t i = 0u; i < u; ++i) _mm512_storeu_si512(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, vzero);
+            }
 
-        // Unconditional fused 3-bucket scatter across arbitrary chk_blk and strip_len.
-        const size_t m3_padded = static_cast<size_t>(plan->m3_blk) * 8u;
-        for (size_t i = 0u; i < m3_padded; ++i) _mm512_storeu_si512(shared_stage + i * 64u, vzero);
-        avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, shared_stage);
+            // Unconditional fused 3-bucket scatter across arbitrary chk_blk and strip_len.
+            const size_t m3_padded = static_cast<size_t>(plan->m3_blk) * 8u;
+            for (size_t i = 0u; i < m3_padded; ++i) _mm512_storeu_si512(shared_stage + i * 64u, vzero);
+            avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, shared_stage);
+        }
         for (uint32_t bj = 0u; bj < plan->m3_blk; ++bj) avx512_transpose_8x64_inline(shared_stage + static_cast<size_t>(bj) * 512u);
         avx512_panel_matvec_impl(ab_buf, shared_stage, plan->R_panels, h2_blk, plan->m3_blk, false, plan->R_lut32);
 
@@ -2814,13 +2818,21 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                _mm512_loadu_si512(if_buf + static_cast<size_t>(c) * 64u));
         }
     }
-    avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+    if (!plan->group_four) avx512_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
     return true;
 }
+
+#define WH3_PIVOT_ZMM
+#include "wh3_pivot_four.hpp"
+#undef WH3_PIVOT_ZMM
 
 bool avx512_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->group_four) {
+        return solve_four_strips(*plan, input_ptrs, off, d_stripe, shared_stage, ab_buf,
+                                 avx512_solve_strip_64_impl<uint16_t, const uint8_t* const*>);
+    }
     if (plan->slot_inputs) {
         return avx512_solve_strip_64_impl<uint16_t>(plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
     }
@@ -2840,6 +2852,7 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
     const bool want_nt = ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0u) && (strip_len == 64u);
     const bool need_sfence = ((max_supp_deg & WH3_EMIT_FLAG_STREAM_NT_NOFENCE) == 0u);
     const uint32_t deg = max_supp_deg & 0xFFu;
+    const bool lookahead = (max_supp_deg & WH3_EMIT_FLAG_PREFETCH) && count >= 64u;
     auto store_nt_checked = [](uint8_t* p, __m512i v) noexcept {
         if ((reinterpret_cast<uintptr_t>(p) & 63u) == 0u) {
             _mm512_stream_si512(reinterpret_cast<__m512i*>(p), v);
@@ -2850,6 +2863,8 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
 
     if (strip_len == 64u && deg == 5u) {
         auto emit_one_5 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
+            if (lookahead && cs < emit_cols + (count - 6u) * 5u)
+                prefetch_support(d_stripe, cs + 30u, 5u);
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
@@ -2957,6 +2972,8 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
 
     if (strip_len == 64u && deg == 6u) {
         auto emit_one_6 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
+            if (lookahead && cs < emit_cols + (count - 6u) * 6u)
+                prefetch_support(d_stripe, cs + 36u, 6u);
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
@@ -3000,6 +3017,10 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
             if (dst_indices == nullptr) {
                 size_t i = 0u;
                 for (; i + 1u < count; i += 2u) {
+                    if (i + 13u < count) {
+                        _mm_prefetch(static_cast<const char*>(dst_ptrs[i + 12u]) + off, _MM_HINT_T0);
+                        _mm_prefetch(static_cast<const char*>(dst_ptrs[i + 13u]) + off, _MM_HINT_T0);
+                    }
                     const __m512i a0 = emit_one_6(emit_cols + i * 6u);
                     const __m512i a1 = emit_one_6(emit_cols + (i + 1u) * 6u);
                     _mm512_storeu_si512(static_cast<uint8_t*>(dst_ptrs[i]) + off, a0);
@@ -3009,6 +3030,10 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
             } else {
                 size_t i = 0u;
                 for (; i + 1u < count; i += 2u) {
+                    if (i + 13u < count) {
+                        _mm_prefetch(static_cast<const char*>(dst_ptrs[dst_indices[i + 12u]]) + off, _MM_HINT_T0);
+                        _mm_prefetch(static_cast<const char*>(dst_ptrs[dst_indices[i + 13u]]) + off, _MM_HINT_T0);
+                    }
                     const __m512i a0 = emit_one_6(emit_cols + i * 6u);
                     const __m512i a1 = emit_one_6(emit_cols + (i + 1u) * 6u);
                     _mm512_storeu_si512(static_cast<uint8_t*>(dst_ptrs[dst_indices[i]]) + off, a0);
@@ -3143,6 +3168,11 @@ const Wh3KernelTable kAvx512Table = {
 }  // namespace
 
 
+void wh3_emit_four_avx512(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept {
+    emit_four_dense<PclmulFour>(w, src, k, lanes, dst, stride);
+}
+
 void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs,
                const uint8_t* const* src_ptrs,
                uint32_t k,
@@ -3169,7 +3199,6 @@ void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs,
         __m128i ao1 = _mm_setzero_si128();
         for (uint32_t j = 0u; j < k; ++j) {
             const uint64_t c = w_coeffs[j];
-            if (c == 0ULL) continue;
             const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
             const uint8_t* sp = src_ptrs[j] + off;
             const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
@@ -3188,7 +3217,6 @@ void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs,
         __m128i ao = _mm_setzero_si128();
         for (uint32_t j = 0u; j < k; ++j) {
             const uint64_t c = w_coeffs[j];
-            if (c == 0ULL) continue;
             const __m128i vc = _mm_set1_epi64x(static_cast<long long>(c));
             const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
             ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));
@@ -3202,7 +3230,6 @@ void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs,
         __m128i ae = _mm_setzero_si128();
         for (uint32_t j = 0u; j < k; ++j) {
             const uint64_t c = w_coeffs[j];
-            if (c == 0ULL) continue;
             const __m128i vc = _mm_cvtsi64_si128(static_cast<long long>(c));
             const __m128i s0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src_ptrs[j] + off));
             ae = _mm_xor_si128(ae, _mm_clmulepi64_si128(s0, vc, 0x00));

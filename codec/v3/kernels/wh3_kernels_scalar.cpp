@@ -2254,6 +2254,33 @@ const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept {
 }
 #endif
 
+Wh3EmitFourFn select_wh3_four_emitter(uint32_t isa_id) noexcept {
+    switch (isa_id) {
+#if defined(WH3_COMPILED_AVX2)
+        case WirehairV3Isa_AVX2: return &wh3_emit_four_avx2;
+#endif
+#if defined(WH3_COMPILED_AVX2_GFNI)
+        case WirehairV3Isa_AVX2_GFNI: return &wh3_emit_four_avx2_gfni;
+#endif
+#if defined(WH3_COMPILED_AVX512)
+        case WirehairV3Isa_AVX512: return &wh3_emit_four_avx512;
+#endif
+#if defined(WH3_COMPILED_AVX512_GFNI)
+        case WirehairV3Isa_AVX512_GFNI: return &wh3_emit_four_avx512_gfni;
+#endif
+#if defined(WH3_COMPILED_NEON)
+        case WirehairV3Isa_NEON: return &wh3_emit_four_neon;
+#endif
+#if defined(WH3_COMPILED_NEON_PMULL)
+        case WirehairV3Isa_NEON_PMULL: return &wh3_emit_four_neon_pmull;
+#endif
+#if defined(WH3_COMPILED_NEON_SHA3)
+        case WirehairV3Isa_NEON_SHA3: return &wh3_emit_four_neon_sha3;
+#endif
+        default: return nullptr;
+    }
+}
+
 Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
     switch (isa_id) {
         case static_cast<uint32_t>(WirehairV3Isa_SSSE3):       return &wh3_emit_direct_w_ssse3;
@@ -2262,7 +2289,9 @@ Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return &wh3_emit_direct_w_avx512;
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return &wh3_emit_direct_w_avx512_gfni;
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return &wh3_emit_direct_w_neon;
-        case WirehairV3Isa_NEON_SHA3:
+#if defined(WH3_COMPILED_NEON_SHA3)
+        case WirehairV3Isa_NEON_SHA3: return &wh3_emit_direct_w_neon_sha3;
+#endif
         case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):  return &wh3_emit_direct_w_neon_pmull;
         case static_cast<uint32_t>(WirehairV3Isa_Scalar):
         default:                                               return &wh3_emit_direct_w_scalar;

@@ -59,13 +59,35 @@ inline uint32_t find_displaced_sys_rx_pos(const Wh3DecoderBase* dec, uint32_t sy
     return UINT32_MAX;
 }
 
+// Find a state in the packed two-bit slot map. Work in physical slot
+// coordinates since the first extra slot need not start a word.
+inline uint32_t next_slot(const Wh3DecoderBase* dec, uint32_t begin, uint32_t end,
+                          uint32_t state) noexcept {
+    constexpr uint64_t low = 0x5555555555555555ULL;
+    while (begin < end) {
+        const uint32_t base = begin & ~31u;
+        const uint64_t diff = dec->slot_state_2b[begin / 32u] ^ (state * low);
+        const uint64_t hits = ~(diff | (diff >> 1u)) & low & (~uint64_t{0} << (2u * (begin - base)));
+        if (hits) {
+            const uint32_t slot = base + wh3_ctz64(hits) / 2u;
+            return slot < end ? slot : end;
+        }
+        begin = base + 32u;
+    }
+    return end;
+}
+
+inline uint32_t find_backup(const Wh3DecoderBase* dec, uint32_t id) noexcept {
+    for (uint32_t slot = next_slot(dec, dec->K, dec->pool_capacity, 2u);
+         slot < dec->pool_capacity; slot = next_slot(dec, slot + 1u, dec->pool_capacity, 2u))
+        if (dec->extra_pkt_ids[slot - dec->K] == id) return slot - dec->K;
+    return UINT32_MAX;
+}
+
 inline const uint8_t* get_decoded_sys_block_ptr(const Wh3DecoderBase* dec, uint32_t sys_id) noexcept {
     if (dec->get_slot_state(sys_id) == 1u) {
-        for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-            if (dec->extra_pkt_ids[e] == sys_id && dec->get_slot_state(dec->K + e) == 2u) {
-                return dec->extra_blocks + static_cast<size_t>(e) * dec->block_bytes;
-            }
-        }
+        const uint32_t e = find_backup(dec, sys_id);
+        if (e != UINT32_MAX) return dec->extra_blocks + static_cast<size_t>(e) * dec->block_bytes;
     }
     return dec->output_blocks + static_cast<size_t>(sys_id) * dec->block_bytes;
 }
@@ -97,12 +119,14 @@ inline void ensure_repair_hash_initialized(Wh3DecoderBase* dec) noexcept {
 inline void finalize_post_decode_slots(Wh3DecoderBase* dec) noexcept {
     // BUG-28: Keep extra_pkt_ids[e] strictly for `< K` displaced/reserved systematic backups
     // so post-decode repair duplicate semantics are 100% uniform across extra and sys slots!
-    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
+    for (uint32_t slot = next_slot(dec, dec->K, dec->pool_capacity, 2u);
+         slot < dec->pool_capacity; slot = next_slot(dec, slot + 1u, dec->pool_capacity, 2u)) {
+        const uint32_t e = slot - dec->K;
         if (dec->extra_pkt_ids[e] >= dec->K) {
             dec->extra_pkt_ids[e] = UINT32_MAX;
         }
         // P2A-P2-09: Release occupied non-backup extra slots so post-decode reserve_slot() never hits PoolFull on K=2, E=1!
-        if (dec->extra_pkt_ids[e] == UINT32_MAX && dec->get_slot_state(dec->K + e) == 2u) {
+        if (dec->extra_pkt_ids[e] == UINT32_MAX) {
             release_decoder_slot(dec, dec->K + e);
         }
     }
@@ -142,9 +166,7 @@ inline void finalize_post_decode_slots(Wh3DecoderBase* dec) noexcept {
 // uncommitted reserved systematic slots; pigeonhole guarantees sufficient extra slots!).
 inline WirehairV3Result finalize_l0_systematic_complete(Wh3DecoderBase* dec) noexcept {
     const uint32_t S = dec->block_bytes;
-    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-        dec->extra_pkt_ids[e] = UINT32_MAX;
-    }
+    std::memset(dec->extra_pkt_ids, 0xff, sizeof(uint32_t) * dec->max_extra_repairs);
     if (dec->displaced_count > 0u) {
         // First settle chains into any free home systematic slots (`slot_state(pid) == 0u`),
         // then park remaining `slot_state(pid) == 1u` displaced systematic blocks in extra slots.
@@ -192,21 +214,17 @@ inline WirehairV3Result finalize_l0_systematic_complete(Wh3DecoderBase* dec) noe
                     dec->set_rx_slot(r, pid);
                     --dec->displaced_count;
                 } else if (dslot < dec->K && dec->get_slot_state(pid) == 1u) {
-                    uint32_t chosen_e = UINT32_MAX;
-                    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                        if (dec->extra_pkt_ids[e] == UINT32_MAX &&
-                            dec->get_slot_state(dec->K + e) != 1u) {
-                            // Prefer free or repair-holding extra slots over displaced-sys extra slots
-                            if (dec->get_slot_state(dec->K + e) == 0u ||
-                                (dec->get_slot_state(dec->K + e) == 2u &&
-                                 dec->rx_ids[dec->get_slot_rx_pos(dec->K + e)] >= dec->K)) {
-                                chosen_e = e;
-                                break;
-                            }
+                    uint32_t eslot = next_slot(dec, dec->K, dec->pool_capacity, 0u);
+                    if (eslot == dec->pool_capacity) {
+                        for (eslot = next_slot(dec, dec->K, dec->pool_capacity, 2u);
+                             eslot < dec->pool_capacity;
+                             eslot = next_slot(dec, eslot + 1u, dec->pool_capacity, 2u)) {
+                            if (dec->extra_pkt_ids[eslot - dec->K] == UINT32_MAX &&
+                                dec->rx_ids[dec->get_slot_rx_pos(eslot)] >= dec->K) break;
                         }
                     }
-                    if (chosen_e == UINT32_MAX) return WirehairV3_PoolFull;
-                    const uint32_t eslot = dec->K + chosen_e;
+                    if (eslot == dec->pool_capacity) return WirehairV3_PoolFull;
+                    const uint32_t chosen_e = eslot - dec->K;
                     std::memcpy(dec->extra_blocks + static_cast<size_t>(chosen_e) * S,
                                 dec->output_blocks + static_cast<size_t>(dslot) * S, S);
                     dec->clear_slot_free_bit(eslot);
@@ -630,10 +648,10 @@ WirehairV3Result check_decoded_repair(const Wh3DecoderBase* dec, uint32_t id,
         check.rx_ids[i] = i;
         check.set_rx_slot(i, i);
     }
-    for (uint32_t e = 0; e < check.max_extra_repairs; ++e) {
-        const uint32_t sys = check.extra_pkt_ids[e];
-        if (sys < check.K && check.get_slot_state(check.K + e) == 2u)
-            check.set_rx_slot(sys, check.K + e);
+    for (uint32_t slot = next_slot(&check, check.K, check.pool_capacity, 2u);
+         slot < check.pool_capacity; slot = next_slot(&check, slot + 1u, check.pool_capacity, 2u)) {
+        const uint32_t sys = check.extra_pkt_ids[slot - check.K];
+        if (sys < check.K) check.set_rx_slot(sys, slot);
     }
     check.rx_ids[check.K] = id;
     void* compiled = nullptr;
@@ -681,13 +699,7 @@ WirehairV3Result decoder_commit_slot_impl(Wh3DecoderBase* dec,
     }
     if (dec->decoded_ready) {
         if (slot < dec->K) {
-            uint32_t b_e = UINT32_MAX;
-            for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                if (dec->extra_pkt_ids[e] == slot && dec->get_slot_state(dec->K + e) == 2u) {
-                    b_e = e;
-                    break;
-                }
-            }
+            const uint32_t b_e = find_backup(dec, slot);
             const uint8_t* backup_ptr = (b_e != UINT32_MAX)
                 ? (dec->extra_blocks + static_cast<size_t>(b_e) * dec->block_bytes)
                 : nullptr;
@@ -1075,7 +1087,7 @@ WirehairV3Result wirehair_v3_plan_init(
     p->K                 = block_count;
     p->seed              = seed;
     p->isa_override      = static_cast<uint32_t>(norm.isa_override);
-    p->pad0              = 0u;
+    p->direct_count      = 0u;
     p->kernels           = select_wh3_kernels(static_cast<uint32_t>(norm.isa_override));
     p->direct_w_fn       = select_wh3_direct_w_emitter(p->kernels->isa_id);
     p->arena_base        = static_cast<uint8_t*>(plan_arena);
@@ -1706,9 +1718,7 @@ WirehairV3Result wirehair_v3_decoder_init(
 
     std::memset(dec->sys_received_bits, 0, static_cast<size_t>(sys_words) * sizeof(uint64_t));
     std::memset(dec->slot_state_2b, 0, static_cast<size_t>(st_words) * sizeof(uint64_t));
-    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-        dec->extra_pkt_ids[e] = UINT32_MAX;
-    }
+    std::memset(dec->extra_pkt_ids, 0xff, sizeof(uint32_t) * dec->max_extra_repairs);
 
     for (uint32_t w = 0u; w < dec->free_words; ++w) {
         dec->free_slot_bits[w] = ~uint64_t{0u};
@@ -1904,18 +1914,20 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         }
         uint32_t need_p2 = 0u;
         if (dec->reserved_sys_count > 0u) {
-            for (uint32_t s = 0u; s < dec->K; ++s) {
-                if (dec->get_slot_state(s) == 1u &&
-                    ((dec->sys_received_bits[s >> 6u] >> (s & 63u)) & 1ULL) == 0ULL) {
+            for (uint32_t s = next_slot(dec, 0, dec->K, 1);
+                 s < dec->K; s = next_slot(dec, s + 1u, dec->K, 1)) {
+                if (((dec->sys_received_bits[s >> 6u] >> (s & 63u)) & 1ULL) == 0ULL) {
                     ++need_p2;
                 }
             }
         }
         if (need_p1 + need_p2 > 0u) {
-            uint32_t avail_e02 = 0u;
-            for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                const uint8_t est = dec->get_slot_state(dec->K + e);
-                if (est == 0u || est == 2u) ++avail_e02;
+            // States 1 (reserved) and 3 (displaced systematic) are both occupied.
+            uint32_t avail_e02 = dec->max_extra_repairs;
+            for (uint32_t state = 1u; state <= 3u; state += 2u) {
+                for (uint32_t slot = next_slot(dec, dec->K, dec->pool_capacity, state);
+                     slot < dec->pool_capacity; slot = next_slot(dec, slot + 1u, dec->pool_capacity, state))
+                    --avail_e02;
             }
             if (need_p1 + need_p2 > avail_e02) {
                 rebuild_fsm_hash_and_slot_pos(dec);
@@ -1924,6 +1936,17 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         }
     }
 
+    // Each chosen slot stays occupied through both relocation passes.
+    // Advance two monotone cursors, preferring free slots to repair slots.
+    uint32_t free_pos = dec->K, used_pos = dec->K;
+    auto take_extra = [&]() noexcept {
+        free_pos = next_slot(dec, free_pos, dec->pool_capacity, 0u);
+        if (free_pos < dec->pool_capacity) return free_pos++ - dec->K;
+        used_pos = next_slot(dec, used_pos, dec->pool_capacity, 2u);
+        if (used_pos < dec->pool_capacity) return used_pos++ - dec->K;
+        return UINT32_MAX;
+    };
+
     // Safely evacuate displaced systematic blocks (< K) and back up reserved missing slots (< K).
     // Step 3 preflight above has already proved `need_p1 + need_p2 <= avail_e02`! (B-05)
     if (dec->displaced_count > 0u) {
@@ -1931,21 +1954,7 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
             const uint32_t pid   = dec->rx_ids[r];
             const uint32_t dslot = dec->get_rx_slot(r);
             if (pid < dec->K && dslot < dec->K && dslot != pid) {
-                uint32_t chosen_e = UINT32_MAX;
-                for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                    if (dec->get_slot_state(dec->K + e) == 0u) {
-                        chosen_e = e;
-                        break;
-                    }
-                }
-                if (chosen_e == UINT32_MAX) {
-                    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                        if (dec->get_slot_state(dec->K + e) == 2u) {
-                            chosen_e = e;
-                            break;
-                        }
-                    }
-                }
+                const uint32_t chosen_e = take_extra();
                 if (chosen_e == UINT32_MAX) {
                     dec->magic = 0u;
                     return WirehairV3_PoolFull;
@@ -1977,35 +1986,22 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         }
     }
 
-    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-        dec->extra_pkt_ids[e] = UINT32_MAX;
-    }
-    bool any_miss_reserved = false;
+    std::memset(dec->extra_pkt_ids, 0xff, sizeof(uint32_t) * dec->max_extra_repairs);
+    // Phase 4 reuses the receive maps. Retain just the indices that require
+    // a swap back, one bit per extra slot (at most 1024).
+    uint64_t reserved_backups[1024u / 64u];
     if (dec->reserved_sys_count > 0u) {
-        for (uint32_t s = 0u; s < dec->K; ++s) {
-            if (dec->get_slot_state(s) == 1u &&
-                ((dec->sys_received_bits[s >> 6u] >> (s & 63u)) & 1ULL) == 0ULL) {
-                uint32_t chosen_e = UINT32_MAX;
-                for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                    if (dec->extra_pkt_ids[e] == UINT32_MAX && dec->get_slot_state(dec->K + e) == 0u) {
-                        chosen_e = e;
-                        break;
-                    }
-                }
-                if (chosen_e == UINT32_MAX) {
-                    for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-                        if (dec->extra_pkt_ids[e] == UINT32_MAX && dec->get_slot_state(dec->K + e) == 2u) {
-                            chosen_e = e;
-                            break;
-                        }
-                    }
-                }
+        std::memset(reserved_backups, 0, sizeof(reserved_backups));
+        for (uint32_t s = next_slot(dec, 0, dec->K, 1);
+             s < dec->K; s = next_slot(dec, s + 1u, dec->K, 1)) {
+            if (((dec->sys_received_bits[s >> 6u] >> (s & 63u)) & 1ULL) == 0ULL) {
+                const uint32_t chosen_e = take_extra();
                 if (chosen_e == UINT32_MAX) {
                     dec->magic = 0u;
                     return WirehairV3_PoolFull;
                 }
                 dec->extra_pkt_ids[chosen_e] = s;
-                any_miss_reserved = true;
+                reserved_backups[chosen_e / 64u] |= uint64_t{1} << (chosen_e % 64u);
                 swap_slot_bytes(dec->output_blocks + static_cast<size_t>(s) * S,
                                 dec->extra_blocks + static_cast<size_t>(chosen_e) * S,
                                 S);
@@ -2043,10 +2039,11 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         return eres;
     }
 
-    if (any_miss_reserved) {
-        for (uint32_t e = 0u; e < dec->max_extra_repairs; ++e) {
-            const uint32_t tag = dec->extra_pkt_ids[e];
-            if (tag < dec->K) {
+    if (dec->reserved_sys_count > 0u) {
+        for (uint32_t w = 0u; w * 64u < dec->max_extra_repairs; ++w) {
+            for (uint64_t bits = reserved_backups[w]; bits; bits &= bits - 1u) {
+                const uint32_t e = 64u * w + wh3_ctz64(bits);
+                const uint32_t tag = dec->extra_pkt_ids[e];
                 swap_slot_bytes(dec->output_blocks + static_cast<size_t>(tag) * S,
                                 dec->extra_blocks + static_cast<size_t>(e) * S,
                                 S);
@@ -2057,7 +2054,10 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
     }
 
     if (dec->displaced_count > 0u) {
-        for (uint32_t e = 0u; e < dec->max_extra_repairs && dec->displaced_count > 0u; ++e) {
+        for (uint32_t slot = next_slot(dec, dec->K, dec->pool_capacity, 3u);
+             slot < dec->pool_capacity && dec->displaced_count > 0u;
+             slot = next_slot(dec, slot + 1u, dec->pool_capacity, 3u)) {
+            const uint32_t e = slot - dec->K;
             const uint32_t tag = dec->extra_pkt_ids[e];
             if (tag != UINT32_MAX && (tag & 0x80000000u) != 0u) {
                 const uint32_t pid   = tag & 0x7FFFFFFFu;

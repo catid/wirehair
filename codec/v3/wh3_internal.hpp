@@ -340,17 +340,54 @@ static inline constexpr Wh3U128 wh3_tail_mul(Wh3U128 a, Wh3U128 b, uint32_t tail
     return res;
 }
 
+// Binary polynomial Euclid. Maintain u == a*x and v == a*y modulo f.
+// Removing a factor of t from u requires adding f to an odd x first.
+static inline constexpr Wh3U128 wh3_tail_inverse_euclid(Wh3U128 u, uint32_t bytes) noexcept {
+    if (u.is_zero()) return u;
+    const uint32_t d = bytes * 8u;
+    Wh3U128 f = Wh3U128::from_u64(wh3_tail_low_poly(bytes));
+    if (d < 64u) f.lo |= uint64_t{1} << d;
+    else f.hi = uint64_t{1} << (d - 64u);
+    Wh3U128 v = f, x{1u, 0u}, y{};
+    auto halve = [](Wh3U128 a) constexpr {
+        return Wh3U128{(a.lo >> 1u) | (a.hi << 63u), a.hi >> 1u};
+    };
+    while (!u.is_zero()) {
+        while ((u.lo & 1u) == 0u) {
+            u = halve(u);
+            x = halve((x.lo & 1u) ? (x ^ f) : x);
+        }
+        if (u.lo == 1u && u.hi == 0u) return x;
+        if (u.hi < v.hi || (u.hi == v.hi && u.lo < v.lo)) {
+            const Wh3U128 t = u, z = x;
+            u = v; v = t;
+            x = y; y = z;
+        }
+        u ^= v;
+        x ^= y;
+    }
+    return Wh3U128::zero();
+}
+
+// Direct lookup for short companion chains. A full table for the longest
+// chain would need 2^48 entries. Build each field separately at compile time.
+struct Wh3ShortInverses {
+    Wh3U128 values[16]{};
+    constexpr explicit Wh3ShortInverses(uint32_t bytes) noexcept {
+        for (unsigned i = 1; i < 16; ++i)
+            values[i] = wh3_tail_inverse_euclid(Wh3U128::from_u64(i), bytes);
+    }
+};
+inline constexpr Wh3ShortInverses kShortInverses[] = {
+    Wh3ShortInverses(7), Wh3ShortInverses(8), Wh3ShortInverses(9), Wh3ShortInverses(10),
+    Wh3ShortInverses(11), Wh3ShortInverses(12), Wh3ShortInverses(13), Wh3ShortInverses(14)
+};
+
 static inline constexpr Wh3U128 wh3_tail_inv(Wh3U128 a, uint32_t tail_bytes) noexcept {
     a = a & wh3_tail_mask(tail_bytes);
-    if (a.is_zero()) return Wh3U128::zero();
-    const uint32_t deg = tail_bytes * 8u;
-    Wh3U128 r  = Wh3U128::from_u64(1ULL);
-    Wh3U128 sq = a;
-    for (uint32_t i = 1u; i < deg; ++i) {
-        sq = wh3_tail_mul(sq, sq, tail_bytes);
-        r  = wh3_tail_mul(r, sq, tail_bytes);
-    }
-    return r;
+    if (a.hi == 0u && a.lo < 16u && tail_bytes >= 7u && tail_bytes <= 14u)
+        return kShortInverses[tail_bytes - 7u].values[a.lo];
+    return wh3_tail_inverse_euclid(a, tail_bytes);
 }
 
 static inline void wh3_split_sparse_lanes(uint32_t block_bytes,
@@ -508,7 +545,7 @@ struct Wh3EncoderPlanBase {
     bool                  use_u32;
     bool                  has_composed_panels;
     bool                  has_direct_w;
-    uint8_t               pad0;
+    uint8_t               direct_count;
     const Wh3KernelTable* kernels;
     Wh3EmitDirectWFn      direct_w_fn;
     uint8_t*              arena_base;
@@ -518,6 +555,7 @@ struct Wh3EncoderPlanBase {
     const void*           compiled_plan; // immutable CompiledSystemT<uint16_t or uint32_t>*
     const void*           prefix_supp;   // immutable [prefix_supp_count][max_supp_deg] ColIdx
     const uint64_t*       direct_w;      // immutable [n * K] GF(2^64) matrix when has_direct_w
+    const uint64_t*       direct_prefix; // [direct_count] masks, then [direct_count][K] packed coefficients
     uint8_t*              plan_ws;       // compile scratch & persistent compiled_plan slice
     size_t                plan_ws_bytes;
 };

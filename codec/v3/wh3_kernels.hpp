@@ -153,7 +153,8 @@ struct Wh3SparseStripPlanT {
     uint32_t num_piv_runs;
     uint8_t  reindexed_d_stripe;
     uint8_t  checks_only;
-    uint8_t  pad_reidx[2];
+    uint8_t  group_four; // four full reindexed u16 stripes, distinct RHS and bucket slices
+    uint8_t  pad_reidx;
 
     const uint32_t* pre_offsets;
     const ColIdx*   pre_cols;
@@ -300,13 +301,16 @@ static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3S
               "Wh3SparseStripPlanT must remain trivial POD");
 
 // High-bit flag OR'd into `max_supp_deg` of `emit_sparse_64_u{16,32}` ONLY on cold,
-// write-once aligned batch output buffers (`strip_len == 64`, `block_bytes <= 4096`, batch >= 4 MiB).
+// write-once aligned batch output buffers (full 64-byte strips and large batches).
 // Kernels strip `max_supp_deg & 0xFFu` and use aligned 64B streaming stores + sfence
 // ONLY when `(max_supp_deg & WH3_EMIT_FLAG_STREAM_NT) != 0 && strip_len == 64 && ((uintptr_t)(dst + off) & 63u) == 0u`.
 inline constexpr uint32_t WH3_EMIT_FLAG_STREAM_NT = 0x80000000u;
 // Optional companion flag OR'd with WH3_EMIT_FLAG_STREAM_NT on intermediate strips of a multi-strip
 // tiled emission loop to defer the trailing `_mm_sfence()` until the final strip omits this flag.
 inline constexpr uint32_t WH3_EMIT_FLAG_STREAM_NT_NOFENCE = 0x40000000u;
+
+// Prefetch only batched repair sources whose K full rows exceed 1 MiB of L2.
+inline constexpr uint32_t WH3_EMIT_FLAG_PREFETCH = 0x20000000u;
 
 // Production kernel dispatch table: strictly 17 slots, EVERY slot indirectly called
 // via `kt->slot(...)` / `kt.slot(...)` in non-test production `codec/v3/` code.
@@ -530,6 +534,30 @@ using Wh3EmitDirectWFn = void (*)(const uint64_t* w_coeffs,
 
 Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept;
 
+// Four dense coefficient rows in row-major order. The caller separates
+// zero and unit coefficients and handles short strips separately.
+using Wh3EmitFourFn = void (*)(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+Wh3EmitFourFn select_wh3_four_emitter(uint32_t isa_id) noexcept;
+void wh3_emit_four_avx2(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_avx2_gfni(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_avx512(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_avx512_gfni(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_neon(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_neon_pmull(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_neon_sha3(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                              size_t lanes, uint8_t* dst, size_t stride) noexcept;
+
+// Sparse degree-six bulk emission, four full 64-byte stripes per step.
+void wh3_emit_four_stripes_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                      uint32_t count, uint8_t* out, size_t stride, size_t bytes) noexcept;
+
 void wh3_emit_direct_w_scalar(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_ssse3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_avx2(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
@@ -537,6 +565,7 @@ void wh3_emit_direct_w_avx2_gfni(const uint64_t* w_coeffs, const uint8_t* const*
 void wh3_emit_direct_w_avx512(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_avx512_gfni(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_neon(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_neon_sha3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 
 }  // namespace v3
