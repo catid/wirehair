@@ -568,6 +568,41 @@ void test_all_isa_kernels_differential() {
         WH3_REQUIRE(wirehair::v3::wh3_bit_length64(x) == bit + 1u);
     }
 
+    // Check the small inverse table and the general polynomial inverse
+    // separately against multiplication in every supported tail field.
+    for (uint32_t bytes : {7u, 9u, 10u, 11u, 12u, 13u, 14u}) {
+        WH3_REQUIRE(wh3_tail_inv({}, bytes).is_zero());
+        for (uint64_t i = 1; i < 64; ++i) {
+            const Wh3U128 a = (i < 16 ? Wh3U128::from_u64(i) :
+                Wh3U128{i * 0x9e3779b97f4a7c15ULL, i * 0x94d049bb133111ebULL}) & wh3_tail_mask(bytes);
+            const auto unit = wh3_tail_mul(a, wh3_tail_inv(a, bytes), bytes);
+            WH3_REQUIRE(unit.lo == 1 && unit.hi == 0);
+        }
+    }
+
+    // Dense four-packet W leaves accept unaligned inputs and padded outputs.
+    {
+        constexpr uint32_t k = 7u;
+        constexpr size_t stride = 143u;
+        AlignedBuf src(k * stride), ref(4u * stride), out(4u * stride);
+        fill_pattern(src.ptr, src.len, 0xface1234u);
+        const uint8_t* ptrs[k];
+        uint64_t coeff[4u * k];
+        for (uint32_t j = 0; j < k; ++j) ptrs[j] = src.ptr + j * stride + 3u;
+        for (uint32_t j = 0; j < 4u * k; ++j) coeff[j] = (j + 1u) * 0x9e3779b97f4a7c15ULL;
+        std::memset(ref.ptr, 0x55, ref.len);
+        for (uint32_t i = 0; i < 4u; ++i)
+            wh3_emit_direct_w_scalar(coeff + k * i, ptrs, k, 16u, ref.ptr + i * stride + 1u);
+        for (const auto* kt : tables) {
+            const auto four = select_wh3_four_emitter(kt->isa_id);
+            if (kt->isa_id < WirehairV3Isa_AVX2) continue;
+            WH3_REQUIRE(four != nullptr);
+            std::memset(out.ptr, 0x55, out.len);
+            four(coeff, ptrs, k, 16u, out.ptr + 1u, stride);
+            WH3_REQUIRE(std::memcmp(out.ptr, ref.ptr, ref.len) == 0);
+        }
+    }
+
     // 1a. xor_row, xor_row_copy (arbitrary unaligned sizes + guard canaries), xor_64, or_reduce_64
     {
         const size_t lens[] = {0u, 1u, 3u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 1408u};
@@ -1106,6 +1141,30 @@ void test_all_isa_kernels_differential() {
             // emit_sparse_64 (both dst_ptrs and dst_base modes, deg-5 and deg-6 with sentinel, strip_len in {7, 13, 64})
             AlignedBuf d_stripe(n * 64u);
             fill_pattern(d_stripe.ptr, d_stripe.len, 0xE117ULL);
+            // Exercise the first lookahead batch, its odd remainder and
+            // the optional sixth tap without ever indexing the sentinel.
+            for (uint32_t count : {63u, 64u, 65u}) {
+                for (uint32_t deg : {5u, 6u}) {
+                    std::vector<ColIdx> cols(count * deg);
+                    for (uint32_t i = 0; i < count * deg; ++i)
+                        cols[i] = deg == 6u && i % 12u == 5u ? static_cast<ColIdx>(-1)
+                                                            : static_cast<ColIdx>(i % n);
+                    AlignedBuf ref(count * 64u), out(count * 64u);
+                    auto run = [&](const Wh3KernelTable* kt, uint8_t* dst, uint32_t flag) {
+                        if constexpr (sizeof(ColIdx) == 2u)
+                            kt->emit_sparse_64_u16(d_stripe.ptr, cols.data(), nullptr, count,
+                                deg | flag, nullptr, dst, 64u, 0u, 64u);
+                        else
+                            kt->emit_sparse_64_u32(d_stripe.ptr, cols.data(), nullptr, count,
+                                deg | flag, nullptr, dst, 64u, 0u, 64u);
+                    };
+                    run(kref, ref.ptr, 0u);
+                    for (const auto* kt : tables) {
+                        run(kt, out.ptr, WH3_EMIT_FLAG_PREFETCH);
+                        WH3_REQUIRE(std::memcmp(ref.ptr, out.ptr, ref.len) == 0);
+                    }
+                }
+            }
             std::vector<uint32_t> dst_idx(pkt_cnt);
             for (uint32_t i = 0; i < pkt_cnt; ++i) dst_idx[i] = i;
 
@@ -4600,6 +4659,23 @@ struct PortableMtPool {
 void test_reusable_plan_direct_w_and_1t_mt_parity() {
     auto pairs = collect_live_isa_pairs();
     std::printf("[13/14] WirehairV3EncoderPlan (Cross-MTU, Direct-W K<=32, PROT_READ 8T, B-02/B-11, 1T==MT)...\n");
+
+    // Uneven partitions, four full strips per tape walk, then a short
+    // strip and a separate tail. Exercise both pivot degrees on every ISA.
+    {
+        SimpleThreadPool pool(8u);
+        WirehairV3Exec ex = pool.make_exec();
+        for (const auto& pair : pairs) {
+            if (pair.ov < WirehairV3Isa_AVX2) continue;
+            for (uint32_t k : {769u, 1025u}) {
+                const uint32_t bytes = k == 769u ? 4250u : 16538u;
+                run_roundtrip_case(k, bytes, bytes - 13u, DropMode::IID_LOSS_PCT,
+                                   50u, 0u, 113u, 0u, pair.ov, pair.ov, &ex);
+            }
+            run_roundtrip_case(256u, 1450u, 1431u, DropMode::IID_LOSS_PCT,
+                               99u, 0u, 197u, 0u, pair.ov, pair.ov, &ex);
+        }
+    }
 
     // 13a. Plan negative contract checks + B-11 nullable packet_bytes_out + B-02 shuffled overlap checks
     {
