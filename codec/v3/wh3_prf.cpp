@@ -334,7 +334,7 @@ bool sample_pc_support_batch_impl(const Wh3PcParams& pm,
     if (count == 0u) return true;
     if (opt_exec != nullptr && opt_exec->parallel_for != nullptr &&
         opt_exec->max_workers > 1u && count >= 512u) {
-        uint32_t tcnt = opt_exec->max_workers;
+        uint32_t tcnt = static_cast<uint32_t>(opt_exec->max_workers);
         const uint32_t ccd_tcap = (pm.k <= 4096u) ? 8u : 16u;
         if (tcnt > ccd_tcap) tcnt = ccd_tcap;
         const size_t max_tasks = count / 256u;
@@ -1204,7 +1204,8 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
 
     if (k <= 16u) {
         // Regime A0 (Option A + M-04): Tiny K in [2 .. 16] (h = 32 4x4 GFNI pencil -> P_sing = 6.9e-9,
-        // tag_m = 21 -> m3_blk = 8, s = 26..38 -> n = 60..86 (eliminates unhit-bucket ker(Sc) at K=2!),
+        // tag_m = 21 -> m3_blk = 8, s = 26..38 -> n = 60..86.
+        // At K=2 some buckets can be unhit. Scatter rank is at most n - 1 = 59,
         // p = 20..24, 2-word Lehmer c0 = 9, P_tot <= 3.34e-7)
         p.h            = 32u;
         p.s            = (k <= 8u) ? (26u + 2u * (k - 2u)) : 38u;

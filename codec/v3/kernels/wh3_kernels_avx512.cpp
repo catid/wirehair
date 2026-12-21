@@ -96,7 +96,8 @@ WH3_AVX512_ALWAYS_INLINE void store_strip_u512(uint8_t* dst, __m512i v, size_t s
     }
 }
 
-WH3_AVX512_ALWAYS_INLINE __m512i load_rhs_512(const uint8_t* const* input_ptrs,
+template <typename Inputs>
+WH3_AVX512_ALWAYS_INLINE __m512i load_rhs_512(Inputs input_ptrs,
                             uint32_t pkt_count,
                             uint32_t row,
                             size_t off,
@@ -2121,9 +2122,9 @@ bool avx512_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 // 6. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
 // ============================================================================
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
-                                     const uint8_t* const* input_ptrs,
+                                     Inputs input_ptrs,
                                      size_t off, size_t strip_len,
                                      uint8_t* d_stripe, uint8_t* buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
@@ -2145,7 +2146,7 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         const uint32_t* WH3_RESTRICT const pre_offsets = plan.pre_offsets;
         const ColIdx* WH3_RESTRICT const pre_cols = plan.pre_cols;
 
-        auto run_fast_piv4 = [&](auto next4_fn) noexcept {
+        auto run_fast_piv4 = WH3_ZMM_CAP(auto next4_fn) noexcept {
             if (buckets_opt != nullptr) {
                 const uint8_t* WH3_RESTRICT tc_ptr = tag_coords_3;
                 uint32_t step = 0u;
@@ -2629,9 +2630,9 @@ inline void avx512_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     }
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
-                                const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
+                                Inputs input_ptrs, size_t off, size_t strip_len,
                                 uint8_t* d_stripe, uint8_t* w_buf,
                                 uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (strip_len > 64u || (strip_len & 7u) != 0u) {
@@ -2820,6 +2821,9 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 bool avx512_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->slot_inputs) {
+        return avx512_solve_strip_64_impl<uint16_t>(plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return avx512_solve_strip_64_impl<uint16_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 
@@ -3121,7 +3125,7 @@ const Wh3KernelTable kAvx512Table = {
     &avx512_emit_sparse_64_u32
 };
 
-const Wh3IsaTestHooks kAvx512TestHooks = {
+[[maybe_unused]] const Wh3IsaTestHooks kAvx512TestHooks = {
     "AVX512",
     static_cast<uint32_t>(WirehairV3Isa_AVX512),
     0u,
@@ -3213,9 +3217,11 @@ const Wh3KernelTable* get_wh3_kernels_avx512() noexcept {
     return &kAvx512Table;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept {
     return &kAvx512TestHooks;
 }
+#endif
 
 }  // namespace v3
 }  // namespace wirehair

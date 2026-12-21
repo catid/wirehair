@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License.
 //
-// Thin -fno-exceptions -fno-rtti C/POSIX helper compiled into wirehair_v3's
-// native shared library alongside codec/v3/ (exports all 24 WIREHAIR_3.0 symbols
-// plus aligned arena allocator, fork-safe GIL-free POSIX MT pool, and flat batch emitter).
+// Private POSIX support library for aligned arenas and the GIL-free thread pool.
+// The separately linked codec exports only the versioned C API.
 
 #include "wirehair/wirehair_v3.h"
 
@@ -204,7 +203,6 @@ WIREHAIR_V3_EXPORT void wh3_py_pool_exec(Wh3PyPool* pool, WirehairV3Exec* out_ex
     out_exec->parallel_for = &wh3_py_parallel_for;
     out_exec->exec_ctx     = pool;
     out_exec->max_workers  = pool->max_workers;
-    out_exec->reserved     = 0u;
 }
 
 WIREHAIR_V3_EXPORT void wh3_py_probe_exec(uint32_t max_workers, WirehairV3Exec* out_exec) {
@@ -217,7 +215,6 @@ WIREHAIR_V3_EXPORT void wh3_py_probe_exec(uint32_t max_workers, WirehairV3Exec* 
     out_exec->parallel_for = &wh3_py_parallel_for;
     out_exec->exec_ctx     = nullptr;
     out_exec->max_workers  = max_workers;
-    out_exec->reserved     = 0u;
 }
 
 WIREHAIR_V3_EXPORT void wh3_py_pool_destroy(Wh3PyPool* pool) {
@@ -230,6 +227,9 @@ WIREHAIR_V3_EXPORT void wh3_py_pool_destroy(Wh3PyPool* pool) {
         std::free(pool);
         return;
     }
+    // Wait for the last synchronous dispatch to leave its critical section.
+    pthread_mutex_lock(&pool->dispatch_mu);
+    pthread_mutex_unlock(&pool->dispatch_mu);
     pthread_mutex_lock(&pool->work_mu);
     pool->stop = true;
     pthread_cond_broadcast(&pool->cv_work);
@@ -244,42 +244,6 @@ WIREHAIR_V3_EXPORT void wh3_py_pool_destroy(Wh3PyPool* pool) {
     pthread_mutex_destroy(&pool->dispatch_mu);
     std::free(pool->threads);
     std::free(pool);
-}
-
-WIREHAIR_V3_EXPORT WirehairV3Result wh3_py_emit_repair_batch_flat(
-    const WirehairV3Encoder* encoder,
-    const uint32_t* repair_ids,
-    void* flat_out,
-    uint32_t count,
-    uint32_t stride_bytes)
-{
-    if (count == 0u) return WirehairV3_Success;
-    if (encoder == nullptr || repair_ids == nullptr || flat_out == nullptr) {
-        return WirehairV3_InvalidInput;
-    }
-    if (static_cast<size_t>(count) > static_cast<size_t>(-1) / sizeof(void*)) {
-        return WirehairV3_InvalidSize;
-    }
-    if (stride_bytes != 0u &&
-        static_cast<size_t>(count) > static_cast<size_t>(-1) / static_cast<size_t>(stride_bytes)) {
-        return WirehairV3_InvalidSize;
-    }
-    void* stack_ptrs[64];
-    void** ptrs = stack_ptrs;
-    if (count > 64u) {
-        ptrs = static_cast<void**>(std::malloc(static_cast<size_t>(count) * sizeof(void*)));
-        if (ptrs == nullptr) return WirehairV3_InvalidSize;
-    }
-    auto* base = static_cast<uint8_t*>(flat_out);
-    for (uint32_t i = 0u; i < count; ++i) {
-        ptrs[i] = base + static_cast<size_t>(i) * static_cast<size_t>(stride_bytes);
-    }
-    const WirehairV3Result rc = wirehair_v3_encoder_emit_repair_batch(
-        encoder, repair_ids, ptrs, count, stride_bytes);
-    if (ptrs != stack_ptrs) {
-        std::free(ptrs);
-    }
-    return rc;
 }
 
 }  // extern "C"

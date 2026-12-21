@@ -60,8 +60,7 @@ static void run_case_for_isa(WirehairV3IsaOverride isa, uint32_t K, uint32_t S, 
     REQ(wirehair_v3_descriptor_init(&desc, 0, msg_bytes, S, seed) == WirehairV3_Success);
 
     WirehairV3EncoderOptions eopts{};
-    eopts.struct_bytes = sizeof(eopts);
-    eopts.options_version = WIREHAIR_V3_API_VERSION;
+
     eopts.isa_override = isa;
 
     WirehairV3Requirements ereq{};
@@ -112,8 +111,7 @@ static void run_case_for_isa(WirehairV3IsaOverride isa, uint32_t K, uint32_t S, 
 
         std::vector<uint8_t> ext_buf(static_cast<size_t>(K) * S, 0x5Au);
         WirehairV3DecoderOptions dopts{};
-        dopts.struct_bytes = sizeof(dopts);
-        dopts.options_version = WIREHAIR_V3_API_VERSION;
+
         dopts.max_extra_repairs = std::max<uint32_t>(16u, n_drop + surplus + 4u);
         dopts.isa_override = isa;
         dopts.external_output_buf = ext_buf.data();
@@ -172,7 +170,7 @@ static void run_case_for_isa(WirehairV3IsaOverride isa, uint32_t K, uint32_t S, 
         const std::vector<uint8_t> ext_before = ext_buf;
         const WirehairV3Result dres = wirehair_v3_decoder_try_decode(dec);
         if (mode < 3) {
-            REQ(dres == WirehairV3_InvalidInput);
+            REQ(dres == WirehairV3_CorruptPayload);
             REQ(ext_buf == ext_before);
             if (hold_sys_slot) {
                 for (uint32_t b = 0; b < S; ++b) {
@@ -188,24 +186,16 @@ static void run_case_for_isa(WirehairV3IsaOverride isa, uint32_t K, uint32_t S, 
                 REQ(std::memcmp(auth, staged_expected[i].data(), staged_expected[i].size()) == 0);
             }
 
-            // Same-decoder recovery after rejection: release any held systematic slot, push the missing
-            // systematic packets onto the SAME decoder (testing intact rebuilt FSM hash/slot table!), and verify exact recovery!
-            if (hold_sys_slot) {
-                REQ(wirehair_v3_decoder_commit_slot(dec, held_slot, 0u, 0u) == WirehairV3_InvalidSize);
+            // A retry must return before compiling, even for a new ID.
+            // Poison the workspace prefix to catch even deterministic recompiles.
+            std::memset(d0->comp_ws, 0xA6, 64);
+            for (uint32_t retry = 0; retry < 128; ++retry) {
+                REQ(wirehair_v3_decoder_try_decode(dec) == WirehairV3_CorruptPayload);
+                REQ(wirehair_v3_decoder_push_packet(dec, K + 1024 + retry, src.data(), S) == WirehairV3_CorruptPayload);
             }
-            WirehairV3Result last_r = WirehairV3_NeedMore;
-            for (uint32_t mid : dropped_sys) {
-                const uint32_t mlen = pkt_len_of(mid);
-                last_r = wirehair_v3_decoder_push_packet(dec, mid, src.data() + static_cast<size_t>(mid) * S, mlen);
-            }
-            if (last_r == WirehairV3_NeedMore) {
-                last_r = wirehair_v3_decoder_try_decode(dec);
-            }
-            REQ(last_r == WirehairV3_Success);
-            std::vector<uint8_t> out(static_cast<size_t>(msg_bytes));
-            uint64_t rec_b = 0ULL;
-            REQ(wirehair_v3_decoder_recover(dec, out.data(), out.size(), &rec_b) == WirehairV3_Success);
-            REQ(rec_b == msg_bytes && out == src);
+            for (size_t i = 0; i < 64; ++i) REQ(d0->comp_ws[i] == 0xA6);
+            REQ(ext_before == ext_buf);
+            if (hold_sys_slot) REQ(wirehair_v3_decoder_abort_slot(dec, held_slot) == WirehairV3_Success);
         } else {
             REQ(dres == WirehairV3_Success);
             if (hold_sys_slot) {
@@ -245,8 +235,7 @@ static void run_pc32_surplus_check() {
     }
     for (int corrupt = 0; corrupt < 2; ++corrupt) {
         WirehairV3DecoderOptions dopts{};
-        dopts.struct_bytes = sizeof(dopts);
-        dopts.options_version = WIREHAIR_V3_API_VERSION;
+
         dopts.max_extra_repairs = 16u;
         WirehairV3Requirements dreq{};
         REQ(wirehair_v3_decoder_requirements(&desc, &dopts, &dreq) == WirehairV3_Success);
@@ -268,7 +257,7 @@ static void run_pc32_surplus_check() {
         }
         const WirehairV3Result dr = wirehair_v3_decoder_try_decode(dec);
         if (corrupt == 1) {
-            REQ(dr == WirehairV3_InvalidInput);
+            REQ(dr == WirehairV3_CorruptPayload);
         } else {
             REQ(dr == WirehairV3_Success);
             std::vector<uint8_t> out(static_cast<size_t>(msg_bytes));
@@ -278,7 +267,6 @@ static void run_pc32_surplus_check() {
         }
     }
 }
-
 
 static void two_worker_parallel_for(void*, uint32_t task_count, WirehairV3TaskFn task_fn, void* task_ctx) {
     if (task_count == 0u) return;
@@ -313,8 +301,7 @@ static void run_wide_grouped_2worker_surplus_check() {
     REQ(wirehair_v3_descriptor_init(&desc, 0, msg_bytes, S, 0x266A64u) == WirehairV3_Success);
 
     WirehairV3EncoderOptions eopts{};
-    eopts.struct_bytes = sizeof(eopts);
-    eopts.options_version = WIREHAIR_V3_API_VERSION;
+
     eopts.exec.parallel_for = &two_worker_parallel_for;
     eopts.exec.max_workers = 2u;
 
@@ -333,8 +320,7 @@ static void run_wide_grouped_2worker_surplus_check() {
 
     for (int corrupt = 0; corrupt < 2; ++corrupt) {
         WirehairV3DecoderOptions dopts{};
-        dopts.struct_bytes = sizeof(dopts);
-        dopts.options_version = WIREHAIR_V3_API_VERSION;
+
         dopts.max_extra_repairs = 16u;
         dopts.exec.parallel_for = &two_worker_parallel_for;
         dopts.exec.max_workers = 2u;
@@ -360,7 +346,7 @@ static void run_wide_grouped_2worker_surplus_check() {
         }
         const WirehairV3Result dr = wirehair_v3_decoder_try_decode(dec);
         if (corrupt == 1) {
-            REQ(dr == WirehairV3_InvalidInput);
+            REQ(dr == WirehairV3_CorruptPayload);
         } else {
             REQ(dr == WirehairV3_Success);
             std::vector<uint8_t> out(static_cast<size_t>(msg_bytes));

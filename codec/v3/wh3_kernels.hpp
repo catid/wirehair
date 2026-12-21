@@ -105,6 +105,31 @@ struct Wh3SupportRule {
     uint8_t  pad0;
 };
 
+// For memory-constrained Pc16 solves, retain two-byte physical slot
+// numbers instead of a full pointer per packet. The choice is made once
+// per strip so ordinary solves keep their direct pointer loads.
+struct Wh3SlotInputs {
+    const uint16_t* slots;
+    const uint8_t* output;
+    const uint8_t* extra;
+    const uint8_t* check;
+    uint32_t k;
+    uint32_t stride;
+
+    const uint8_t* operator[](size_t row) const noexcept {
+        const uint32_t s = slots[row];
+        if (s == UINT16_MAX) return check;
+        return s < k ? output + size_t(s) * stride : extra + size_t(s - k) * stride;
+    }
+};
+
+// Pass a single pointer through the strip kernels, just like the direct table.
+// Copying all six fields across every pivot call forces vector spills on GCC.
+struct Wh3InputView {
+    const Wh3SlotInputs* inputs;
+    const uint8_t* operator[](size_t row) const noexcept { return (*inputs)[row]; }
+};
+
 template <typename ColIdx>
 struct Wh3SparseStripPlanT {
     uint32_t n;
@@ -183,6 +208,7 @@ struct Wh3SparseStripPlanT {
     const uint8_t*  R_lut32;
     const uint8_t*  Y_lut32;
     const uint8_t*  pencil_lut32;
+    const Wh3SlotInputs* slot_inputs;
 
     constexpr bool has_piv4_tape() const noexcept {
         if constexpr (sizeof(ColIdx) == 4u) {
@@ -266,10 +292,10 @@ struct Wh3Piv4Cursor<uint32_t> {
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 static constexpr size_t kExpectedWh3StripPlanBytes =
-    (sizeof(void*) == 8u) ? 320u : (84u + 29u * sizeof(void*));
+    (sizeof(void*) == 8u) ? 328u : (84u + 30u * sizeof(void*));
 static_assert(sizeof(Wh3SparseStripPlanU16) == kExpectedWh3StripPlanBytes &&
               sizeof(Wh3SparseStripPlanU32) == kExpectedWh3StripPlanBytes,
-              "Wh3SparseStripPlanT must remain zero-bloat size (320 B on 64-bit, 200 B on 32-bit)");
+              "Wh3SparseStripPlanT must remain fixed size (328 B on 64-bit, 204 B on 32-bit)");
 static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3SparseStripPlanU32>,
               "Wh3SparseStripPlanT must remain trivial POD");
 

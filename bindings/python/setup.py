@@ -334,7 +334,6 @@ class WirehairV3BuildExt(build_ext):
             ("wh3_prf", v3_dir / "wh3_prf.cpp", core_defs),
             ("wh3_pencil_solver", v3_dir / "wh3_pencil_solver.cpp", core_defs),
             ("wh3_kernels_scalar", v3_dir / "kernels/wh3_kernels_scalar.cpp", core_defs),
-            ("wh3_py_helper", pkg_root / "native_src/wh3_py_helper.cpp", []),
         ]
         arm_gpr_only = (
             ["-mgeneral-regs-only"]
@@ -343,7 +342,7 @@ class WirehairV3BuildExt(build_ext):
         )
         for stem, src, extra_defs in core_sources:
             obj = obj_dir / f"{stem}.o"
-            core_extra = arm_gpr_only if stem != "wh3_py_helper" else []
+            core_extra = arm_gpr_only
             cmd = [cxx, *common_flags, *baseline_flags, *core_extra, *extra_defs, "-c", str(src), "-o", str(obj)]
             compile_jobs.append((cmd, obj))
 
@@ -364,13 +363,20 @@ class WirehairV3BuildExt(build_ext):
 
         link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(out_path), *[str(o) for o in objs]]
         if sys.platform.startswith("linux"):
-            link_cmd.append("-lpthread")
+            link_cmd.extend(["-lpthread", f"-Wl,--version-script={src_root / 'abi/wirehair.map'}"])
         subprocess.run(link_cmd, check=True)
 
 
 setup(
     ext_modules=[
         Extension("wirehair_v3._libwirehair_v3", sources=[]),
+        Extension("wirehair_v3._wh3_support",
+                  sources=["native_src/wh3_py_helper.cpp"],
+                  include_dirs=[str(find_wirehair_root() / "include")],
+                  define_macros=[("WIREHAIR_BUILDING", "1")],
+                  extra_compile_args=["-std=c++20", "-fno-exceptions", "-fno-rtti",
+                                      "-fno-lto", "-fvisibility=hidden"],
+                  extra_link_args=["-fno-lto", "-pthread"]),
         Extension(
             "wirehair_v3._slot_buffer",
             sources=["native_src/wh3_slot_buffer.c"],

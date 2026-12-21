@@ -29,6 +29,11 @@ set_target_properties(package_cpp_consumer PROPERTIES
 target_link_libraries(package_cpp_consumer PRIVATE wirehair::wirehair)
 add_test(NAME package_cpp_consumer COMMAND package_cpp_consumer)
 
+add_executable(package_cpp20_consumer ../Wh3CppConsumer.cpp)
+target_compile_features(package_cpp20_consumer PRIVATE cxx_std_20)
+target_link_libraries(package_cpp20_consumer PRIVATE wirehair::wirehair)
+add_test(NAME package_cpp20_consumer COMMAND package_cpp20_consumer)
+
 add_library(package_plugin MODULE plugin.c roundtrip.c)
 set_target_properties(package_plugin PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(package_plugin PRIVATE wirehair::wirehair)
@@ -39,7 +44,7 @@ add_test(NAME package_plugin_round_trip
     COMMAND package_plugin_host $<TARGET_FILE:package_plugin>)
 
 if(WIREHAIR_STRICT_WARNINGS)
-    foreach(target IN ITEMS package_c_consumer package_cpp_consumer
+    foreach(target IN ITEMS package_c_consumer package_cpp_consumer package_cpp20_consumer
             package_plugin package_plugin_host)
         if(MSVC)
             target_compile_options(${target} PRIVATE /W4 /WX)
@@ -53,7 +58,7 @@ endif()
 if(WIN32)
     get_target_property(wirehair_imported_type wirehair::wirehair TYPE)
     if(wirehair_imported_type STREQUAL "SHARED_LIBRARY")
-        foreach(host IN ITEMS package_c_consumer package_cpp_consumer package_plugin_host)
+        foreach(host IN ITEMS package_c_consumer package_cpp_consumer package_cpp20_consumer package_plugin_host)
             add_custom_command(TARGET ${host} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_FILE:wirehair::wirehair>

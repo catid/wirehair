@@ -4,7 +4,6 @@
 // Thin -fno-exceptions -fno-rtti C/POSIX bridge for Wirehair V3 Go cgo bindings:
 //   - 64-byte aligned arena allocator (keeps arenas off Go heap for strict cgocheck=2 compliance)
 //   - Lock-protected synchronous POSIX pthread pool implementing WirehairV3Exec
-//   - Flat-buffer batch repair trampoline (avoids Go-pointer-in-Go-memory cgo violations)
 
 #include "wh3_go_bridge.h"
 
@@ -122,10 +121,6 @@ void wh3_go_aligned_free(void* ptr) {
     std::free(ptr);
 }
 
-void* wh3_go_malloc(size_t size) {
-    if (size == 0u) return nullptr;
-    return std::malloc(size);
-}
 
 int wh3_go_arena_contains_range(const void* arena, size_t arena_bytes, uintptr_t lo, uintptr_t hi) {
     if (arena == nullptr || lo >= hi) return 0;
@@ -218,7 +213,6 @@ WirehairV3Exec wh3_go_pool_exec(Wh3GoPool* pool) {
     ex.parallel_for = &wh3_go_parallel_for;
     ex.exec_ctx     = pool;
     ex.max_workers  = pool->max_workers;
-    ex.reserved     = 0u;
     return ex;
 }
 
@@ -231,7 +225,6 @@ WirehairV3Exec wh3_go_probe_exec(uint32_t max_workers) {
     ex.parallel_for = &wh3_go_parallel_for;
     ex.exec_ctx     = nullptr;
     ex.max_workers  = max_workers;
-    ex.reserved     = 0u;
     return ex;
 }
 
@@ -242,6 +235,9 @@ void wh3_go_pool_destroy(Wh3GoPool* pool) {
         std::free(pool);
         return;
     }
+    // Wait for the last synchronous dispatch to leave its critical section.
+    pthread_mutex_lock(&pool->dispatch_mu);
+    pthread_mutex_unlock(&pool->dispatch_mu);
     pthread_mutex_lock(&pool->work_mu);
     pool->stop = true;
     pthread_cond_broadcast(&pool->cv_work);
@@ -256,35 +252,6 @@ void wh3_go_pool_destroy(Wh3GoPool* pool) {
     pthread_mutex_destroy(&pool->dispatch_mu);
     std::free(pool->threads);
     std::free(pool);
-}
-
-WirehairV3Result wh3_go_emit_repair_batch_flat(
-    const WirehairV3Encoder* encoder,
-    const uint32_t* repair_ids,
-    void* flat_out,
-    uint32_t count,
-    uint32_t stride_bytes)
-{
-    if (count == 0u) return WirehairV3_Success;
-    if (encoder == nullptr || repair_ids == nullptr || flat_out == nullptr) {
-        return WirehairV3_InvalidInput;
-    }
-    void* stack_ptrs[64];
-    void** ptrs = stack_ptrs;
-    if (count > 64u) {
-        ptrs = static_cast<void**>(std::malloc(static_cast<size_t>(count) * sizeof(void*)));
-        if (ptrs == nullptr) return WirehairV3_InvalidSize;
-    }
-    auto* base = static_cast<uint8_t*>(flat_out);
-    for (uint32_t i = 0u; i < count; ++i) {
-        ptrs[i] = base + static_cast<size_t>(i) * static_cast<size_t>(stride_bytes);
-    }
-    const WirehairV3Result rc = wirehair_v3_encoder_emit_repair_batch(
-        encoder, repair_ids, ptrs, count, stride_bytes);
-    if (ptrs != stack_ptrs) {
-        std::free(ptrs);
-    }
-    return rc;
 }
 
 }  // extern "C"

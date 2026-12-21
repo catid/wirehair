@@ -406,6 +406,18 @@ if(BUILD_TESTS)
         set(_wh3_tsan ON)
     endif()
 
+    add_executable(wh3_cpp_consumer test/Wh3CppConsumer.cpp)
+    target_compile_features(wh3_cpp_consumer PRIVATE cxx_std_20)
+    wirehair_apply_driver_options(wh3_cpp_consumer)
+    if(MSVC)
+        target_compile_options(wh3_cpp_consumer PRIVATE /GR- /EHs-c- /GL-)
+    else()
+        target_compile_options(wh3_cpp_consumer PRIVATE -fno-exceptions -fno-rtti -fno-lto)
+    endif()
+    target_link_libraries(wh3_cpp_consumer PRIVATE wirehair)
+    add_test(NAME wh3_cpp_consumer COMMAND wh3_cpp_consumer)
+    set_tests_properties(wh3_cpp_consumer PROPERTIES LABELS "v3;cpp20;abi" TIMEOUT 60)
+
     add_executable(wh3_c_consumer test/Wh3CConsumer.c)
     set_target_properties(wh3_c_consumer PROPERTIES
         LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

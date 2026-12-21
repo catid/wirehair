@@ -22,7 +22,11 @@
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
+#endif
 #include <cstring>
 
 #if defined(_MSC_VER)
@@ -358,7 +362,8 @@ WH3_NEON_ALWAYS_INLINE void store_strip_len(uint8_t* dst, Strip64 v, size_t stri
     store_128_partial(dst, v.v3, strip_len, 48u);
 }
 
-WH3_NEON_ALWAYS_INLINE Strip64 load_rhs_64(const uint8_t* const* input_ptrs,
+template <typename Inputs>
+WH3_NEON_ALWAYS_INLINE Strip64 load_rhs_64(Inputs input_ptrs,
                                            uint32_t pkt_count,
                                            uint32_t row,
                                            size_t off,
@@ -2240,8 +2245,8 @@ bool neon_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 
 // The pivot tape gathers input packets in peel order. Stay within the
 // current run: the next O entry may be a precode row with no input slot.
-template <typename ColIdx>
-WH3_NEON_ALWAYS_INLINE void neon_prefetch_input(const uint8_t* const* input_ptrs,
+template <typename ColIdx, typename Inputs>
+WH3_NEON_ALWAYS_INLINE void neon_prefetch_input(Inputs input_ptrs,
                                                 const ColIdx* order, uint32_t step,
                                                 uint32_t end_step, size_t off) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -2255,9 +2260,9 @@ WH3_NEON_ALWAYS_INLINE void neon_prefetch_input(const uint8_t* const* input_ptrs
 #endif
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
-                            const uint8_t* const* WH3_RESTRICT input_ptrs,
+                            Inputs input_ptrs,
                             size_t off, size_t strip_len,
                             uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
@@ -2585,9 +2590,9 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     }
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
-                              const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
+                              Inputs input_ptrs, size_t off, size_t strip_len,
                               uint8_t* d_stripe, uint8_t* w_buf,
                               uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (strip_len > 64u || (strip_len & 7u) != 0u) return false;
@@ -2736,6 +2741,9 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 bool neon_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                              size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                              uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->slot_inputs) {
+        return neon_solve_strip_64_impl<uint16_t>(plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return neon_solve_strip_64_impl<uint16_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 
@@ -2892,7 +2900,10 @@ void neon_emit_sparse_64_u32(const uint8_t* d_stripe, const uint32_t* emit_cols,
 }
 
 const Wh3KernelTable kNeonTable = {
-#if defined(WH3_NEON_PMULL_TU)
+#if defined(WH3_NEON_SHA3_TU)
+    "NEON_SHA3",
+    static_cast<uint32_t>(WirehairV3Isa_NEON_SHA3),
+#elif defined(WH3_NEON_PMULL_TU)
     "NEON_PMULL",
     static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL),
 #else
@@ -2919,8 +2930,11 @@ const Wh3KernelTable kNeonTable = {
     &neon_emit_sparse_64_u32
 };
 
-const Wh3IsaTestHooks kNeonTestHooks = {
-#if defined(WH3_NEON_PMULL_TU)
+[[maybe_unused]] const Wh3IsaTestHooks kNeonTestHooks = {
+#if defined(WH3_NEON_SHA3_TU)
+    "NEON_SHA3",
+    static_cast<uint32_t>(WirehairV3Isa_NEON_SHA3),
+#elif defined(WH3_NEON_PMULL_TU)
     "NEON_PMULL",
     static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL),
 #else
@@ -2946,9 +2960,11 @@ const Wh3KernelTable* get_wh3_kernels_neon_sha3() noexcept {
     return &kNeonTable;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_sha3() noexcept {
     return &kNeonTestHooks;
 }
+#endif
 #elif defined(WH3_NEON_PMULL_TU)
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs,
                                   const uint8_t* const* src_ptrs,
@@ -3009,9 +3025,11 @@ const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept {
     return &kNeonTable;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept {
     return &kNeonTestHooks;
 }
+#endif
 #else
 void wh3_emit_direct_w_neon(const uint64_t* w_coeffs,
                             const uint8_t* const* src_ptrs,
@@ -3095,9 +3113,11 @@ const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
     return &kNeonTable;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
     return &kNeonTestHooks;
 }
+#endif
 #endif
 
 }  // namespace v3
@@ -3117,9 +3137,11 @@ const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept {
     return get_wh3_kernels_scalar();
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept {
     return get_wh3_test_hooks_scalar();
 }
+#endif
 #else
 void wh3_emit_direct_w_neon(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
@@ -3129,9 +3151,11 @@ const Wh3KernelTable* get_wh3_kernels_neon() noexcept {
     return get_wh3_kernels_scalar();
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
     return get_wh3_test_hooks_scalar();
 }
+#endif
 #endif
 
 }  // namespace v3

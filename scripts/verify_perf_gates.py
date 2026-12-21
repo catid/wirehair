@@ -527,6 +527,9 @@ def check_csv_gates(
                     max(r.v1_dec, r.v2_dec),
                 )
 
+    # An ISA sweep can have L50 rows without WH1/WH2 measurements.
+    # Only an all-zero tuple denotes unsupported loss. Partial data still fails.
+    isa_sweep = len({r.isa for r in rows}) > 1
     checked_incumbent = 0
     checked_pc_floor = 0
     checked_mt = 0
@@ -556,7 +559,9 @@ def check_csv_gates(
 
         # 1b. Incumbent Supremacy Gate (K <= 60,000, loss in {10, 50, 99}, S in {1408, 65536})
         if r.K <= 60000 and r.loss_pct in (10, 50, 99) and r.S in (1408, 65536):
-            if not r.has_incumbent_cols:
+            unsupported_l50 = (isa_sweep and r.loss_pct == 50 and r.threads == 1 and
+                               r.v1_enc == r.v1_dec == r.v2_enc == r.v2_dec == 0.0)
+            if not r.has_incumbent_cols or unsupported_l50:
                 # Pure-V3 CSV: enforce frozen historical 1T max(WH1, WH2) floors on AVX512_GFNI (1T & MT).
                 if r.isa == "AVX512_GFNI":
                     frozen_inc = FROZEN_HISTORICAL_INCUMBENT_FLOORS_1T.get((r.K, r.S, r.loss_pct))
@@ -987,6 +992,25 @@ def check_source_invariants(
     if not v3_dir.is_dir():
         return [f"Missing codec/v3 directory under {repo_root}"], notes
 
+    if require_bench_floor_sync:
+        if __package__:
+            from .audit_isa import FROZEN_WIREHAIR_3_0_EXPORTS
+        else:
+            from audit_isa import FROZEN_WIREHAIR_3_0_EXPORTS
+
+        header = repo_root / "include" / "wirehair" / "wirehair_v3.h"
+        if not header.is_file():
+            errors.append(f"Missing V3 C API header: {header}")
+        else:
+            api = strip_cpp20_for_audit(header.read_text(encoding="utf-8"))
+            declared = set(re.findall(r"\bwirehair_v3_\w+(?=\s*\()", api))
+            drift = declared ^ FROZEN_WIREHAIR_3_0_EXPORTS
+            if drift:
+                errors.append(f"WIREHAIR_3.0 declaration drift: {sorted(drift)}")
+            if re.search(r"\b(WirehairV3SourcePolicy|WirehairV3_ReservedNonzero|"
+                         r"struct_bytes|options_version|external_ptr_pad|reserved)\b", api):
+                errors.append("Retired V3 options or status in public header")
+
     all_files = sorted(
         p for p in v3_dir.rglob("*")
         if p.is_file() and p.suffix in (".h", ".hpp", ".cpp", ".cc", ".inc")
@@ -1347,8 +1371,19 @@ def run_selftest() -> int:
         _, _, perrs = load_and_parse_csv(txt)
         expect(any(needle in e for e in perrs), f"{name}: expected '{needle}' in {perrs}")
 
+    # A secondary-ISA sweep may encode unsupported L50 as four zeros.
+    # The primary ISA must still beat its frozen floor, and partial data fails.
+    probe = _row_line(64, 1408, 50, 1, 4.5, 5.0, 4.0, 3.8, 0, 0, 0, 0)
+    sweep = hdr + probe.replace("AVX512_GFNI", "AVX2")
+    sweep_rows, sweep_map, sweep_errs = load_and_parse_csv(sweep + probe)
+    sweep_gerrs, _ = check_csv_gates(sweep_rows, sweep_map)
+    expect(not sweep_errs and not sweep_gerrs, f"L50 sentinel rejected: {sweep_errs + sweep_gerrs}")
+
     # 4. Gate-logic negative fixtures (EVERY Pass #1 + Pass #2 rule!)
     gate_bad = [
+        ("sweep_frozen_floor", sweep + _row_line(64, 1408, 50, 1, 4.5, 2.0, 4.0, 3.8, 0, 0, 0, 0), "INCUMBENT WARM ENC REGRESSION"),
+        ("sweep_partial", sweep + _row_line(64, 1408, 50, 1, 4.5, 5.0, 4.0, 3.8, 1, 0, 0, 0), "incomplete/missing WH1/WH2"),
+        ("sweep_nonzero", sweep + _row_line(64, 1408, 50, 1, 4.5, 5.0, 4.0, 3.8, 6, 1, 1, 1), "INCUMBENT WARM ENC REGRESSION"),
         # P2A-P0-02: restored 3.60 GB/s hard floors (3.59 > 3.57768 Serval 90% at 4096 L50!)
         ("hard_floor_1024_l99_360", hdr + _row_line(1024, 1408, 99, 1, 4.5, 4.8, 3.59, 3.40, 1.6, 1.4, 2.1, 1.1), "HARD DEC FLOOR REGRESSION"),
         ("hard_floor_4096_l50_360", hdr + _row_line(4096, 1408, 50, 1, 4.5, 4.8, 3.59, 3.40, 1.6, 1.4, 2.1, 1.1), "HARD DEC FLOOR REGRESSION"),

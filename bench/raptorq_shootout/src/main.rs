@@ -519,11 +519,7 @@ fn sweep_overhead_wh3(k: u32, loss_pct: u32, quick: bool) -> OverheadStats {
         k,
     );
 
-    let eopts = WirehairV3EncoderOptions {
-        source_policy: WirehairV3Source_BorrowedImmutable,
-        isa_override: WirehairV3Isa_Auto,
-        ..Default::default()
-    };
+    let eopts = WirehairV3EncoderOptions::default();
     let mut ereq = WirehairV3Requirements::default();
     wh3_check(
         unsafe { wirehair_v3_encoder_requirements(&desc, &eopts, &mut ereq) },
@@ -916,27 +912,21 @@ fn emit_wh3_chunked(
     count: u32,
     s: u32,
     batch_buf: &mut AlignedBuf,
-    batch_ids: &mut [u32],
-    batch_ptrs: &mut [*mut c_void],
 ) {
     let mut done = 0u32;
     while done < count {
         let chunk = (count - done).min(BATCH_CAP);
-        for i in 0..(chunk as usize) {
-            batch_ids[i] = k + start_offset + done + (i as u32);
-            batch_ptrs[i] = unsafe { batch_buf.ptr.add(i * (s as usize)) as *mut c_void };
-        }
         wh3_check(
             unsafe {
-                wirehair_v3_encoder_emit_repair_batch(
+                wirehair_v3_encoder_emit_range(
                     enc,
-                    batch_ids.as_ptr(),
-                    batch_ptrs.as_ptr(),
+                    k + start_offset + done,
                     chunk,
-                    s,
+                    batch_buf.ptr.cast(),
+                    s as usize,
                 )
             },
-            "emit_repair_batch",
+            "emit_range",
             k,
         );
         done += chunk;
@@ -987,11 +977,7 @@ fn bench_wirehair_v3(
         k,
     );
 
-    let eopts = WirehairV3EncoderOptions {
-        source_policy: WirehairV3Source_BorrowedImmutable,
-        isa_override: WirehairV3Isa_Auto,
-        ..Default::default()
-    };
+    let eopts = WirehairV3EncoderOptions::default();
     let mut ereq = WirehairV3Requirements::default();
     wh3_check(
         unsafe { wirehair_v3_encoder_requirements(&desc, &eopts, &mut ereq) },
@@ -1082,11 +1068,9 @@ fn bench_wirehair_v3(
         }
 
         let mut batch_buf = AlignedBuf::new_zeroed((BATCH_CAP as usize) * (s as usize));
-        let mut batch_ids = vec![0u32; BATCH_CAP as usize];
-        let mut batch_ptrs = vec![ptr::null_mut::<c_void>(); BATCH_CAP as usize];
         let mut total_hot_allocs = 0u64;
 
-        // 1. Full End-to-End Cold Encode: fresh encoder_init + emit_repair_batch(n_rep_emit)
+        // 1. Full End-to-End Cold Encode: fresh encoder_init + emit_range(n_rep_emit)
         let (cold_sec, cold_reps) = time_adaptive(target_reps, phase_budget, true, |it| {
             let poison = (0xC1u32 ^ (it as u32)) as u8;
             unsafe {
@@ -1116,8 +1100,6 @@ fn bench_wirehair_v3(
                 n_rep_emit,
                 s,
                 &mut batch_buf,
-                &mut batch_ids,
-                &mut batch_ptrs,
             );
             let dt = t0.elapsed().as_secs_f64();
             let (_, allocs) = guard.finish();
@@ -1146,8 +1128,6 @@ fn bench_wirehair_v3(
                 emit_cnt,
                 s,
                 &mut batch_buf,
-                &mut batch_ids,
-                &mut batch_ptrs,
             );
             let dt = t0.elapsed().as_secs_f64();
             let (_, allocs) = guard.finish();

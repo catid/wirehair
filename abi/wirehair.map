@@ -1,8 +1,10 @@
 WIREHAIR_3.0 {
     global:
         wirehair_v3_active_isa_name;
+        wirehair_v3_decoder_abort_slot;
         wirehair_v3_decoder_commit_slot;
         wirehair_v3_decoder_init;
+        wirehair_v3_decoder_message_view;
         wirehair_v3_decoder_push_packet;
         wirehair_v3_decoder_recover;
         wirehair_v3_decoder_recover_block;
@@ -12,15 +14,15 @@ WIREHAIR_3.0 {
         wirehair_v3_descriptor_init;
         wirehair_v3_descriptor_serialize;
         wirehair_v3_descriptor_validate;
-        wirehair_v3_encoder_detach_input;
         wirehair_v3_encoder_emit_packet;
+        wirehair_v3_encoder_emit_range;
         wirehair_v3_encoder_emit_repair;
-        wirehair_v3_encoder_emit_repair_batch;
-        wirehair_v3_encoder_encode_block;
+        wirehair_v3_encoder_emit_repairs;
         wirehair_v3_encoder_init;
         wirehair_v3_encoder_init_with_plan;
         wirehair_v3_encoder_requirements;
         wirehair_v3_encoder_requirements_with_plan;
+        wirehair_v3_external_output_bytes;
         wirehair_v3_plan_init;
         wirehair_v3_plan_requirements;
         wirehair_v3_result_string;

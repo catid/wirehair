@@ -135,12 +135,12 @@ func roundtripCase(t *testing.T, k, blockBytes, finalBytes, dropEvery, workers u
 	}
 
 	if useExternal {
-		view, err := dec.ExternalOutputView()
+		view, err := dec.MessageView()
 		if err != nil {
-			t.Fatalf("ExternalOutputView: %v", err)
+			t.Fatalf("MessageView: %v", err)
 		}
 		if !bytes.Equal(view, msg) {
-			t.Fatalf("ExternalOutputView mismatch for K=%d S=%d", k, blockBytes)
+			t.Fatalf("MessageView mismatch for K=%d S=%d", k, blockBytes)
 		}
 	}
 
@@ -216,73 +216,83 @@ func TestRoundtripMultithreaded(t *testing.T) {
 	roundtripCase(t, 4096, 4096, 2049, 5, 4, true)
 }
 
-func TestBorrowedEncodeDetachAndBatchEmit(t *testing.T) {
-	const k = uint32(64)
-	const blockBytes = uint32(512)
-	msg := makePayload(int(k*blockBytes), 999)
-	desc, err := NewDescriptor(uint64(len(msg)), blockBytes, 7)
+func TestBoundPoolAndStrides(t *testing.T) {
+	pool, err := NewThreadPool(4)
 	if err != nil {
-		t.Fatalf("NewDescriptor: %v", err)
+		t.Fatal(err)
 	}
-
-	enc, err := NewEncoder(desc, msg, EncoderOptions{UseBorrowedImmutable: true})
+	src := makePayload(16*64-3, 3)
+	d, err := NewDescriptor(uint64(len(src)), 64, 3)
 	if err != nil {
-		t.Fatalf("NewEncoder(BorrowedImmutable): %v", err)
+		t.Fatal(err)
 	}
-	defer enc.Close()
-
-	if err := enc.EncodeBlock(); err != nil {
-		t.Fatalf("EncodeBlock on BorrowedImmutable: %v", err)
-	}
-	repBefore, err := enc.EmitRepair(k + 3)
+	enc, err := NewEncoder(d, src, EncoderOptions{Pool: pool})
 	if err != nil {
-		t.Fatalf("EmitRepair before detach: %v", err)
+		t.Fatal(err)
 	}
-
-	if err := enc.DetachInput(); err != nil {
-		t.Fatalf("DetachInput: %v", err)
-	}
-	if err := enc.EncodeBlock(); err != ErrNotReady {
-		t.Fatalf("expected ErrNotReady after DetachInput, got %v", err)
-	}
-	repAfter, err := enc.EmitRepair(k + 3)
+	dec, err := NewDecoder(d, DecoderOptions{Pool: pool, UseExternalOutput: true})
 	if err != nil {
-		t.Fatalf("EmitRepair after detach: %v", err)
+		t.Fatal(err)
 	}
-	if !bytes.Equal(repBefore, repAfter) {
-		t.Fatal("repair mismatch across detach")
+	pool.Close()
+	ids := []uint32{16, 17, 18}
+	dst := make([]byte, 3*68)
+	cmp := make([]byte, len(dst))
+	if err := enc.EmitRange(16, 3, dst, 68); err != nil {
+		t.Fatal(err)
 	}
-
-	ids := make([]uint32, 16)
-	for i := range ids {
-		ids[i] = k + uint32(i)
+	if err := enc.EmitRepairs(ids, cmp, 68); err != nil || !bytes.Equal(cmp, dst) {
+		t.Fatal(err)
 	}
-	batch, err := enc.EmitRepairBatch(ids)
-	if err != nil {
-		t.Fatalf("EmitRepairBatch: %v", err)
+	if allocs := testing.AllocsPerRun(50, func() { _ = enc.EmitRepairs(ids, cmp, 68); _ = enc.EmitRange(16, 3, dst, 68) }); allocs != 0 {
+		t.Fatal(allocs)
 	}
-	for i, rid := range ids {
-		single, err := enc.EmitRepair(rid)
+	for i := uint32(0); i < 16; i++ {
+		p, err := enc.EmitPacket(i)
 		if err != nil {
-			t.Fatalf("EmitRepair(%d): %v", rid, err)
+			t.Fatal(err)
 		}
-		if !bytes.Equal(batch[i], single) {
-			t.Fatalf("batch[%d] mismatch", i)
+		if _, err := dec.PushPacket(i, p); err != nil {
+			t.Fatal(err)
 		}
 	}
+	view, err := dec.MessageView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.Close()
+	dec.Close()
+	runtime.GC()
+	if !bytes.Equal(src, view) {
+		t.Fatal("view lost after close")
+	}
+	if enc.EmitRepairs(nil, nil, 0) != ErrInvalidInput || enc.EmitRange(16, 0, nil, 0) != ErrInvalidInput {
+		t.Fatal("closed encoder accepted empty batch")
+	}
+}
 
-	// OwnedCopy parity check.
-	oc, err := NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourceOwnedCopy})
-	if err != nil {
-		t.Fatalf("NewEncoder(OwnedCopy): %v", err)
-	}
-	defer oc.Close()
-	repOC, err := oc.EmitRepair(k + 3)
-	if err != nil {
-		t.Fatalf("OwnedCopy EmitRepair: %v", err)
-	}
-	if !bytes.Equal(repOC, repAfter) {
-		t.Fatal("OwnedCopy parity mismatch")
+func TestSlotSettlementRace(t *testing.T) {
+	d, _ := NewDescriptor(1024, 64, 3)
+	for i := 0; i < 64; i++ {
+		dec, err := NewDecoder(d, DecoderOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := dec.ReserveSlot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		copySlot := *s
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() { defer wg.Done(); _ = s.Payload() }()
+		go func() { defer wg.Done(); _ = s.Abort() }()
+		go func() { defer wg.Done(); _, _ = copySlot.Commit(0, 64) }()
+		go func() { defer wg.Done(); dec.Close() }()
+		wg.Wait()
+		if s.Payload() != nil || copySlot.Abort() != ErrInvalidInput {
+			t.Fatal("slot usable after close")
+		}
 	}
 }
 
@@ -318,10 +328,10 @@ func TestZeroCopyReserveCommitAndConcurrentEmit(t *testing.T) {
 		if len(slot.Payload()) != int(blockBytes) {
 			t.Fatalf("unexpected slot payload len %d", len(slot.Payload()))
 		}
-		slot.Release()
+		slot.Abort()
 	}
 
-	// Concurrent EmitRepairBatch across goroutines + scalar parity.
+	// Concurrent EmitRepairs across goroutines + scalar parity.
 	encScalar, err := NewEncoder(desc, msg, EncoderOptions{ISAOverride: ISAScalar})
 	if err != nil {
 		t.Fatalf("scalar encoder: %v", err)
@@ -331,9 +341,10 @@ func TestZeroCopyReserveCommitAndConcurrentEmit(t *testing.T) {
 	for i := range ids {
 		ids[i] = k + uint32(i)
 	}
-	wantBatch, err := encScalar.EmitRepairBatch(ids)
+	wantBatch := make([]byte, len(ids)*int(blockBytes))
+	err = encScalar.EmitRepairs(ids, wantBatch, 0)
 	if err != nil {
-		t.Fatalf("scalar EmitRepairBatch: %v", err)
+		t.Fatalf("scalar EmitRepairs: %v", err)
 	}
 
 	var wg sync.WaitGroup
@@ -342,16 +353,14 @@ func TestZeroCopyReserveCommitAndConcurrentEmit(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			gotBatch, err := enc.EmitRepairBatch(ids)
+			gotBatch := make([]byte, len(wantBatch))
+			err := enc.EmitRepairs(ids, gotBatch, 0)
 			if err != nil {
 				errCh <- err
 				return
 			}
-			for i := range wantBatch {
-				if !bytes.Equal(gotBatch[i], wantBatch[i]) {
-					errCh <- ErrInvalidInput
-					return
-				}
+			if !bytes.Equal(gotBatch, wantBatch) {
+				errCh <- ErrInvalidInput
 			}
 		}()
 	}
@@ -369,7 +378,7 @@ func TestZeroCopyReserveCommitAndConcurrentEmit(t *testing.T) {
 		}
 		n, err := enc.EmitPacketInto(pid, slot.Payload())
 		if err != nil {
-			slot.Release()
+			slot.Abort()
 			t.Fatalf("EmitPacketInto(%d): %v", pid, err)
 		}
 		done, err := slot.Commit(pid, n)
@@ -521,12 +530,11 @@ func TestLifecycleCloseAndConcurrentSafety(t *testing.T) {
 	if _, err := slot.Commit(0, 256); err != ErrInvalidInput {
 		t.Fatalf("expected ErrInvalidInput committing slot after Decoder.Close, got %v", err)
 	}
-	slot.Release()
+	slot.Abort()
 	if _, err := dec.PushPacket(0, make([]byte, 256)); err != ErrInvalidInput {
 		t.Fatalf("expected ErrInvalidInput after Decoder.Close, got %v", err)
 	}
 }
-
 
 func TestEncoderPlanDirectWAndEarlyPlanCloseSafety(t *testing.T) {
 	for _, k := range []uint32{2, 16, 32, 64} {
@@ -549,7 +557,7 @@ func TestEncoderPlanDirectWAndEarlyPlanCloseSafety(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewEncoder: %v", err)
 			}
-			planEnc, err := plan.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourceOwnedCopy})
+			planEnc, err := plan.NewEncoder(desc, msg, EncoderOptions{})
 			if err != nil {
 				t.Fatalf("plan.NewEncoder: %v", err)
 			}
@@ -635,21 +643,21 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 			}
 			planValCopy := *plan
 
-			encStand, err := NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourcePreparedFast})
+			encStand, err := NewEncoder(desc, msg, EncoderOptions{})
 			if err != nil {
 				t.Fatalf("NewEncoder standalone: %v", err)
 			}
-			encPlanPrep, err := planValCopy.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourcePreparedFast, ISAOverride: ISAAuto})
+			encPlanPrep, err := planValCopy.NewEncoder(desc, msg, EncoderOptions{ISAOverride: ISAAuto})
 			if err != nil {
-				t.Fatalf("planValCopy.NewEncoder PreparedFast: %v", err)
+				t.Fatalf("planValCopy.NewEncoder Auto: %v", err)
 			}
-			encPlanOwn, err := plan.NewEncoder(desc, msg, EncoderOptions{SourcePolicy: SourceOwnedCopy, ISAOverride: ISAAuto})
+			encPlanOwn, err := plan.NewEncoder(desc, msg, EncoderOptions{ISAOverride: ISAScalar})
 			if err != nil {
-				t.Fatalf("plan.NewEncoder OwnedCopy: %v", err)
+				t.Fatalf("plan.NewEncoder Scalar: %v", err)
 			}
-			encPlanBor, err := plan.NewEncoder(desc, msg, EncoderOptions{UseBorrowedImmutable: true, ISAOverride: ISAAuto})
+			encPlanMT, err := plan.NewEncoder(desc, msg, EncoderOptions{Workers: 4})
 			if err != nil {
-				t.Fatalf("plan.NewEncoder Borrowed: %v", err)
+				t.Fatalf("plan.NewEncoder MT: %v", err)
 			}
 
 			if err := planValCopy.Close(); err != nil {
@@ -657,13 +665,6 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 			}
 			if err := plan.Close(); err != nil {
 				t.Fatalf("plan.Close: %v", err)
-			}
-
-			if err := encPlanBor.DetachInput(); err != nil {
-				t.Fatalf("DetachInput: %v", err)
-			}
-			if err := encPlanBor.DetachInput(); err != nil {
-				t.Fatalf("repeat DetachInput: %v", err)
 			}
 
 			for i := range msg {
@@ -674,7 +675,7 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 				"standalone": encStand,
 				"planPrep":   encPlanPrep,
 				"planOwn":    encPlanOwn,
-				"planBor":    encPlanBor,
+				"planMT":     encPlanMT,
 			} {
 				if e.arenaContainsGoRange(lo, hi) {
 					t.Fatalf("%s encoder C arena still retains Go slice pointer in [%#x, %#x)!", name, lo, hi)
@@ -689,7 +690,7 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 				for name, e := range map[string]*Encoder{
 					"planPrep": encPlanPrep,
 					"planOwn":  encPlanOwn,
-					"planBor":  encPlanBor,
+					"planMT":   encPlanMT,
 				} {
 					got, err := e.EmitPacket(pid)
 					if err != nil || !bytes.Equal(got, want) {
@@ -701,7 +702,49 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 			_ = encStand.Close()
 			_ = encPlanPrep.Close()
 			_ = encPlanOwn.Close()
-			_ = encPlanBor.Close()
+			_ = encPlanMT.Close()
 		}
+	}
+}
+
+func TestBindingEdges(t *testing.T) {
+	bad, _ := NewDescriptor(1024, 64, 5451127)
+	if _, err := NewEncoder(bad, make([]byte, 1024), EncoderOptions{}); err != ErrBadSeed {
+		t.Fatal(err)
+	}
+	if _, err := NewPlan(16, 5451127, PlanOptions{}); err != ErrBadSeed {
+		t.Fatal(err)
+	}
+	d, _ := NewDescriptor(1024, 64, 3)
+	dec, err := NewDecoder(d, DecoderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	if _, err = dec.PushPacket(0, nil); err != ErrInvalidSize {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 63, 65} {
+		s, err := dec.ReserveSlot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Commit(0, n); err != ErrInvalidSize || s.Payload() != nil {
+			t.Fatal(err)
+		}
+	}
+	enc, err := NewEncoder(d, make([]byte, 1024), EncoderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	if _, err = enc.EmitPacketInto(0, nil); err != ErrBufferTooSmall {
+		t.Fatal(err)
+	}
+	if enc.EmitRange(0, 0, nil, 0) != ErrInvalidInput {
+		t.Fatal("invalid first repair ID")
+	}
+	if enc.EmitRange(16, 3, nil, int(^uint(0)>>1)) != ErrInvalidSize {
+		t.Fatal("stride overflow")
 	}
 }
