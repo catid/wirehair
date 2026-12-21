@@ -30,7 +30,6 @@ import (
 )
 
 const (
-	APIVersion      uint32 = C.WIREHAIR_V3_API_VERSION
 	EncodingVersion uint32 = C.WIREHAIR_V3_ENCODING_VERSION
 	DescriptorBytes int    = C.WIREHAIR_V3_DESCRIPTOR_BYTES
 	ArenaAlignment  uint32 = C.WIREHAIR_V3_ARENA_ALIGNMENT
@@ -39,8 +38,7 @@ const (
 	MinBlocks       uint32 = C.WIREHAIR_V3_MIN_BLOCKS
 	MaxBlocks       uint32 = C.WIREHAIR_V3_MAX_BLOCKS
 	MaxWorkers      uint32 = C.WIREHAIR_V3_MAX_WORKERS
-	ProfileStandard202612R2 uint64 = C.WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2
-	ProfileDefault          uint64 = C.WIREHAIR_V3_PROFILE_DEFAULT
+	ProfileDefault  uint64 = C.WIREHAIR_V3_PROFILE_DEFAULT
 )
 
 // Error represents a non-success WirehairV3Result status code.
@@ -52,7 +50,8 @@ const (
 	ErrInvalidSize        Error = C.WirehairV3_InvalidSize
 	ErrUnsupportedVersion Error = C.WirehairV3_UnsupportedVersion
 	ErrUnsupportedProfile Error = C.WirehairV3_UnsupportedProfile
-	ErrReservedNonzero    Error = C.WirehairV3_ReservedNonzero
+	ErrCorruptPayload     Error = C.WirehairV3_CorruptPayload
+	ErrUnsupportedISA     Error = C.WirehairV3_UnsupportedIsa
 	ErrBufferTooSmall     Error = C.WirehairV3_BufferTooSmall
 	ErrUnalignedArena     Error = C.WirehairV3_UnalignedArena
 	ErrPoolFull           Error = C.WirehairV3_PoolFull
@@ -93,15 +92,6 @@ const (
 	RegimePc32 Regime = C.WirehairV3Regime_Pc32
 )
 
-// SourcePolicy controls how the encoder handles the caller's source message buffer.
-type SourcePolicy int32
-
-const (
-	SourceBorrowedImmutable SourcePolicy = C.WirehairV3Source_BorrowedImmutable
-	SourceOwnedCopy         SourcePolicy = C.WirehairV3Source_OwnedCopy
-	SourcePreparedFast      SourcePolicy = C.WirehairV3Source_PreparedFast
-)
-
 // ISAOverride selects or overrides the runtime SIMD kernel table.
 type ISAOverride int32
 
@@ -114,6 +104,7 @@ const (
 	ISAAVX512     ISAOverride = C.WirehairV3Isa_AVX512
 	ISAAVX512GFNI ISAOverride = C.WirehairV3Isa_AVX512_GFNI
 	ISANEON       ISAOverride = C.WirehairV3Isa_NEON
+	ISANEONSHA3   ISAOverride = C.WirehairV3Isa_NEON_SHA3
 	ISANEONPMULL  ISAOverride = C.WirehairV3Isa_NEON_PMULL
 )
 
@@ -235,37 +226,96 @@ func fromRawRequirements(r C.WirehairV3Requirements) Requirements {
 	}
 }
 
-// EncoderOptions configures Encoder creation. Zero values use safe defaults
-// (PreparedFast, Auto ISA, 1 worker).
-type EncoderOptions struct {
-	// SourcePolicy selects BorrowedImmutable, OwnedCopy, or PreparedFast.
-	// Note: because Go zero-value is 0 (SourceBorrowedImmutable), set UseBorrowedImmutable=true
-	// explicitly if you want BorrowedImmutable; otherwise zero-value defaults to SourcePreparedFast.
-	SourcePolicy         SourcePolicy
-	UseBorrowedImmutable bool
-	ISAOverride          ISAOverride
-	Workers              uint32
+// ThreadPool owns one reference. Close prevents new bindings, while existing
+// codecs keep the workers alive until their own Close.
+type ThreadPool struct{ state *poolOwner }
+type poolOwner struct {
+	mu      sync.Mutex
+	pool    *poolRef
+	workers uint32
+}
+type poolRef struct {
+	refs atomic.Int64
+	raw  *C.Wh3GoPool
 }
 
-func (o EncoderOptions) effectivePolicy() SourcePolicy {
-	if o.UseBorrowedImmutable {
-		return SourceBorrowedImmutable
+func (p *poolRef) release() {
+	if p != nil && p.refs.Add(-1) == 0 && p.raw != nil {
+		C.wh3_go_pool_destroy(p.raw)
 	}
-	if o.SourcePolicy == SourceBorrowedImmutable {
-		return SourcePreparedFast
+}
+func bindPool(workers uint32, shared *ThreadPool) (*poolRef, error) {
+	if shared != nil {
+		s := shared.state
+		if s == nil || (workers != 0 && workers != s.workers) {
+			return nil, ErrInvalidInput
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pool == nil {
+			return nil, ErrInvalidInput
+		}
+		s.pool.refs.Add(1)
+		return s.pool, nil
 	}
-	return o.SourcePolicy
+	if workers > MaxWorkers {
+		return nil, ErrInvalidInput
+	}
+	p := new(poolRef)
+	if workers > 1 {
+		p.raw = C.wh3_go_pool_create(C.uint32_t(workers))
+		if p.raw == nil {
+			return nil, ErrInvalidInput
+		}
+	}
+	p.refs.Store(1)
+	return p, nil
+}
+
+func NewThreadPool(workers uint32) (*ThreadPool, error) {
+	if workers == 0 {
+		return nil, ErrInvalidInput
+	}
+	p, err := bindPool(workers, nil)
+	if err != nil {
+		return nil, err
+	}
+	s := &poolOwner{pool: p, workers: workers}
+	runtime.SetFinalizer(s, (*poolOwner).close)
+	return &ThreadPool{s}, nil
+}
+func (s *poolOwner) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pool.release()
+	s.pool = nil
+}
+func (p *ThreadPool) Close() error {
+	if p != nil && p.state != nil {
+		p.state.close()
+	}
+	return nil
+}
+
+// EncoderOptions binds either an existing pool or a private worker count.
+type EncoderOptions struct {
+	Pool        *ThreadPool
+	ISAOverride ISAOverride
+	Workers     uint32
 }
 
 func makeRawEncoderOptions(o EncoderOptions, pool *C.Wh3GoPool) (C.WirehairV3EncoderOptions, error) {
+	if o.Pool != nil {
+		if o.Pool.state == nil || (o.Workers != 0 && o.Workers != o.Pool.state.workers) {
+			return C.WirehairV3EncoderOptions{}, ErrInvalidInput
+		}
+		o.Workers = o.Pool.state.workers
+	}
 	if o.Workers > MaxWorkers {
 		return C.WirehairV3EncoderOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3EncoderOptions
-	raw.struct_bytes = C.uint32_t(unsafe.Sizeof(raw))
-	raw.options_version = C.WIREHAIR_V3_API_VERSION
-	raw.source_policy = C.WirehairV3SourcePolicy(o.effectivePolicy())
-	raw.isa_override = C.WirehairV3IsaOverride(o.ISAOverride)
+	raw.isa_override = C.size_t(o.ISAOverride)
 	if pool != nil {
 		raw.exec = C.wh3_go_pool_exec(pool)
 	} else if o.Workers > 1 {
@@ -292,6 +342,7 @@ func EncoderRequirements(desc Descriptor, opts EncoderOptions) (Requirements, er
 
 // PlanOptions configures reusable per-(profileID, K, seed) EncoderPlan compilation.
 type PlanOptions struct {
+	Pool              *ThreadPool
 	ISAOverride       ISAOverride
 	PrefixRepairCache uint32
 	Workers           uint32
@@ -319,12 +370,16 @@ func fromRawPlanRequirements(r C.WirehairV3PlanRequirements) PlanRequirements {
 }
 
 func makeRawPlanOptions(o PlanOptions, pool *C.Wh3GoPool) (C.WirehairV3PlanOptions, error) {
+	if o.Pool != nil {
+		if o.Pool.state == nil || (o.Workers != 0 && o.Workers != o.Pool.state.workers) {
+			return C.WirehairV3PlanOptions{}, ErrInvalidInput
+		}
+		o.Workers = o.Pool.state.workers
+	}
 	if o.Workers > MaxWorkers {
 		return C.WirehairV3PlanOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3PlanOptions
-	raw.struct_bytes = C.uint32_t(unsafe.Sizeof(raw))
-	raw.options_version = C.WIREHAIR_V3_API_VERSION
 	raw.isa_override = C.WirehairV3IsaOverride(o.ISAOverride)
 	raw.prefix_repair_cache = C.uint32_t(o.PrefixRepairCache)
 	if pool != nil {
@@ -405,18 +460,12 @@ func NewPlan(blockCount, seed uint32, opts PlanOptions) (*Plan, error) {
 
 // NewPlanWithProfile compiles an immutable encoder plan for (profileID, blockCount, seed).
 func NewPlanWithProfile(profileID uint64, blockCount, seed uint32, opts PlanOptions) (*Plan, error) {
-	if opts.Workers > MaxWorkers {
-		return nil, ErrInvalidInput
+	pool, err := bindPool(opts.Workers, opts.Pool)
+	if err != nil {
+		return nil, err
 	}
-	var pool *C.Wh3GoPool
-	if opts.Workers > 1 {
-		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
-		if pool == nil {
-			return nil, ErrInvalidInput
-		}
-		defer C.wh3_go_pool_destroy(pool)
-	}
-	rawOpts, err := makeRawPlanOptions(opts, pool)
+	defer pool.release()
+	rawOpts, err := makeRawPlanOptions(opts, pool.raw)
 	if err != nil {
 		return nil, err
 	}
@@ -500,118 +549,12 @@ func EncoderRequirementsWithPlan(plan *Plan, desc Descriptor, opts EncoderOption
 	return fromRawRequirements(req), nil
 }
 
-// NewEncoderWithPlan initializes a fast plan-backed Encoder (using Direct-Form W for K <= 32 when SourceOwnedCopy or UseBorrowedImmutable is set).
+// NewEncoderWithPlan binds a reusable plan and snapshots message.
 func NewEncoderWithPlan(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
-	if plan == nil || plan.st == nil || desc.BlockCount() == 0 {
+	if plan == nil || plan.st == nil {
 		return nil, ErrInvalidInput
 	}
-	if len(message) == 0 || uint64(len(message)) != desc.MessageBytes() {
-		return nil, ErrInvalidSize
-	}
-	if opts.Workers > MaxWorkers {
-		return nil, ErrInvalidInput
-	}
-
-	st := plan.st
-	st.mu.RLock()
-	if st.raw == nil || st.holder == nil {
-		st.mu.RUnlock()
-		return nil, ErrInvalidInput
-	}
-	rawPlan := st.raw
-	holder := st.holder
-	holder.refs.Add(1)
-	st.mu.RUnlock()
-
-	var pool *C.Wh3GoPool
-	if opts.Workers > 1 {
-		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
-		if pool == nil {
-			holder.release()
-			return nil, ErrInvalidInput
-		}
-	}
-
-	rawOpts, err := makeRawEncoderOptions(opts, pool)
-	if err != nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		holder.release()
-		return nil, err
-	}
-
-	var rawReq C.WirehairV3Requirements
-	if err := checkResult(C.wirehair_v3_encoder_requirements_with_plan(rawPlan, &desc.raw, &rawOpts, &rawReq)); err != nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		holder.release()
-		return nil, err
-	}
-	req := fromRawRequirements(rawReq)
-
-	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
-	if arena == nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		holder.release()
-		return nil, ErrInvalidSize
-	}
-
-	var msgPtr unsafe.Pointer
-	var borrowedBuf unsafe.Pointer
-	if opts.effectivePolicy() == SourceBorrowedImmutable {
-		borrowedBuf = C.wh3_go_malloc(C.size_t(len(message)))
-		if borrowedBuf == nil {
-			C.wh3_go_aligned_free(arena)
-			if pool != nil {
-				C.wh3_go_pool_destroy(pool)
-			}
-			holder.release()
-			return nil, ErrInvalidSize
-		}
-		C.memcpy(borrowedBuf, unsafe.Pointer(&message[0]), C.size_t(len(message)))
-		msgPtr = borrowedBuf
-	} else {
-		msgPtr = unsafe.Pointer(&message[0])
-	}
-
-	var rawEnc *C.WirehairV3Encoder
-	rc := C.wirehair_v3_encoder_init_with_plan(
-		rawPlan,
-		&desc.raw,
-		msgPtr,
-		&rawOpts,
-		arena,
-		C.size_t(req.ArenaBytes),
-		&rawEnc,
-	)
-	runtime.KeepAlive(message)
-	if err := checkResult(rc); err != nil {
-		if borrowedBuf != nil {
-			C.free(borrowedBuf)
-		}
-		C.wh3_go_aligned_free(arena)
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		holder.release()
-		return nil, err
-	}
-
-	e := &Encoder{
-		raw:         rawEnc,
-		arena:       arena,
-		borrowedBuf: borrowedBuf,
-		pool:        pool,
-		planHolder:  holder,
-		desc:        desc,
-		req:         req,
-	}
-	runtime.SetFinalizer(e, (*Encoder).Close)
-	return e, nil
+	return newEncoder(plan, desc, message, opts)
 }
 
 // NewEncoder creates a plan-backed Encoder from p.
@@ -622,108 +565,81 @@ func (p *Plan) NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) 
 // Encoder is a Wirehair V3 encoder handle backed by a 64-byte-aligned C arena.
 // Always call Close when finished to release C arena and worker pool resources.
 type Encoder struct {
-	mu          sync.RWMutex
-	raw         *C.WirehairV3Encoder
-	arena       unsafe.Pointer
-	borrowedBuf unsafe.Pointer
-	pool        *C.Wh3GoPool
-	planHolder  *planArenaHolder
-	desc        Descriptor
-	req         Requirements
+	mu         sync.RWMutex
+	raw        *C.WirehairV3Encoder
+	arena      unsafe.Pointer
+	pool       *poolRef
+	planHolder *planArenaHolder
+	desc       Descriptor
+	req        Requirements
 }
 
 // NewEncoder creates a Wirehair V3 encoder for message.
 func NewEncoder(desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
+	return newEncoder(nil, desc, message, opts)
+}
+
+func newEncoder(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions) (*Encoder, error) {
 	if desc.BlockCount() == 0 {
 		return nil, ErrInvalidInput
 	}
 	if len(message) == 0 || uint64(len(message)) != desc.MessageBytes() {
 		return nil, ErrInvalidSize
 	}
-	if opts.Workers > MaxWorkers {
-		return nil, ErrInvalidInput
+	pool, err := bindPool(opts.Workers, opts.Pool)
+	if err != nil {
+		return nil, err
 	}
-
-	var pool *C.Wh3GoPool
-	if opts.Workers > 1 {
-		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
-		if pool == nil {
+	e := &Encoder{desc: desc, pool: pool}
+	defer func() {
+		if e.raw == nil {
+			e.Close()
+		}
+	}()
+	o, err := makeRawEncoderOptions(opts, pool.raw)
+	if err != nil {
+		return nil, err
+	}
+	var req C.WirehairV3Requirements
+	var rp *C.WirehairV3EncoderPlan
+	if plan != nil {
+		st := plan.st
+		st.mu.RLock()
+		rp = st.raw
+		if rp != nil {
+			e.planHolder = st.holder
+			e.planHolder.refs.Add(1)
+		}
+		st.mu.RUnlock()
+		if rp == nil {
 			return nil, ErrInvalidInput
 		}
+		err = checkResult(C.wirehair_v3_encoder_requirements_with_plan(rp, &desc.raw, &o, &req))
+	} else {
+		err = checkResult(C.wirehair_v3_encoder_requirements(&desc.raw, &o, &req))
 	}
-
-	rawOpts, err := makeRawEncoderOptions(opts, pool)
 	if err != nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
 		return nil, err
 	}
-
-	var rawReq C.WirehairV3Requirements
-	if err := checkResult(C.wirehair_v3_encoder_requirements(&desc.raw, &rawOpts, &rawReq)); err != nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		return nil, err
-	}
-	req := fromRawRequirements(rawReq)
-
-	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
-	if arena == nil {
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
+	e.req = fromRawRequirements(req)
+	if e.req.ArenaBytes > math.MaxInt {
 		return nil, ErrInvalidSize
 	}
-
-	var msgPtr unsafe.Pointer
-	var borrowedBuf unsafe.Pointer
-	if opts.effectivePolicy() == SourceBorrowedImmutable {
-		// Copy into C-owned memory so C's enc->borrowed_msg never holds a Go pointer past the cgo call.
-		borrowedBuf = C.wh3_go_malloc(C.size_t(len(message)))
-		if borrowedBuf == nil {
-			C.wh3_go_aligned_free(arena)
-			if pool != nil {
-				C.wh3_go_pool_destroy(pool)
-			}
-			return nil, ErrInvalidSize
-		}
-		C.memcpy(borrowedBuf, unsafe.Pointer(&message[0]), C.size_t(len(message)))
-		msgPtr = borrowedBuf
-	} else {
-		msgPtr = unsafe.Pointer(&message[0])
+	n := C.size_t(req.arena_bytes)
+	e.arena = C.wh3_go_aligned_alloc(C.size_t(req.arena_alignment), n)
+	if e.arena == nil {
+		return nil, ErrInvalidSize
 	}
-
-	var rawEnc *C.WirehairV3Encoder
-	rc := C.wirehair_v3_encoder_init(
-		&desc.raw,
-		msgPtr,
-		&rawOpts,
-		arena,
-		C.size_t(req.ArenaBytes),
-		&rawEnc,
-	)
-	runtime.KeepAlive(message)
-	if err := checkResult(rc); err != nil {
-		if borrowedBuf != nil {
-			C.free(borrowedBuf)
-		}
-		C.wh3_go_aligned_free(arena)
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
+	var raw *C.WirehairV3Encoder
+	if rp != nil {
+		err = checkResult(C.wirehair_v3_encoder_init_with_plan(rp, &desc.raw, unsafe.Pointer(&message[0]), &o, e.arena, n, &raw))
+	} else {
+		err = checkResult(C.wirehair_v3_encoder_init(&desc.raw, unsafe.Pointer(&message[0]), &o, e.arena, n, &raw))
+	}
+	if err != nil {
 		return nil, err
 	}
-
-	e := &Encoder{
-		raw:         rawEnc,
-		arena:       arena,
-		borrowedBuf: borrowedBuf,
-		pool:        pool,
-		desc:        desc,
-		req:         req,
-	}
+	e.raw = raw
 	runtime.SetFinalizer(e, (*Encoder).Close)
 	return e, nil
 }
@@ -745,7 +661,7 @@ func (e *Encoder) arenaContainsGoRange(lo, hi uintptr) bool {
 	) != 0
 }
 
-// Close releases all native arena, borrowed copy, and thread-pool resources.
+// Close releases all native arena and thread-pool resources.
 // Safe to call multiple times or concurrently with emit operations.
 func (e *Encoder) Close() error {
 	if e == nil {
@@ -755,16 +671,12 @@ func (e *Encoder) Close() error {
 	defer e.mu.Unlock()
 	runtime.SetFinalizer(e, nil)
 	e.raw = nil
-	if e.borrowedBuf != nil {
-		C.free(e.borrowedBuf)
-		e.borrowedBuf = nil
-	}
 	if e.arena != nil {
 		C.wh3_go_aligned_free(e.arena)
 		e.arena = nil
 	}
 	if e.pool != nil {
-		C.wh3_go_pool_destroy(e.pool)
+		e.pool.release()
 		e.pool = nil
 	}
 	if e.planHolder != nil {
@@ -777,45 +689,6 @@ func (e *Encoder) Close() error {
 
 func (e *Encoder) Descriptor() Descriptor     { return e.desc }
 func (e *Encoder) Requirements() Requirements { return e.req }
-
-// EncodeBlock re-runs Stage E2 encoding against an attached BorrowedImmutable input buffer.
-// Returns ErrNotReady if the encoder has been detached.
-func (e *Encoder) EncodeBlock() error {
-	if e == nil {
-		return ErrInvalidInput
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
-		return ErrInvalidInput
-	}
-	rc := C.wirehair_v3_encoder_encode_block(e.raw)
-	runtime.KeepAlive(e)
-	return checkResult(rc)
-}
-
-// DetachInput detaches any BorrowedImmutable input buffer and frees the C-side input copy.
-func (e *Encoder) DetachInput() error {
-	if e == nil {
-		return ErrInvalidInput
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
-		return ErrInvalidInput
-	}
-	rc := C.wirehair_v3_encoder_detach_input(e.raw)
-	if err := checkResult(rc); err != nil {
-		runtime.KeepAlive(e)
-		return err
-	}
-	if e.borrowedBuf != nil {
-		C.free(e.borrowedBuf)
-		e.borrowedBuf = nil
-	}
-	runtime.KeepAlive(e)
-	return nil
-}
 
 // EmitPacket emits any systematic (packetID < K) or repair (packetID >= K) packet.
 func (e *Encoder) EmitPacket(packetID uint32) ([]byte, error) {
@@ -913,9 +786,20 @@ func (e *Encoder) EmitRepairInto(repairID uint32, dst []byte) (int, error) {
 	return int(written), nil
 }
 
-// EmitRepairBatchFlat writes len(repairIDs) repair packets consecutively into flatOut
-// (stride = BlockBytes). flatOut must be at least len(repairIDs)*BlockBytes bytes.
-func (e *Encoder) EmitRepairBatchFlat(repairIDs []uint32, flatOut []byte) error {
+// EmitRange writes count consecutive repair IDs. Zero stride packs blocks.
+func (e *Encoder) EmitRange(first, count uint32, dst []byte, stride int) error {
+	return e.emit(true, first, count, nil, dst, stride)
+}
+
+// EmitRepairs writes explicitly selected IDs in order.
+func (e *Encoder) EmitRepairs(ids []uint32, dst []byte, stride int) error {
+	if uint64(len(ids)) > math.MaxUint32 {
+		return ErrInvalidSize
+	}
+	return e.emit(false, 0, uint32(len(ids)), ids, dst, stride)
+}
+
+func (e *Encoder) emit(consecutive bool, first, count uint32, ids []uint32, dst []byte, stride int) error {
 	if e == nil {
 		return ErrInvalidInput
 	}
@@ -924,50 +808,28 @@ func (e *Encoder) EmitRepairBatchFlat(repairIDs []uint32, flatOut []byte) error 
 	if e.raw == nil {
 		return ErrInvalidInput
 	}
-	if len(repairIDs) == 0 {
-		return nil
+	if stride == 0 {
+		stride = int(e.desc.BlockBytes())
 	}
-	if uint64(len(repairIDs)) > math.MaxUint32 {
+	if stride < int(e.desc.BlockBytes()) {
 		return ErrInvalidSize
 	}
-	need := uint64(len(repairIDs)) * uint64(e.req.BlockBytes)
-	if uint64(len(flatOut)) < need {
+	if count > 0 && uint64(stride) > uint64(^uintptr(0))/uint64(count) {
+		return ErrInvalidSize
+	}
+	if count > 0 && uint64(stride) > uint64(len(dst))/uint64(count) {
 		return ErrBufferTooSmall
 	}
-	rc := C.wh3_go_emit_repair_batch_flat(
-		e.raw,
-		(*C.uint32_t)(unsafe.Pointer(&repairIDs[0])),
-		unsafe.Pointer(&flatOut[0]),
-		C.uint32_t(len(repairIDs)),
-		C.uint32_t(e.req.BlockBytes),
-	)
-	runtime.KeepAlive(e)
-	return checkResult(rc)
-}
-
-// EmitRepairBatch allocates and returns len(repairIDs) repair packets in one batched call.
-func (e *Encoder) EmitRepairBatch(repairIDs []uint32) ([][]byte, error) {
-	if e == nil {
-		return nil, ErrInvalidInput
+	ptr := unsafe.Pointer(unsafe.SliceData(dst))
+	if !consecutive {
+		return checkResult(C.wirehair_v3_encoder_emit_repairs(e.raw, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(ids))), C.uint32_t(count), ptr, C.size_t(stride)))
 	}
-	if len(repairIDs) == 0 {
-		return nil, nil
-	}
-	stride := int(e.req.BlockBytes)
-	flat := make([]byte, len(repairIDs)*stride)
-	if err := e.EmitRepairBatchFlat(repairIDs, flat); err != nil {
-		return nil, err
-	}
-	res := make([][]byte, len(repairIDs))
-	for i := range repairIDs {
-		off := i * stride
-		res[i] = flat[off : off+stride : off+stride]
-	}
-	return res, nil
+	return checkResult(C.wirehair_v3_encoder_emit_range(e.raw, C.uint32_t(first), C.uint32_t(count), ptr, C.size_t(stride)))
 }
 
 // DecoderOptions configures Decoder creation.
 type DecoderOptions struct {
+	Pool              *ThreadPool
 	MaxExtraRepairs   uint32 // 0 uses default 16; max 1024.
 	ISAOverride       ISAOverride
 	Workers           uint32 // 0 or 1 = 1T; 2..63 = strip-parallel MT.
@@ -975,14 +837,21 @@ type DecoderOptions struct {
 }
 
 func makeRawDecoderOptions(o DecoderOptions, pool *C.Wh3GoPool, extPtr unsafe.Pointer, extBytes uint64) (C.WirehairV3DecoderOptions, error) {
+	if o.Pool != nil {
+		if o.Pool.state == nil || (o.Workers != 0 && o.Workers != o.Pool.state.workers) {
+			return C.WirehairV3DecoderOptions{}, ErrInvalidInput
+		}
+		o.Workers = o.Pool.state.workers
+	}
 	if o.Workers > MaxWorkers {
 		return C.WirehairV3DecoderOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3DecoderOptions
-	raw.struct_bytes = C.uint32_t(unsafe.Sizeof(raw))
-	raw.options_version = C.WIREHAIR_V3_API_VERSION
 	raw.max_extra_repairs = C.uint32_t(o.MaxExtraRepairs)
 	raw.isa_override = C.WirehairV3IsaOverride(o.ISAOverride)
+	if o.UseExternalOutput {
+		raw.use_external_output = 1
+	}
 	raw.external_output_buf = extPtr
 	raw.external_output_bytes = C.uint64_t(extBytes)
 	if pool != nil {
@@ -997,19 +866,7 @@ func makeRawDecoderOptions(o DecoderOptions, pool *C.Wh3GoPool, extPtr unsafe.Po
 
 // DecoderRequirements queries arena and geometry requirements for a decoder configuration.
 func DecoderRequirements(desc Descriptor, opts DecoderOptions) (Requirements, error) {
-	var extPtr unsafe.Pointer
-	var extBytes uint64
-	if opts.UseExternalOutput {
-		extBytes = uint64(desc.BlockCount()) * uint64(desc.BlockBytes())
-		// Non-null C-heap sentinel strictly for sizing (never dereferenced; avoids Go pointer in struct).
-		sentinel := C.wh3_go_aligned_alloc(C.WIREHAIR_V3_ARENA_ALIGNMENT, C.WIREHAIR_V3_ARENA_ALIGNMENT)
-		if sentinel == nil {
-			return Requirements{}, ErrInvalidSize
-		}
-		defer C.wh3_go_aligned_free(sentinel)
-		extPtr = sentinel
-	}
-	rawOpts, err := makeRawDecoderOptions(opts, nil, extPtr, extBytes)
+	rawOpts, err := makeRawDecoderOptions(opts, nil, nil, 0)
 	if err != nil {
 		return Requirements{}, err
 	}
@@ -1021,117 +878,67 @@ func DecoderRequirements(desc Descriptor, opts DecoderOptions) (Requirements, er
 	return fromRawRequirements(req), nil
 }
 
-// Decoder is a Wirehair V3 decoder handle backed by a 64-byte-aligned C arena.
-// Always call Close when finished to release C arena, external output, and pool memory.
-type Decoder struct {
-	mu       sync.Mutex
-	raw      *C.WirehairV3Decoder
-	arena    unsafe.Pointer
-	extBuf   unsafe.Pointer
-	extBytes uint64
-	pool     *C.Wh3GoPool
-	desc     Descriptor
-	req      Requirements
+// ExternalOutputBytes returns the padded size, or zero for invalid geometry.
+func ExternalOutputBytes(messageBytes uint64, blockBytes uint32) uint64 {
+	return uint64(C.wirehair_v3_external_output_bytes(C.uint64_t(messageBytes), C.uint32_t(blockBytes)))
 }
 
-// NewDecoder creates a Wirehair V3 decoder for desc.
+// Decoder pins Go byte arrays for the lifetime of its native handle. Returned
+// slices keep their underlying arrays alive even after Close or finalization.
+type Decoder struct {
+	mu   sync.RWMutex
+	raw  *C.WirehairV3Decoder
+	pins runtime.Pinner
+	pool *poolRef
+	desc Descriptor
+	req  Requirements
+}
+
+func (d *Decoder) storage(n uint64) unsafe.Pointer {
+	b := make([]byte, int(n)+63)
+	i := (-uintptr(unsafe.Pointer(&b[0]))) & 63
+	d.pins.Pin(&b[i])
+	return unsafe.Pointer(&b[i])
+}
+
 func NewDecoder(desc Descriptor, opts DecoderOptions) (*Decoder, error) {
 	if desc.BlockCount() == 0 {
 		return nil, ErrInvalidInput
 	}
-	if opts.Workers > MaxWorkers {
-		return nil, ErrInvalidInput
+	req, err := DecoderRequirements(desc, opts)
+	if err != nil {
+		return nil, err
 	}
-
-	var pool *C.Wh3GoPool
-	if opts.Workers > 1 {
-		pool = C.wh3_go_pool_create(C.uint32_t(opts.Workers))
-		if pool == nil {
-			return nil, ErrInvalidInput
-		}
-	}
-
-	var extBuf unsafe.Pointer
 	var extBytes uint64
 	if opts.UseExternalOutput {
-		extBytes = uint64(desc.BlockCount()) * uint64(desc.BlockBytes())
-		extBuf = C.wh3_go_aligned_alloc(C.WIREHAIR_V3_ARENA_ALIGNMENT, C.size_t(extBytes))
-		if extBuf == nil {
-			if pool != nil {
-				C.wh3_go_pool_destroy(pool)
-			}
-			return nil, ErrInvalidSize
-		}
+		extBytes = ExternalOutputBytes(desc.MessageBytes(), desc.BlockBytes())
 	}
-
-	rawOpts, err := makeRawDecoderOptions(opts, pool, extBuf, extBytes)
-	if err != nil {
-		if extBuf != nil {
-			C.wh3_go_aligned_free(extBuf)
-		}
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		return nil, err
-	}
-
-	var rawReq C.WirehairV3Requirements
-	if err := checkResult(C.wirehair_v3_decoder_requirements(&desc.raw, &rawOpts, &rawReq)); err != nil {
-		if extBuf != nil {
-			C.wh3_go_aligned_free(extBuf)
-		}
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
-		return nil, err
-	}
-	req := fromRawRequirements(rawReq)
-
-	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
-	if arena == nil {
-		if extBuf != nil {
-			C.wh3_go_aligned_free(extBuf)
-		}
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
+	if req.ArenaBytes > math.MaxInt-63 || extBytes > math.MaxInt-63 {
 		return nil, ErrInvalidSize
 	}
-
-	var rawDec *C.WirehairV3Decoder
-	rc := C.wirehair_v3_decoder_init(
-		&desc.raw,
-		&rawOpts,
-		arena,
-		C.size_t(req.ArenaBytes),
-		&rawDec,
-	)
-	if err := checkResult(rc); err != nil {
-		C.wh3_go_aligned_free(arena)
-		if extBuf != nil {
-			C.wh3_go_aligned_free(extBuf)
-		}
-		if pool != nil {
-			C.wh3_go_pool_destroy(pool)
-		}
+	pool, err := bindPool(opts.Workers, opts.Pool)
+	if err != nil {
 		return nil, err
 	}
-
-	d := &Decoder{
-		raw:      rawDec,
-		arena:    arena,
-		extBuf:   extBuf,
-		extBytes: extBytes,
-		pool:     pool,
-		desc:     desc,
-		req:      req,
+	d := &Decoder{desc: desc, req: req, pool: pool}
+	var ext unsafe.Pointer
+	if extBytes != 0 {
+		ext = d.storage(extBytes)
 	}
+	o, err := makeRawDecoderOptions(opts, pool.raw, ext, extBytes)
+	var raw *C.WirehairV3Decoder
+	if err == nil {
+		err = checkResult(C.wirehair_v3_decoder_init(&desc.raw, &o, d.storage(req.ArenaBytes), C.size_t(req.ArenaBytes), &raw))
+	}
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	d.raw = raw
 	runtime.SetFinalizer(d, (*Decoder).Close)
 	return d, nil
 }
 
-// Close releases all native arena, external output, and thread-pool memory.
-// Safe to call multiple times or concurrently.
 func (d *Decoder) Close() error {
 	if d == nil {
 		return nil
@@ -1140,19 +947,9 @@ func (d *Decoder) Close() error {
 	defer d.mu.Unlock()
 	runtime.SetFinalizer(d, nil)
 	d.raw = nil
-	if d.arena != nil {
-		C.wh3_go_aligned_free(d.arena)
-		d.arena = nil
-	}
-	if d.extBuf != nil {
-		C.wh3_go_aligned_free(d.extBuf)
-		d.extBuf = nil
-		d.extBytes = 0
-	}
-	if d.pool != nil {
-		C.wh3_go_pool_destroy(d.pool)
-		d.pool = nil
-	}
+	d.pool.release()
+	d.pool = nil
+	d.pins.Unpin()
 	return nil
 }
 
@@ -1196,75 +993,66 @@ func (d *Decoder) PushPacket(packetID uint32, data []byte) (bool, error) {
 }
 
 // ReservedSlot is a zero-copy receive buffer slot reserved from Decoder.ReserveSlot.
-// Call Commit (or Release) before closing the decoder.
-type ReservedSlot struct {
-	dec       *Decoder
-	slot      uint32
-	payload   []byte
-	committed bool
+// Finish with Commit or Abort. Copies share the same settlement state.
+type ReservedSlot struct{ *slotState }
+type slotState struct {
+	dec     *Decoder
+	slot    uint32
+	payload []byte
+	settled bool
 }
 
 func (s *ReservedSlot) SlotID() uint32 { return s.slot }
 
-// Payload returns the writable slice backed directly by the decoder's C receive slot.
-// Do not access this slice after Commit, Release, or Decoder.Close.
+// Payload is writable only until Commit, Abort or Close. Finish writing
+// before calling any of those operations.
 func (s *ReservedSlot) Payload() []byte {
-	if s == nil || s.committed {
+	if s == nil || s.slotState == nil {
+		return nil
+	}
+	d := s.dec
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if s.settled || d.raw == nil {
 		return nil
 	}
 	return s.payload
 }
 
-// Commit commits dataBytes written into Payload() under packetID.
-// Returns (true, nil) if L0 systematic fast-path completed, (false, nil) if more packets/try_decode are needed.
 func (s *ReservedSlot) Commit(packetID uint32, dataBytes int) (bool, error) {
-	if s == nil || s.dec == nil {
+	if s == nil || s.slotState == nil {
 		return false, ErrInvalidInput
 	}
-	s.dec.mu.Lock()
-	defer s.dec.mu.Unlock()
-	if s.dec.raw == nil || s.committed {
+	d := s.dec
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.settled || d.raw == nil {
 		return false, ErrInvalidInput
 	}
-	s.committed = true
-	s.payload = nil
-	if dataBytes < 0 || uint64(dataBytes) > math.MaxUint32 {
-		// Release slot cleanly before returning InvalidSize.
-		C.wirehair_v3_decoder_commit_slot(s.dec.raw, C.uint32_t(s.slot), 0, 0)
-		runtime.KeepAlive(s.dec)
+	s.settled = true
+	if dataBytes <= 0 || dataBytes > len(s.payload) {
+		C.wirehair_v3_decoder_abort_slot(d.raw, C.uint32_t(s.slot))
 		return false, ErrInvalidSize
 	}
-	rc := C.wirehair_v3_decoder_commit_slot(
-		s.dec.raw,
-		C.uint32_t(s.slot),
-		C.uint32_t(packetID),
-		C.uint32_t(dataBytes),
-	)
-	runtime.KeepAlive(s.dec)
-	switch rc {
-	case C.WirehairV3_Success:
-		return true, nil
-	case C.WirehairV3_NeedMore:
+	rc := C.wirehair_v3_decoder_commit_slot(d.raw, C.uint32_t(s.slot), C.uint32_t(packetID), C.uint32_t(dataBytes))
+	if rc == C.WirehairV3_NeedMore {
 		return false, nil
-	default:
-		return false, Error(rc)
 	}
+	return rc == C.WirehairV3_Success, checkResult(rc)
 }
 
-// Release cancels an uncommitted slot reservation and returns it to the decoder pool.
-func (s *ReservedSlot) Release() {
-	if s == nil || s.dec == nil {
-		return
+func (s *ReservedSlot) Abort() error {
+	if s == nil || s.slotState == nil {
+		return ErrInvalidInput
 	}
-	s.dec.mu.Lock()
-	defer s.dec.mu.Unlock()
-	if s.dec.raw == nil || s.committed {
-		return
+	d := s.dec
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.settled || d.raw == nil {
+		return ErrInvalidInput
 	}
-	s.committed = true
-	s.payload = nil
-	C.wirehair_v3_decoder_commit_slot(s.dec.raw, C.uint32_t(s.slot), 0, 0)
-	runtime.KeepAlive(s.dec)
+	s.settled = true
+	return checkResult(C.wirehair_v3_decoder_abort_slot(d.raw, C.uint32_t(s.slot)))
 }
 
 // ReserveSlot reserves a direct zero-copy receive buffer slot of size BlockBytes.
@@ -1285,11 +1073,11 @@ func (d *Decoder) ReserveSlot() (*ReservedSlot, error) {
 	if err := checkResult(rc); err != nil {
 		return nil, err
 	}
-	return &ReservedSlot{
+	return &ReservedSlot{&slotState{
 		dec:     d,
 		slot:    uint32(slot),
 		payload: unsafe.Slice((*byte)(buf), int(capBytes)),
-	}, nil
+	}}, nil
 }
 
 // TryDecode attempts to solve and reconstruct the message from all committed slots.
@@ -1332,8 +1120,8 @@ func (d *Decoder) RecoverInto(dst []byte) (int, error) {
 	if d == nil {
 		return 0, ErrInvalidInput
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.raw == nil {
 		return 0, ErrInvalidInput
 	}
@@ -1355,30 +1143,23 @@ func (d *Decoder) RecoverInto(dst []byte) (int, error) {
 	return int(written), nil
 }
 
-// ExternalOutputView returns a zero-copy byte slice directly over the C-allocated external
-// output buffer (when UseExternalOutput was enabled). Callers must keep d alive (e.g. via
-// defer d.Close() or runtime.KeepAlive(d)) while reading the returned slice.
-func (d *Decoder) ExternalOutputView() ([]byte, error) {
+// MessageView returns the exact message as a zero-copy, read-only-by-contract
+// slice. The slice remains valid across Close and garbage collection.
+func (d *Decoder) MessageView() ([]byte, error) {
 	if d == nil {
 		return nil, ErrInvalidInput
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.raw == nil || d.extBuf == nil {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.raw == nil {
 		return nil, ErrInvalidInput
 	}
-	var written C.uint64_t
-	rc := C.wirehair_v3_decoder_recover(
-		d.raw,
-		d.extBuf,
-		C.uint64_t(d.extBytes),
-		&written,
-	)
-	runtime.KeepAlive(d)
-	if err := checkResult(rc); err != nil {
+	var ptr unsafe.Pointer
+	var n C.uint64_t
+	if err := checkResult(C.wirehair_v3_decoder_message_view(d.raw, &ptr, &n)); err != nil {
 		return nil, err
 	}
-	return unsafe.Slice((*byte)(d.extBuf), int(written)), nil
+	return unsafe.Slice((*byte)(ptr), int(n)), nil
 }
 
 // RecoverBlock copies out a single reconstructed source block (0 <= blockID < K).
@@ -1403,8 +1184,8 @@ func (d *Decoder) RecoverBlockInto(blockID uint32, dst []byte) (int, error) {
 	if d == nil {
 		return 0, ErrInvalidInput
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.raw == nil {
 		return 0, ErrInvalidInput
 	}

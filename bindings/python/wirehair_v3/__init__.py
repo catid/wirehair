@@ -16,11 +16,10 @@ import threading
 import weakref
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Iterable, NoReturn, Optional
+from typing import NoReturn, Optional
 
 from ._slot_buffer import _SlotBuffer
 from ._ffi import (
-    WIREHAIR_V3_API_VERSION as API_VERSION,
     WIREHAIR_V3_ARENA_ALIGNMENT as ARENA_ALIGNMENT,
     WIREHAIR_V3_DESCRIPTOR_BYTES as DESCRIPTOR_BYTES,
     WIREHAIR_V3_ENCODING_VERSION as ENCODING_VERSION,
@@ -30,8 +29,6 @@ from ._ffi import (
     WIREHAIR_V3_MIN_BLOCK_BYTES as MIN_BLOCK_BYTES,
     WIREHAIR_V3_MIN_BLOCKS as MIN_BLOCKS,
     WIREHAIR_V3_PROFILE_DEFAULT as PROFILE_DEFAULT,
-    WIREHAIR_V3_PROFILE_STANDARD_2026_12 as PROFILE_STANDARD_2026_12,
-    WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2 as PROFILE_STANDARD_2026_12_R2,
     WirehairV3DecoderOptions,
     WirehairV3Descriptor,
     WirehairV3EncoderOptions,
@@ -40,10 +37,10 @@ from ._ffi import (
     WirehairV3PlanRequirements,
     WirehairV3Requirements,
     load_library,
+    load_support,
 )
 
 __all__ = [
-    "API_VERSION",
     "ARENA_ALIGNMENT",
     "DESCRIPTOR_BYTES",
     "ENCODING_VERSION",
@@ -53,11 +50,10 @@ __all__ = [
     "MIN_BLOCK_BYTES",
     "MIN_BLOCKS",
     "PROFILE_DEFAULT",
-    "PROFILE_STANDARD_2026_12",
-    "PROFILE_STANDARD_2026_12_R2",
     "Result",
     "Regime",
-    "SourcePolicy",
+    "ThreadPool",
+    "external_output_bytes",
     "IsaOverride",
     "WirehairError",
     "result_string",
@@ -72,6 +68,7 @@ __all__ = [
 ]
 
 _LIB = load_library()
+_SUPPORT = load_support()
 
 
 class Result(IntEnum):
@@ -81,24 +78,19 @@ class Result(IntEnum):
     INVALID_SIZE = 3
     UNSUPPORTED_VERSION = 4
     UNSUPPORTED_PROFILE = 5
-    RESERVED_NONZERO = 6
+    CORRUPT_PAYLOAD = 6
     BUFFER_TOO_SMALL = 7
     UNALIGNED_ARENA = 8
     POOL_FULL = 9
     DUPLICATE_CONFLICT = 10
     BAD_SEED = 11
     NOT_READY = 12
+    UNSUPPORTED_ISA = 13
 
 
 class Regime(IntEnum):
     PC16 = 0
     PC32 = 1
-
-
-class SourcePolicy(IntEnum):
-    BORROWED_IMMUTABLE = 0
-    OWNED_COPY = 1
-    PREPARED_FAST = 2
 
 
 class IsaOverride(IntEnum):
@@ -111,6 +103,7 @@ class IsaOverride(IntEnum):
     AVX512_GFNI = 6
     NEON = 7
     NEON_PMULL = 8
+    NEON_SHA3 = 9
 
 
 def _check_nonbool_int(value: int) -> int:
@@ -179,14 +172,6 @@ def _check_workers(workers: int) -> int:
     if w < 0 or w > MAX_WORKERS:
         raise WirehairError(Result.INVALID_INPUT)
     return w
-
-
-def _normalize_source_policy(value: SourcePolicy) -> SourcePolicy:
-    ival = _check_nonbool_int(value)
-    try:
-        return SourcePolicy(ival)
-    except ValueError as exc:
-        raise WirehairError(Result.INVALID_INPUT) from exc
 
 
 def _normalize_isa_override(value: IsaOverride) -> IsaOverride:
@@ -399,26 +384,81 @@ class Descriptor:
         )
 
 
+class _PoolHandle:
+    """Each bound codec retains this handle through its last native call."""
+
+    def __init__(self, workers: int):
+        self.ptr = _SUPPORT.wh3_py_pool_create(workers) if workers > 1 else None
+        if workers > 1 and not self.ptr:
+            raise WirehairError(Result.INVALID_INPUT)
+
+    def __del__(self):
+        if getattr(self, "ptr", None):
+            _SUPPORT.wh3_py_pool_destroy(self.ptr)
+
+
+class ThreadPool(_NonCopyableNativeMixin):
+    """Shared synchronous worker pool. Close prevents new bindings."""
+
+    def __init__(self, workers: int):
+        self._owner_pid = os.getpid()
+        self._workers = _check_workers(workers)
+        if not self._workers:
+            raise WirehairError(Result.INVALID_INPUT)
+        self._handle: Optional[_PoolHandle] = _PoolHandle(self._workers)
+
+    def close(self) -> None:
+        _check_owner_pid(self._owner_pid, "ThreadPool")
+        self._handle = None
+
+    def __enter__(self) -> ThreadPool:
+        _check_owner_pid(self._owner_pid, "ThreadPool")
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def _worker_count(workers: int, pool: Optional[ThreadPool]) -> int:
+    workers = _check_workers(workers)
+    if pool is None:
+        return workers
+    if not isinstance(pool, ThreadPool):
+        raise TypeError("pool must be a ThreadPool")
+    _check_owner_pid(pool._owner_pid, "ThreadPool")
+    if workers not in (1, pool._workers):
+        raise WirehairError(Result.INVALID_INPUT)
+    return pool._workers
+
+
+def _bind_pool(workers: int, pool: Optional[ThreadPool]) -> Optional[_PoolHandle]:
+    if pool is None:
+        return _PoolHandle(workers) if workers > 1 else None
+    handle = pool._handle
+    if handle is None:
+        raise WirehairError(Result.INVALID_INPUT)
+    return handle
+
+
+def external_output_bytes(message_bytes: int, block_bytes: int) -> int:
+    """Return padded output bytes, or zero for invalid geometry."""
+    return _LIB.wirehair_v3_external_output_bytes(_check_u64(message_bytes), _check_u32(block_bytes))
+
+
 def _make_encoder_options(
-    source_policy: SourcePolicy,
     isa_override: IsaOverride,
     pool_ptr: Optional[int],
     probe_workers: int = 1,
 ) -> WirehairV3EncoderOptions:
-    sp = _normalize_source_policy(source_policy)
     isa = _normalize_isa_override(isa_override)
     opts = WirehairV3EncoderOptions()
-    opts.struct_bytes = ctypes.sizeof(WirehairV3EncoderOptions)
-    opts.options_version = API_VERSION
-    opts.source_policy = int(sp)
     opts.isa_override = int(isa)
     if pool_ptr:
-        _LIB.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
     elif probe_workers > 1:
-        _LIB.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
     else:
-        opts.exec = WirehairV3Exec(0, 0, 1, 0)
-    opts.reserved = 0
+        opts.exec = WirehairV3Exec(0, 0, 1)
     return opts
 
 
@@ -433,19 +473,16 @@ def _make_decoder_options(
     extra = _check_u32(max_extra_repairs)
     isa = _normalize_isa_override(isa_override)
     opts = WirehairV3DecoderOptions()
-    opts.struct_bytes = ctypes.sizeof(WirehairV3DecoderOptions)
-    opts.options_version = API_VERSION
     opts.max_extra_repairs = extra
     opts.isa_override = int(isa)
     opts.external_output_buf = ctypes.c_void_p(ext_ptr)
     opts.external_output_bytes = int(ext_bytes)
     if pool_ptr:
-        _LIB.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
     elif probe_workers > 1:
-        _LIB.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
     else:
-        opts.exec = WirehairV3Exec(0, 0, 1, 0)
-    opts.reserved = 0
+        opts.exec = WirehairV3Exec(0, 0, 1)
     return opts
 
 
@@ -479,17 +516,14 @@ def _make_plan_options(
     isa = _normalize_isa_override(isa_override)
     p_cache = _check_u32(prefix_repair_cache)
     opts = WirehairV3PlanOptions()
-    opts.struct_bytes = ctypes.sizeof(WirehairV3PlanOptions)
-    opts.options_version = API_VERSION
     opts.isa_override = int(isa)
     opts.prefix_repair_cache = p_cache
     if pool_ptr:
-        _LIB.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_pool_exec(ctypes.c_void_p(pool_ptr), ctypes.byref(opts.exec))
     elif probe_workers > 1:
-        _LIB.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
+        _SUPPORT.wh3_py_probe_exec(int(probe_workers), ctypes.byref(opts.exec))
     else:
-        opts.exec = WirehairV3Exec(0, 0, 1, 0)
-    opts.reserved = 0
+        opts.exec = WirehairV3Exec(0, 0, 1)
     return opts
 
 
@@ -505,6 +539,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
         isa_override: IsaOverride = IsaOverride.AUTO,
         prefix_repair_cache: int = 0,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
     ) -> None:
         self._owner_pid: int = os.getpid()
         self._lock = threading.RLock()
@@ -513,21 +548,16 @@ class EncoderPlan(_NonCopyableNativeMixin):
         self._refs: int = 1
         self._closed: bool = False
 
-        w_val = _check_workers(workers)
+        w_val = _worker_count(workers, pool)
         p_id = _check_u64(profile_id)
         k_val = _check_u32(block_count)
         s_val = _check_u32(seed)
         isa_val = _normalize_isa_override(isa_override)
         p_cache = _check_u32(prefix_repair_cache)
 
-        pool_ptr: Optional[int] = None
+        pool_ref = _bind_pool(w_val, pool)
         try:
-            if w_val > 1:
-                pool = _LIB.wh3_py_pool_create(w_val)
-                if not pool:
-                    raise WirehairError(Result.INVALID_INPUT)
-                pool_ptr = int(pool)
-
+            pool_ptr = pool_ref.ptr if pool_ref else None
             raw_opts = _make_plan_options(isa_val, p_cache, pool_ptr)
             raw_req = WirehairV3PlanRequirements()
             _check(
@@ -541,7 +571,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
             )
             self._req = PlanRequirements._from_raw(raw_req)
 
-            arena = _LIB.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
+            arena = _SUPPORT.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
             if not arena:
                 raise MemoryError("failed to allocate Wirehair V3 plan arena")
             self._arena = int(arena)
@@ -565,8 +595,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
             self.close()
             raise
         finally:
-            if pool_ptr:
-                _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool_ptr))
+            del pool_ref
 
     @classmethod
     def requirements(
@@ -578,8 +607,9 @@ class EncoderPlan(_NonCopyableNativeMixin):
         isa_override: IsaOverride = IsaOverride.AUTO,
         prefix_repair_cache: int = 0,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
     ) -> PlanRequirements:
-        w_val = _check_workers(workers)
+        w_val = _worker_count(workers, pool)
         p_id = _check_u64(profile_id)
         k_val = _check_u32(block_count)
         s_val = _check_u32(seed)
@@ -615,7 +645,7 @@ class EncoderPlan(_NonCopyableNativeMixin):
                 arena_to_free = self._arena
                 self._arena = None
         if arena_to_free:
-            _LIB.wh3_py_aligned_free(ctypes.c_void_p(arena_to_free))
+            _SUPPORT.wh3_py_aligned_free(ctypes.c_void_p(arena_to_free))
 
     def close(self) -> None:
         _check_owner_pid(self._owner_pid, "EncoderPlan")
@@ -653,33 +683,29 @@ class EncoderPlan(_NonCopyableNativeMixin):
         descriptor: Descriptor,
         message: bytes | bytearray | memoryview,
         *,
-        source_policy: SourcePolicy = SourcePolicy.OWNED_COPY,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
     ) -> "Encoder":
         _check_owner_pid(self._owner_pid, "EncoderPlan")
         return Encoder(
             descriptor,
             message,
-            source_policy=source_policy,
             isa_override=isa_override,
             workers=workers,
+            pool=pool,
             plan=self,
         )
 
 
 def _free_encoder_native(
-    borrowed_buf: Optional[int],
     arena: Optional[int],
-    pool: Optional[int],
+    pool: Optional[_PoolHandle],
     plan_ref: Optional[EncoderPlan],
 ) -> None:
-    if borrowed_buf:
-        _LIB.wh3_py_aligned_free(ctypes.c_void_p(borrowed_buf))
     if arena:
-        _LIB.wh3_py_aligned_free(ctypes.c_void_p(arena))
-    if pool:
-        _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool))
+        _SUPPORT.wh3_py_aligned_free(ctypes.c_void_p(arena))
+    del pool
     if plan_ref is not None:
         plan_ref._release_ref()
 
@@ -692,9 +718,9 @@ class Encoder(_NonCopyableNativeMixin):
         descriptor: Descriptor,
         message: bytes | bytearray | memoryview,
         *,
-        source_policy: SourcePolicy = SourcePolicy.PREPARED_FAST,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
         plan: Optional[EncoderPlan] = None,
     ) -> None:
         self._owner_pid: int = os.getpid()
@@ -707,8 +733,7 @@ class Encoder(_NonCopyableNativeMixin):
 
         self._raw: Optional[int] = None
         self._arena: Optional[int] = None
-        self._borrowed_buf: Optional[int] = None
-        self._pool: Optional[int] = None
+        self._pool: Optional[_PoolHandle] = None
         self._plan_ref: Optional[EncoderPlan] = None
         self._desc = descriptor
 
@@ -719,8 +744,7 @@ class Encoder(_NonCopyableNativeMixin):
                 raise TypeError("plan must be an EncoderPlan")
             _check_owner_pid(plan._owner_pid, "EncoderPlan")
 
-        w_val = _check_workers(workers)
-        sp_val = _normalize_source_policy(source_policy)
+        w_val = _worker_count(workers, pool)
         isa_val = _normalize_isa_override(isa_override)
 
         msg_ptr, msg_len, _keep = _as_readable_buffer(message)
@@ -728,18 +752,14 @@ class Encoder(_NonCopyableNativeMixin):
             raise WirehairError(Result.INVALID_SIZE)
 
         try:
-            if w_val > 1:
-                pool = _LIB.wh3_py_pool_create(w_val)
-                if not pool:
-                    raise WirehairError(Result.INVALID_INPUT)
-                self._pool = int(pool)
+            self._pool = _bind_pool(w_val, pool)
 
             plan_raw_ptr: Optional[int] = None
             if plan is not None:
                 plan_raw_ptr = plan._retain()
                 self._plan_ref = plan
 
-            raw_opts = _make_encoder_options(sp_val, isa_val, self._pool)
+            raw_opts = _make_encoder_options(isa_val, self._pool.ptr if self._pool else None)
             raw_req = WirehairV3Requirements()
             if plan_raw_ptr is not None:
                 _check(
@@ -760,20 +780,10 @@ class Encoder(_NonCopyableNativeMixin):
                 )
             self._req = Requirements._from_raw(raw_req)
 
-            arena = _LIB.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
+            arena = _SUPPORT.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
             if not arena:
                 raise MemoryError("failed to allocate Wirehair V3 encoder arena")
             self._arena = int(arena)
-
-            init_msg_ptr = msg_ptr
-            if sp_val is SourcePolicy.BORROWED_IMMUTABLE:
-                # Copy into a C-owned buffer so C's borrowed_msg cannot dangle even if caller mutates input.
-                bcopy = _LIB.wh3_py_aligned_alloc(ARENA_ALIGNMENT, msg_len)
-                if not bcopy:
-                    raise MemoryError("failed to allocate Wirehair V3 borrowed input buffer")
-                ctypes.memmove(ctypes.c_void_p(bcopy), msg_ptr, msg_len)
-                self._borrowed_buf = int(bcopy)
-                init_msg_ptr = ctypes.c_void_p(self._borrowed_buf)
 
             enc_out = ctypes.c_void_p(0)
             if plan_raw_ptr is not None:
@@ -781,7 +791,7 @@ class Encoder(_NonCopyableNativeMixin):
                     _LIB.wirehair_v3_encoder_init_with_plan(
                         ctypes.c_void_p(plan_raw_ptr),
                         ctypes.byref(descriptor._raw),
-                        init_msg_ptr,
+                        msg_ptr,
                         ctypes.byref(raw_opts),
                         ctypes.c_void_p(self._arena),
                         self._req.arena_bytes,
@@ -792,7 +802,7 @@ class Encoder(_NonCopyableNativeMixin):
                 _check(
                     _LIB.wirehair_v3_encoder_init(
                         ctypes.byref(descriptor._raw),
-                        init_msg_ptr,
+                        msg_ptr,
                         ctypes.byref(raw_opts),
                         ctypes.c_void_p(self._arena),
                         self._req.arena_bytes,
@@ -813,9 +823,9 @@ class Encoder(_NonCopyableNativeMixin):
         descriptor: Descriptor,
         message: bytes | bytearray | memoryview,
         *,
-        source_policy: SourcePolicy = SourcePolicy.OWNED_COPY,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
     ) -> "Encoder":
         if not isinstance(plan, EncoderPlan):
             raise TypeError("plan must be an EncoderPlan")
@@ -823,9 +833,9 @@ class Encoder(_NonCopyableNativeMixin):
         return cls(
             descriptor,
             message,
-            source_policy=source_policy,
             isa_override=isa_override,
             workers=workers,
+            pool=pool,
             plan=plan,
         )
 
@@ -834,9 +844,9 @@ class Encoder(_NonCopyableNativeMixin):
         cls,
         descriptor: Descriptor,
         *,
-        source_policy: SourcePolicy = SourcePolicy.PREPARED_FAST,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
         plan: Optional[EncoderPlan] = None,
     ) -> Requirements:
         if not isinstance(descriptor, Descriptor):
@@ -845,10 +855,9 @@ class Encoder(_NonCopyableNativeMixin):
             if not isinstance(plan, EncoderPlan):
                 raise TypeError("plan must be an EncoderPlan")
             _check_owner_pid(plan._owner_pid, "EncoderPlan")
-        w_val = _check_workers(workers)
-        sp_val = _normalize_source_policy(source_policy)
+        w_val = _worker_count(workers, pool)
         isa_val = _normalize_isa_override(isa_override)
-        raw_opts = _make_encoder_options(sp_val, isa_val, None, probe_workers=w_val)
+        raw_opts = _make_encoder_options(isa_val, None, probe_workers=w_val)
         raw_req = WirehairV3Requirements()
         if plan is not None:
             # P0-04: Retain plan across GIL-free FFI call so concurrent plan.close() cannot free it.
@@ -890,27 +899,25 @@ class Encoder(_NonCopyableNativeMixin):
     def _exit_shared(self) -> None:
         _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
-        borrowed = arena = pool = None
+        arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
         with self._cond:
             self._readers -= 1
             if self._readers == 0:
                 if self._closing and not self._mutating and not self._freed:
                     self._freed = True
-                    borrowed, arena, pool, plan_ref = (
-                        self._borrowed_buf,
+                    arena, pool, plan_ref = (
                         self._arena,
                         self._pool,
                         self._plan_ref,
                     )
-                    self._borrowed_buf = None
                     self._arena = None
                     self._pool = None
                     self._plan_ref = None
                     do_free = True
                 self._cond.notify_all()
         if do_free:
-            _free_encoder_native(borrowed, arena, pool, plan_ref)
+            _free_encoder_native(arena, pool, plan_ref)
 
     def _enter_exclusive(self) -> ctypes.c_void_p:
         _check_owner_pid(self._owner_pid, "Encoder")
@@ -929,52 +936,48 @@ class Encoder(_NonCopyableNativeMixin):
     def _exit_exclusive(self) -> None:
         _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
-        borrowed = arena = pool = None
+        arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
         with self._cond:
             self._mutating = False
             self._mutating_thread = None
             if self._closing and self._readers == 0 and not self._freed:
                 self._freed = True
-                borrowed, arena, pool, plan_ref = (
-                    self._borrowed_buf,
+                arena, pool, plan_ref = (
                     self._arena,
                     self._pool,
                     self._plan_ref,
                 )
-                self._borrowed_buf = None
                 self._arena = None
                 self._pool = None
                 self._plan_ref = None
                 do_free = True
             self._cond.notify_all()
         if do_free:
-            _free_encoder_native(borrowed, arena, pool, plan_ref)
+            _free_encoder_native(arena, pool, plan_ref)
 
     def close(self) -> None:
         _check_owner_pid(self._owner_pid, "Encoder")
         do_free = False
-        borrowed = arena = pool = None
+        arena = pool = None
         plan_ref: Optional[EncoderPlan] = None
         with self._cond:
             self._closing = True
             self._raw = None
             if not self._mutating and self._readers == 0 and not self._freed:
                 self._freed = True
-                borrowed, arena, pool, plan_ref = (
-                    self._borrowed_buf,
+                arena, pool, plan_ref = (
                     self._arena,
                     self._pool,
                     self._plan_ref,
                 )
-                self._borrowed_buf = None
                 self._arena = None
                 self._pool = None
                 self._plan_ref = None
                 do_free = True
             self._cond.notify_all()
         if do_free:
-            _free_encoder_native(borrowed, arena, pool, plan_ref)
+            _free_encoder_native(arena, pool, plan_ref)
 
     def __enter__(self) -> "Encoder":
         _check_owner_pid(self._owner_pid, "Encoder")
@@ -1000,28 +1003,6 @@ class Encoder(_NonCopyableNativeMixin):
     def info(self) -> Requirements:
         _check_owner_pid(self._owner_pid, "Encoder")
         return self._req
-
-    def encode_block(self) -> None:
-        _check_owner_pid(self._owner_pid, "Encoder")
-        raw_ptr = self._enter_exclusive()
-        try:
-            _check(_LIB.wirehair_v3_encoder_encode_block(raw_ptr))
-        finally:
-            self._exit_exclusive()
-
-    def detach_input(self) -> None:
-        _check_owner_pid(self._owner_pid, "Encoder")
-        raw_ptr = self._enter_exclusive()
-        borrowed_to_free: Optional[int] = None
-        try:
-            _check(_LIB.wirehair_v3_encoder_detach_input(raw_ptr))
-            with self._cond:
-                borrowed_to_free = self._borrowed_buf
-                self._borrowed_buf = None
-        finally:
-            self._exit_exclusive()
-            if borrowed_to_free:
-                _LIB.wh3_py_aligned_free(ctypes.c_void_p(borrowed_to_free))
 
     def emit_packet_into(self, packet_id: int, out_buf: bytearray | memoryview) -> int:
         """Emit systematic or repair `packet_id` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
@@ -1088,66 +1069,53 @@ class Encoder(_NonCopyableNativeMixin):
         n = self.emit_repair_into(rid, buf)
         return bytes(buf[:n])
 
-    def emit_repair_batch_into(
-        self,
-        repair_ids: Iterable[int],
-        flat_out: bytearray | memoryview,
-    ) -> int:
-        """Emit a batch of repair packets into contiguous `flat_out` (GIL-free; caller must hold exclusive access to `flat_out`)."""
-        _check_owner_pid(self._owner_pid, "Encoder")
-        ids_list = [_check_u32(x) for x in repair_ids]
-        count = len(ids_list)
-        if count == 0:
-            raw_ptr = self._enter_shared()
-            self._exit_shared()
-            return 0
-        if count > 0xFFFFFFFF:
-            raise WirehairError(Result.INVALID_SIZE)
-        stride = self._req.block_bytes
-        ptr, cap, _keep = _as_writable_buffer(flat_out)
-        if cap < count * stride:
-            raise WirehairError(Result.BUFFER_TOO_SMALL)
-        ids_arr = (ctypes.c_uint32 * count)(*ids_list)
-        raw_ptr = self._enter_shared()
+    def _emit_strided(self, first, ids, count, out_buf, stride_bytes):
+        raw = self._enter_shared()
         try:
-            _check(
-                _LIB.wh3_py_emit_repair_batch_flat(
-                    raw_ptr,
-                    ids_arr,
-                    ptr,
-                    count,
-                    stride,
-                )
-            )
+            stride = _check_nonbool_int(stride_bytes) or self._desc.block_bytes
+            if stride < self._desc.block_bytes or stride > ctypes.c_size_t(-1).value:
+                raise WirehairError(Result.INVALID_SIZE)
+            dst, n, keep = _as_writable_buffer(out_buf)
+            if count and stride > ctypes.c_size_t(-1).value // count:
+                raise WirehairError(Result.INVALID_SIZE)
+            if count and stride > n // count:
+                raise WirehairError(Result.BUFFER_TOO_SMALL)
+            if ids is None:
+                _check(_LIB.wirehair_v3_encoder_emit_range(raw, first, count, dst, stride))
+            else:
+                ptr, _, keep_ids = _as_writable_buffer(ids)
+                if ptr.value and ptr.value % ctypes.alignment(ctypes.c_uint32):
+                    raise WirehairError(Result.INVALID_INPUT)
+                _check(_LIB.wirehair_v3_encoder_emit_repairs(raw, ptr, count, dst, stride))
         finally:
             self._exit_shared()
-        return count * stride
 
-    def emit_repair_batch(self, repair_ids: Iterable[int]) -> list[bytes]:
-        _check_owner_pid(self._owner_pid, "Encoder")
-        ids_list = [_check_u32(x) for x in repair_ids]
-        if self._closing or not self._raw:
-            raise WirehairError(Result.INVALID_INPUT)
-        count = len(ids_list)
-        if count == 0:
-            return []
-        stride = self._req.block_bytes
-        flat = bytearray(count * stride)
-        self.emit_repair_batch_into(ids_list, flat)
-        return [bytes(flat[i * stride : (i + 1) * stride]) for i in range(count)]
+    def emit_range_into(self, first_repair_id: int, count: int, out_buf, stride_bytes: int = 0) -> None:
+        """Write consecutive repairs. Zero stride packs the blocks."""
+        self._emit_strided(_check_u32(first_repair_id), None, _check_u32(count), out_buf, stride_bytes)
+
+    def emit_repairs_into(self, repair_ids, out_buf, stride_bytes: int = 0) -> None:
+        """Pass contiguous native uint32 IDs (array('I')) directly to C.
+
+        Keep the ID and destination buffers exclusively accessible until return.
+        """
+        with memoryview(repair_ids) as ids:
+            if (ids.ndim != 1 or not ids.c_contiguous or ids.itemsize != 4
+                    or ids.format not in ("I", "@I", "=I", "L")):
+                raise TypeError("repair_ids must be a contiguous native uint32 buffer")
+            self._emit_strided(0, ids, _check_u32(len(ids)), out_buf, stride_bytes)
 
 
 def _free_decoder_native(
     arena: Optional[int],
     ext_buf: Optional[int],
-    pool: Optional[int],
+    pool: Optional[_PoolHandle],
 ) -> None:
     if arena:
-        _LIB.wh3_py_aligned_free(ctypes.c_void_p(arena))
+        _SUPPORT.wh3_py_aligned_free(ctypes.c_void_p(arena))
     if ext_buf:
-        _LIB.wh3_py_aligned_free(ctypes.c_void_p(ext_buf))
-    if pool:
-        _LIB.wh3_py_pool_destroy(ctypes.c_void_p(pool))
+        _SUPPORT.wh3_py_aligned_free(ctypes.c_void_p(ext_buf))
+    del pool
 
 
 def _on_slot_arr_finalized(
@@ -1214,13 +1182,16 @@ class ReservedSlot(_NonCopyableNativeMixin):
 
     def commit(self, packet_id: int, data_bytes: int) -> bool:
         # P1-11 & P0-R3-01: Normalize/validate arguments outside `_slot_lock` so reentrant
-        # `__index__()` callbacks cannot self-deadlock and failed commit() calls remain retryable.
+        # `__index__()` callbacks cannot self-deadlock during validation. A wrong length retires the slot.
         _check_owner_pid(self._owner_pid, "ReservedSlot")
         pid = _check_u32(packet_id)
         dbytes = _check_nonbool_int(data_bytes)
+        if dbytes != self._decoder._expected_packet_bytes(pid):
+            self.abort()
+            raise WirehairError(Result.INVALID_SIZE)
         # Keep references to revoked/replaced views & exporter until AFTER releasing `_slot_lock`
         # and decoder locks so user weakref callbacks on `slot.payload` or `slot.payload.obj`
-        # calling `slot.release()` / `slot.commit()` never self-deadlock.
+        # calling `slot.abort()` / `slot.commit()` never self-deadlock.
         old_mv: Optional[memoryview] = None
         old_buf: Optional[_SlotBuffer] = None
         me = threading.get_ident()
@@ -1232,12 +1203,6 @@ class ReservedSlot(_NonCopyableNativeMixin):
                 try:
                     if self._committed or self._mv is None or self._buf is None or self._token is None:
                         raise WirehairError(Result.INVALID_INPUT)
-                    if (
-                        dbytes < 0
-                        or dbytes > self._capacity
-                        or dbytes != self._decoder._expected_packet_bytes(pid)
-                    ):
-                        raise WirehairError(Result.INVALID_SIZE)
                     raw_ptr = self._decoder._enter_exclusive()
                     lease_released = False
                     try:
@@ -1289,7 +1254,7 @@ class ReservedSlot(_NonCopyableNativeMixin):
             old_mv = None
             old_buf = None
 
-    def release(self) -> None:
+    def abort(self) -> None:
         _check_owner_pid(self._owner_pid, "ReservedSlot")
         old_mv: Optional[memoryview] = None
         old_buf: Optional[_SlotBuffer] = None
@@ -1348,7 +1313,7 @@ class ReservedSlot(_NonCopyableNativeMixin):
                                 self._finalizer.detach()
                             except BaseException:
                                 pass
-                            _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, self._slot_id, 0, 0)
+                            _LIB.wirehair_v3_decoder_abort_slot(raw_ptr, self._slot_id)
                     finally:
                         if raw_ptr is not None:
                             self._decoder._exit_exclusive(lease_delta=-1 if lease_released else 0)
@@ -1365,7 +1330,7 @@ class ReservedSlot(_NonCopyableNativeMixin):
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.release()
+        self.abort()
 
 
 class Decoder(_NonCopyableNativeMixin):
@@ -1378,6 +1343,7 @@ class Decoder(_NonCopyableNativeMixin):
         max_extra_repairs: int = 16,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
         use_external_output: bool = False,
     ) -> None:
         self._owner_pid: int = os.getpid()
@@ -1393,25 +1359,21 @@ class Decoder(_NonCopyableNativeMixin):
         self._arena: Optional[int] = None
         self._ext_buf: Optional[int] = None
         self._ext_bytes: int = 0
-        self._pool: Optional[int] = None
+        self._pool: Optional[_PoolHandle] = None
         self._desc = descriptor
 
         if not isinstance(descriptor, Descriptor):
             raise TypeError("descriptor must be a Descriptor")
-        w_val = _check_workers(workers)
+        w_val = _worker_count(workers, pool)
         extra_val = _check_u32(max_extra_repairs)
         isa_val = _normalize_isa_override(isa_override)
 
         try:
-            if w_val > 1:
-                pool = _LIB.wh3_py_pool_create(w_val)
-                if not pool:
-                    raise WirehairError(Result.INVALID_INPUT)
-                self._pool = int(pool)
+            self._pool = _bind_pool(w_val, pool)
 
             if use_external_output:
                 ext_bytes = descriptor.block_count * descriptor.block_bytes
-                ext_ptr = _LIB.wh3_py_aligned_alloc(ARENA_ALIGNMENT, ext_bytes)
+                ext_ptr = _SUPPORT.wh3_py_aligned_alloc(ARENA_ALIGNMENT, ext_bytes)
                 if not ext_ptr:
                     raise MemoryError("failed to allocate external output buffer")
                 self._ext_buf = int(ext_ptr)
@@ -1420,7 +1382,7 @@ class Decoder(_NonCopyableNativeMixin):
             raw_opts = _make_decoder_options(
                 extra_val,
                 isa_val,
-                self._pool,
+                self._pool.ptr if self._pool else None,
                 self._ext_buf or 0,
                 self._ext_bytes,
             )
@@ -1434,7 +1396,7 @@ class Decoder(_NonCopyableNativeMixin):
             )
             self._req = Requirements._from_raw(raw_req)
 
-            arena = _LIB.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
+            arena = _SUPPORT.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
             if not arena:
                 raise MemoryError("failed to allocate Wirehair V3 decoder arena")
             self._arena = int(arena)
@@ -1464,22 +1426,18 @@ class Decoder(_NonCopyableNativeMixin):
         max_extra_repairs: int = 16,
         isa_override: IsaOverride = IsaOverride.AUTO,
         workers: int = 1,
+        pool: Optional[ThreadPool] = None,
         use_external_output: bool = False,
     ) -> Requirements:
         if not isinstance(descriptor, Descriptor):
             raise TypeError("descriptor must be a Descriptor")
-        w_val = _check_workers(workers)
+        w_val = _worker_count(workers, pool)
         extra_val = _check_u32(max_extra_repairs)
         isa_val = _normalize_isa_override(isa_override)
-        ext_ptr = ARENA_ALIGNMENT if use_external_output else 0
-        ext_bytes = (
-            descriptor.block_count * descriptor.block_bytes
-            if use_external_output
-            else 0
-        )
         raw_opts = _make_decoder_options(
-            extra_val, isa_val, None, ext_ptr, ext_bytes, probe_workers=w_val
+            extra_val, isa_val, None, 0, 0, probe_workers=w_val
         )
+        raw_opts.use_external_output = int(use_external_output)
         raw_req = WirehairV3Requirements()
         _check(
             _LIB.wirehair_v3_decoder_requirements(
@@ -1514,7 +1472,7 @@ class Decoder(_NonCopyableNativeMixin):
                 self._abandoned_slots = []
         raw_ptr = ctypes.c_void_p(raw_val)
         for sid in abandoned:
-            _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, sid, 0, 0)
+            _LIB.wirehair_v3_decoder_abort_slot(raw_ptr, sid)
         return raw_ptr
 
     def _try_enter_exclusive_for_release(self) -> Optional[ctypes.c_void_p]:
@@ -1694,7 +1652,7 @@ class Decoder(_NonCopyableNativeMixin):
             try:
                 res = ReservedSlot(self, int(slot.value), addr, int(cap.value))
             except BaseException:
-                _LIB.wirehair_v3_decoder_commit_slot(raw_ptr, int(slot.value), 0, 0)
+                _LIB.wirehair_v3_decoder_abort_slot(raw_ptr, int(slot.value))
                 raise
             leased = True
             return res
@@ -1712,6 +1670,21 @@ class Decoder(_NonCopyableNativeMixin):
         if rc == Result.NEED_MORE:
             return False
         raise WirehairError(rc)
+
+    def message_view(self) -> memoryview:
+        """Read-only view. Derived views retain storage even after close()."""
+        raw = self._enter_exclusive()
+        leased = False
+        try:
+            ptr, size = ctypes.c_void_p(), ctypes.c_uint64()
+            _check(_LIB.wirehair_v3_decoder_message_view(raw, ctypes.byref(ptr), ctypes.byref(size)))
+            backing = (ctypes.c_ubyte * size.value).from_address(ptr.value)
+            view = memoryview(backing).cast("B").toreadonly()
+            weakref.finalize(backing, self._release_lease_only)
+            leased = True
+            return view
+        finally:
+            self._exit_exclusive(lease_delta=int(leased))
 
     def recover_into(self, out_buf: bytearray | memoryview) -> int:
         """Recover full decoded message into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""

@@ -536,13 +536,11 @@ struct Wh3EncoderBase {
     bool                      encoded_ready;
     bool                      use_direct_w;
     uint8_t                   pad0;
-    WirehairV3SourcePolicy    source_policy;
     WirehairV3Exec            exec;
     const Wh3KernelTable*     kernels;
     Wh3EmitDirectWFn          direct_w_fn;
     const Wh3EncoderPlanBase* ext_plan;
-    const uint8_t*            borrowed_msg;
-    uint8_t*                  owned_msg;     // [K * block_bytes] for Direct-W OwnedCopy / post-detach BorrowedImmutable
+    uint8_t*                  owned_msg;     // [K * block_bytes] for Direct-W
     const uint8_t**           src_ptrs;      // [K] persistent source pointer array for plan-backed encoders
     uint8_t*                  arena_base;
     size_t                    arena_cap;
@@ -556,7 +554,7 @@ struct Wh3EncoderBase {
     uint8_t*                  plan_ws;          // compiled SymbolicEncoderPlan + strip worker scratch (standalone only)
     size_t                    plan_ws_bytes;
     const void*               compiled_plan;    // CompiledSystemT<uint16_t or uint32_t>*
-    uint8_t*                  exec_scratch;     // W_eff worker scratch slices for encode_block()
+    uint8_t*                  exec_scratch;     // W_eff worker scratch slices for initialization
     size_t                    exec_scratch_per_worker;
     uint32_t                  max_strip_workers;
     mutable std::atomic<uint32_t> emit_scratch_claim;
@@ -593,7 +591,8 @@ struct Wh3DecoderBase {
     bool                   decoded_ready;
     bool                   repair_hash_initialized;
     uint8_t                preval_stack_mode;
-    uint8_t                pad_flags[2];
+    bool                   corrupt;
+    const uint8_t*         check_repair; // transient extra equation after decode
 
     // Per-systematic-ID state, 1-bit free-slot bitmap & 2-bit slot state
     uint64_t*              sys_received_bits;
@@ -627,6 +626,7 @@ struct Wh3DecoderBase {
     uint32_t               sys_received_count;
 
     // Solver scratch workspace (comp_ws safe during NeedMore; preval_ws safe for rx_ids/rx_slots; full exec_ws for Phase 4!)
+    uint8_t*               small_inputs;
     uint8_t*               comp_ws;
     size_t                 comp_ws_bytes;
     uint8_t*               preval_ws;
@@ -711,7 +711,6 @@ WirehairV3Result wh3_pc_plan_compile(Wh3EncoderPlanBase* plan,
 bool wh3_pc_encoder_layout_with_plan(const Wh3EncoderPlanBase& ext_plan,
                                      uint32_t block_bytes,
                                      uint32_t final_block_bytes,
-                                     WirehairV3SourcePolicy source_policy,
                                      uint32_t max_workers,
                                      Wh3LayoutPlanner& layout,
                                      Wh3EncoderBase* enc) noexcept;
@@ -724,7 +723,7 @@ bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
                            Wh3EncoderBase* enc) noexcept;
 
 WirehairV3Result wh3_pc_encoder_compile_plan(Wh3EncoderBase* enc) noexcept;
-WirehairV3Result wh3_pc_encoder_encode(Wh3EncoderBase* enc) noexcept;
+WirehairV3Result wh3_pc_encoder_encode(Wh3EncoderBase* enc, const uint8_t* message) noexcept;
 void wh3_pc_encoder_scrub_temp_ptrs(Wh3EncoderBase* enc) noexcept;
 
 WirehairV3Result wh3_pc_encoder_emit_single(const Wh3EncoderBase* enc,
@@ -732,10 +731,24 @@ WirehairV3Result wh3_pc_encoder_emit_single(const Wh3EncoderBase* enc,
                                             uint8_t* out,
                                             uint32_t out_bytes) noexcept;
 
-WirehairV3Result wh3_pc_encoder_emit_repair_batch(const Wh3EncoderBase* enc,
-                                                  const uint32_t* repair_ids,
-                                                  void* const* repairs_out,
-                                                  uint32_t count) noexcept;
+struct RepairIds {
+    const uint32_t* ids; // null for a range
+    uint32_t first;
+
+    uint32_t operator[](size_t i) const noexcept { return ids ? ids[i] : first + static_cast<uint32_t>(i); }
+    const uint32_t* at(size_t i) const noexcept { return ids ? ids + i : nullptr; }
+};
+
+struct RepairOutput {
+    uint8_t* base;
+    size_t stride;
+
+    uint8_t* operator[](size_t i) const noexcept { return base + i * stride; }
+    RepairOutput slice(size_t i) const noexcept { return {(*this)[i], stride}; }
+};
+
+WirehairV3Result wh3_pc_encoder_emit(const Wh3EncoderBase* enc, RepairIds repair_ids,
+                                    RepairOutput repairs_out, uint32_t count) noexcept;
 
 bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
                            uint32_t block_bytes,

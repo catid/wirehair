@@ -145,7 +145,6 @@ inline void require_v3_ingest(WirehairV3Result r, const char* op, uint32_t K) {
     }
 }
 
-
 inline uint64_t bench_splitmix64(uint64_t& state) noexcept {
     uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -570,19 +569,13 @@ void emit_batch_chunked(
     uint32_t total_count,
     uint32_t S,
     uint8_t* batch_buf,
-    uint32_t batch_cap,
-    uint32_t* ids_scratch,
-    void** ptrs_scratch)
+    uint32_t batch_cap)
 {
     uint32_t done = 0u;
     while (done < total_count) {
         const uint32_t cnt = (total_count - done < batch_cap) ? (total_count - done) : batch_cap;
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            ids_scratch[i]  = start_id + done + i;
-            ptrs_scratch[i] = batch_buf + static_cast<size_t>(i) * S;
-        }
-        require_v3(wirehair_v3_encoder_emit_repair_batch(enc, ids_scratch, ptrs_scratch, cnt, S),
-                   "encoder_emit_repair_batch", K);
+        require_v3(wirehair_v3_encoder_emit_range(enc, start_id + done, cnt, batch_buf, S),
+                   "encoder_emit_range", K);
         done += cnt;
     }
 }
@@ -735,15 +728,10 @@ CellResult bench_cell(
                "descriptor_init", K);
 
     WirehairV3EncoderOptions eopts{};
-    eopts.struct_bytes    = sizeof(eopts);
-    eopts.options_version = WIREHAIR_V3_API_VERSION;
-    eopts.source_policy   = WirehairV3Source_BorrowedImmutable;
     eopts.isa_override    = isa_ov;
     eopts.exec            = ex;
 
     WirehairV3DecoderOptions dopts{};
-    dopts.struct_bytes          = sizeof(dopts);
-    dopts.options_version       = WIREHAIR_V3_API_VERSION;
     dopts.max_extra_repairs     = kMaxExtraRepairs;
     dopts.isa_override          = isa_ov;
     dopts.external_output_buf   = out.ptr;
@@ -754,7 +742,17 @@ CellResult bench_cell(
     require_v3(wirehair_v3_encoder_requirements(&desc, &eopts, &ereq), "encoder_requirements", K);
     require_v3(wirehair_v3_decoder_requirements(&desc, &dopts, &dreq), "decoder_requirements", K);
 
-    AlignedBuf earena(static_cast<size_t>(ereq.arena_bytes));
+    WirehairV3PlanOptions popts{};
+    popts.exec = ex;
+    popts.isa_override = isa_ov;
+    WirehairV3PlanRequirements preq{};
+    WirehairV3EncoderPlan* plan = nullptr;
+    require_v3(wirehair_v3_plan_requirements(0, K, desc.seed, &popts, &preq), "plan_requirements", K);
+    AlignedBuf plan_arena(preq.arena_bytes);
+    require_v3(wirehair_v3_plan_init(0, K, desc.seed, &popts, plan_arena.ptr, plan_arena.len, &plan), "plan_init", K);
+    WirehairV3Requirements warm_req{};
+    require_v3(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &eopts, &warm_req), "warm_requirements", K);
+    AlignedBuf earena(static_cast<size_t>(std::max(ereq.arena_bytes, warm_req.arena_bytes)));
     AlignedBuf darena(static_cast<size_t>(dreq.arena_bytes));
     if (earena.len > 0) std::memset(earena.ptr, 0, earena.len);
     if (darena.len > 0) std::memset(darena.ptr, 0, darena.len);
@@ -790,8 +788,6 @@ CellResult bench_cell(
     const uint32_t emit_cnt   = (K < 4096u) ? K : 4096u;
     const uint32_t batch_cap  = 4096u;
     AlignedBuf batch_buf(static_cast<size_t>(batch_cap) * S);
-    std::vector<uint32_t> batch_ids(batch_cap);
-    std::vector<void*>    batch_ptrs(batch_cap);
 
     // P2A-P0-10: Build independent single-repair reference digests for timed cold, warm, and emit_batch outputs!
     const uint32_t last_chunk_start = ((n_rep_emit - 1u) / batch_cap) * batch_cap;
@@ -832,12 +828,8 @@ CellResult bench_cell(
             while (done < n_rep_emit) {
                 const uint32_t cnt = (n_rep_emit - done < batch_cap) ? (n_rep_emit - done) : batch_cap;
                 std::memset(batch_buf.ptr, 0xB7, static_cast<size_t>(cnt) * S);
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    batch_ids[i]  = K + done + i;
-                    batch_ptrs[i] = batch_buf.ptr + static_cast<size_t>(i) * S;
-                }
-                require_v3(wirehair_v3_encoder_emit_repair_batch(enc, batch_ids.data(), batch_ptrs.data(), cnt, S),
-                           "encoder_emit_repair_batch(multichunk_chk)", K);
+                require_v3(wirehair_v3_encoder_emit_range(enc, K + done, cnt, batch_buf.ptr, S),
+                           "encoder_emit_range(multichunk_chk)", K);
                 const uint32_t probes[3] = {0u, cnt / 2u, cnt - 1u};
                 for (uint32_t pi = 0u; pi < 3u; ++pi) {
                     const uint32_t off_i = probes[pi];
@@ -889,7 +881,7 @@ CellResult bench_cell(
     for (int it = -1; it < reps; ++it) {
         const bool record = (it >= 0);
 
-        // (a) Cold `encoder_init + emit_repair_batch(n_rep_emit)` (exact match vs WH1/WH2 Enc+Emit!)
+        // (a) Cold `encoder_init + emit_range(n_rep_emit)` (exact match vs WH1/WH2 Enc+Emit!)
         std::memset(batch_buf.ptr, static_cast<int>(0xC1u ^ static_cast<uint32_t>(it + 1)),
                     static_cast<size_t>(last_chunk_cnt) * S);
         WirehairV3Encoder* c_enc = nullptr;
@@ -900,7 +892,7 @@ CellResult bench_cell(
             require_v3(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts, earena.ptr, earena.len, &c_enc),
                        "encoder_init(cold)", K);
             if (stage_prof) tc_init = std::chrono::steady_clock::now();
-            emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+            emit_batch_chunked(c_enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap);
             tc1 = std::chrono::steady_clock::now();
         }
         verify_batch_slice_against_digests(batch_buf.ptr, last_chunk_cnt, S, ref_last_digests, "cold_enc", K, it);
@@ -913,16 +905,17 @@ CellResult bench_cell(
         }
         enc = c_enc;
 
-        // (b) Warm reusable-plan `encode_block` + `emit_repair_batch(n_rep_emit)`
+        // (b) Warm reusable-plan `init_with_plan` + `emit_range(n_rep_emit)`
         std::memset(batch_buf.ptr, static_cast<int>(0xD2u ^ static_cast<uint32_t>(it + 1)),
                     static_cast<size_t>(last_chunk_cnt) * S);
         std::chrono::steady_clock::time_point tw0, tw_prep, tw1;
         {
             HotAllocGuard guard;
             tw0 = std::chrono::steady_clock::now();
-            require_v3(wirehair_v3_encoder_encode_block(enc), "encoder_encode_block", K);
+            require_v3(wirehair_v3_encoder_init_with_plan(plan, &desc, msg.ptr, &eopts, earena.ptr,
+                                                       earena.len, &enc), "encoder_init_with_plan", K);
             tw_prep = std::chrono::steady_clock::now();
-            emit_batch_chunked(enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+            emit_batch_chunked(enc, K, K, n_rep_emit, S, batch_buf.ptr, batch_cap);
             tw1 = std::chrono::steady_clock::now();
         }
         verify_batch_slice_against_digests(batch_buf.ptr, last_chunk_cnt, S, ref_last_digests, "warm_enc", K, it);
@@ -937,14 +930,14 @@ CellResult bench_cell(
             }
         }
 
-        // (c) `EmitBatch` (`emit_repair_batch` across `min(K, 4096)` repairs)
+        // (c) `EmitBatch` (`emit_range` across `min(K, 4096)` repairs)
         std::memset(batch_buf.ptr, static_cast<int>(0xE3u ^ static_cast<uint32_t>(it + 1)),
                     static_cast<size_t>(emit_cnt) * S);
         std::chrono::steady_clock::time_point te0, te1;
         {
             HotAllocGuard guard;
             te0 = std::chrono::steady_clock::now();
-            emit_batch_chunked(enc, K, K, emit_cnt, S, batch_buf.ptr, batch_cap, batch_ids.data(), batch_ptrs.data());
+            emit_batch_chunked(enc, K, K, emit_cnt, S, batch_buf.ptr, batch_cap);
             te1 = std::chrono::steady_clock::now();
         }
         verify_batch_slice_against_digests(batch_buf.ptr, emit_cnt, S, ref_emit_digests, "emit_batch", K, it);
@@ -1134,6 +1127,7 @@ bool parse_isa_arg(const char* s, WirehairV3IsaOverride* out) {
     if (std::strcmp(s, "avx512") == 0)      { *out = WirehairV3Isa_AVX512;      return true; }
     if (std::strcmp(s, "avx512_gfni") == 0) { *out = WirehairV3Isa_AVX512_GFNI; return true; }
     if (std::strcmp(s, "neon") == 0)        { *out = WirehairV3Isa_NEON;        return true; }
+    if (std::strcmp(s, "neon_sha3") == 0)   { *out = WirehairV3Isa_NEON_SHA3;   return true; }
     if (std::strcmp(s, "neon_pmull") == 0)  { *out = WirehairV3Isa_NEON_PMULL;  return true; }
     return false;
 }
@@ -1147,6 +1141,7 @@ const char* expected_isa_name(WirehairV3IsaOverride ov) noexcept {
         case WirehairV3Isa_AVX512:      return "AVX512";
         case WirehairV3Isa_AVX512_GFNI: return "AVX512_GFNI";
         case WirehairV3Isa_NEON:        return "NEON";
+        case WirehairV3Isa_NEON_SHA3:   return "NEON_SHA3";
         case WirehairV3Isa_NEON_PMULL:  return "NEON_PMULL";
         default:                        return nullptr;
     }
@@ -1236,7 +1231,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Usage: %s [--threads 1..63|all] [--loss 0..99] [--k K] [--s S] "
-                         "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon|neon_pmull] "
+                         "[--isa auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon|neon_pmull|neon_sha3] "
                          "[--pin auto|intra|xccd] [--stage-prof] [--csv] [--header] [--gate]\n",
                          argv[0]);
             return 1;

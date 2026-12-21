@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License.
 //
-// Stateful + Untrusted-Descriptor Fuzz Harness for Wirehair V3 (WIREHAIR_3.0, 24/24 C ABI Exports).
+// Stateful + Untrusted-Descriptor Fuzz Harness for Wirehair V3 (WIREHAIR_3.0, 26/26 C ABI Exports).
 
 #include "Wh3FuzzDriver.h"
 
@@ -115,7 +115,7 @@ bool ExerciseDiagnosticAndDescriptorSurface(
     wirehair_v3::fuzz::Input& input,
     std::string& failure)
 {
-    // Exports 1-2: wirehair_v3_result_string, wirehair_v3_active_isa_name
+    // wirehair_v3_result_string, wirehair_v3_active_isa_name
     for (int rc = -2; rc <= 16; ++rc) {
         const char* s = wirehair_v3_result_string(static_cast<WirehairV3Result>(rc));
         if (!s || s[0] == '\0') return Fail(failure, "result_string returned null/empty");
@@ -126,14 +126,14 @@ bool ExerciseDiagnosticAndDescriptorSurface(
     }
     for (int isa = -1; isa <= 12; ++isa) {
         const char* name = wirehair_v3_active_isa_name(static_cast<WirehairV3IsaOverride>(isa));
-        if (isa >= 0 && isa <= 8) {
-            if (!name || name[0] == '\0') return Fail(failure, "active_isa_name returned null/empty on valid ISA");
+        if (isa >= 0 && isa <= 9) {
+            if ((!name && isa <= 1) || (name && name[0] == '\0')) return Fail(failure, "active_isa_name returned null/empty on valid ISA");
         } else {
             if (name != nullptr) return Fail(failure, "active_isa_name failed to return nullptr on invalid ISA");
         }
     }
 
-    // Export 5: wirehair_v3_descriptor_validate on raw untrusted 32-byte wire prefix
+    // wirehair_v3_descriptor_validate on raw untrusted 32-byte wire prefix
     uint8_t wire_buf[WIREHAIR_V3_DESCRIPTOR_BYTES];
     std::memset(wire_buf, 0, sizeof(wire_buf));
     if (raw_size > 0u) {
@@ -172,13 +172,18 @@ bool VerifyDecodedOutput(
         std::memcmp(out.data(), expected_msg.data(), expected_msg.size()) != 0) {
         return Fail(failure, "decoder_recover payload mismatch");
     }
+    const void* view = nullptr;
+    if (wirehair_v3_decoder_message_view(dec, &view, &written) != WirehairV3_Success ||
+        written != expected_msg.size() || std::memcmp(view, out.data(), expected_msg.size()) != 0) {
+        return Fail(failure, "decoder_message_view mismatch");
+    }
     if (ext_out) {
         if (!ext_out->canaries_intact() ||
             std::memcmp(ext_out->ptr, expected_msg.data(), expected_msg.size()) != 0) {
             return Fail(failure, "external_output_buf mismatch or canary corruption");
         }
     }
-    // Check boundary & sampled blocks via wirehair_v3_decoder_recover_block (Export 24)
+    // Check boundary & sampled blocks via wirehair_v3_decoder_recover_block
     std::vector<uint8_t> blk(S, 0xBBu);
     const uint32_t sample_ids[3] = {0u, K / 2u, K - 1u};
     for (uint32_t idx = 0u; idx < 3u; ++idx) {
@@ -233,7 +238,7 @@ bool FuzzV3StatefulCase(
     const uint64_t msg_bytes = static_cast<uint64_t>(K - 1u) * S + final_bytes;
     uint32_t seed = input.U32();
 
-    // Exports 3-5: descriptor_init -> serialize -> validate
+    // descriptor_init -> serialize -> validate
     WirehairV3Descriptor desc{};
     if (wirehair_v3_descriptor_init(&desc, 0ULL, msg_bytes, S, seed) != WirehairV3_Success) {
         return Fail(failure, "descriptor_init failed on valid geometry");
@@ -252,10 +257,7 @@ bool FuzzV3StatefulCase(
     const bool use_mt = input.Bool();
     const bool use_plan = input.Bool();
     const bool use_ext_out = input.Bool();
-    const uint8_t pol_pick = input.U8() % 3u;
-    const WirehairV3SourcePolicy src_policy = (pol_pick == 0u)
-        ? WirehairV3Source_BorrowedImmutable
-        : ((pol_pick == 1u) ? WirehairV3Source_OwnedCopy : WirehairV3Source_PreparedFast);
+    const bool sequential = input.Bool();
     const WirehairV3IsaOverride isa_ov = input.Bool()
         ? WirehairV3Isa_Auto
         : WirehairV3Isa_Scalar;
@@ -270,18 +272,15 @@ bool FuzzV3StatefulCase(
     std::vector<uint8_t> msg(static_cast<size_t>(msg_bytes));
     FillDeterministicMessage(msg, (static_cast<uint64_t>(seed) << 16u) ^ msg_bytes);
 
-    // Exports 6-11: plan_requirements, plan_init, encoder_requirements(_with_plan), encoder_init(_with_plan)
+    // plan_requirements, plan_init, encoder_requirements(_with_plan), encoder_init(_with_plan)
     WirehairV3PlanOptions popts{};
-    popts.struct_bytes = sizeof(popts);
-    popts.options_version = WIREHAIR_V3_API_VERSION;
+
     popts.isa_override = isa_ov;
     popts.prefix_repair_cache = input.Bool() ? 32u : 0u;
     popts.exec = exec_cfg;
 
     WirehairV3EncoderOptions eopts{};
-    eopts.struct_bytes = sizeof(eopts);
-    eopts.options_version = WIREHAIR_V3_API_VERSION;
-    eopts.source_policy = src_policy;
+
     eopts.isa_override = isa_ov;
     eopts.exec = exec_cfg;
 
@@ -344,84 +343,35 @@ bool FuzzV3StatefulCase(
     }
     if (!enc) return true; // Extremely improbable 4 consecutive BadSeeds
 
-    // Export 12 & 13: wirehair_v3_encoder_encode_block & wirehair_v3_encoder_detach_input
-    std::vector<uint8_t> live_borrowed = msg;
-    if (src_policy == WirehairV3Source_BorrowedImmutable && input.Bool()) {
-        // Re-init on `live_borrowed` so we can mutate + encode_block() + detach_input() + poison `live_borrowed`!
-        if (use_plan) {
-            if (wirehair_v3_encoder_init_with_plan(
-                    plan, &desc, live_borrowed.data(), &eopts, enc_arena.ptr, enc_arena.len, &enc) != WirehairV3_Success) {
-                return Fail(failure, "re-init with plan on live_borrowed failed");
-            }
-        } else {
-            if (wirehair_v3_encoder_init(
-                    &desc, live_borrowed.data(), &eopts, enc_arena.ptr, enc_arena.len, &enc) != WirehairV3_Success) {
-                return Fail(failure, "re-init on live_borrowed failed");
-            }
-        }
-        live_borrowed[0] ^= 0x3Cu;
-        live_borrowed[live_borrowed.size() - 1u] ^= 0xA7u;
-        if (wirehair_v3_encoder_encode_block(enc) != WirehairV3_Success) {
-            return Fail(failure, "encode_block on BorrowedImmutable failed");
-        }
-        msg = live_borrowed;
-        if (input.Bool()) {
-            if (wirehair_v3_encoder_detach_input(enc) != WirehairV3_Success) {
-                return Fail(failure, "detach_input failed");
-            }
-            // Poison detached source buffer to trip ASan/mismatch if any dangling pointer survived!
-            std::memset(live_borrowed.data(), 0xDD, live_borrowed.size());
-            if (wirehair_v3_encoder_encode_block(enc) != WirehairV3_NotReady) {
-                return Fail(failure, "encode_block after detach_input must return NotReady");
-            }
-        }
-    } else if (src_policy != WirehairV3Source_BorrowedImmutable) {
-        if (wirehair_v3_encoder_encode_block(enc) != WirehairV3_NotReady) {
-            return Fail(failure, "encode_block on detached policy must return NotReady");
-        }
-        if (wirehair_v3_encoder_detach_input(enc) != WirehairV3_Success) {
-            return Fail(failure, "idempotent detach_input failed");
-        }
-    }
-
-    // Export 16: wirehair_v3_encoder_emit_repair_batch (including >1024 shuffled heapsort & overlap negative test)
+    // Range and shuffled list parity.
     {
         const bool big_batch = (S <= 64u) && ((input.U8() & 7u) == 0u);
         const uint32_t bcnt = big_batch ? 1029u : (1u + (input.U8() % 8u));
-        // Allocate +S trailing slack so `rptrs[0] + (S / 2)` stays 100% inside `flat` even when rptrs[0] is slot bcnt-1!
         std::vector<uint8_t> flat((static_cast<size_t>(bcnt) + 1u) * S);
         std::vector<uint32_t> rids(bcnt);
-        std::vector<void*> rptrs(bcnt);
         for (uint32_t i = 0u; i < bcnt; ++i) {
             const uint32_t perm = (i * 521u + 17u) % bcnt;
-            rids[i] = K + perm;
-            rptrs[i] = flat.data() + static_cast<size_t>(perm) * S;
+            rids[i] = K + (sequential ? i : perm);
         }
-        if (wirehair_v3_encoder_emit_repair_batch(enc, rids.data(), rptrs.data(), bcnt, S) != WirehairV3_Success) {
-            return Fail(failure, "disjoint shuffled emit_repair_batch failed");
+        if ((sequential ? wirehair_v3_encoder_emit_range(enc, K, bcnt, flat.data(), S)
+                        : wirehair_v3_encoder_emit_repairs(enc, rids.data(), bcnt, flat.data(), S)) != WirehairV3_Success) {
+            return Fail(failure, "disjoint shuffled emit_repairs failed");
         }
         std::vector<uint8_t> single(S);
         if (wirehair_v3_encoder_emit_repair(enc, rids[0], single.data(), S, nullptr) != WirehairV3_Success ||
-            std::memcmp(single.data(), rptrs[0], S) != 0) {
-            return Fail(failure, "emit_repair vs emit_repair_batch mismatch");
+            std::memcmp(single.data(), flat.data(), S) != 0) {
+            return Fail(failure, "emit_repair vs emit_repairs mismatch");
         }
-        if (bcnt >= 2u) {
-            void* saved = rptrs[bcnt - 1u];
-            rptrs[bcnt - 1u] = static_cast<uint8_t*>(rptrs[0]) + (S / 2u);
-            if (wirehair_v3_encoder_emit_repair_batch(enc, rids.data(), rptrs.data(), bcnt, S) != WirehairV3_InvalidInput) {
-                return Fail(failure, "overlapping emit_repair_batch must return InvalidInput");
-            }
-            rptrs[bcnt - 1u] = saved;
-        }
+        if (wirehair_v3_encoder_emit_repairs(enc, rids.data(), bcnt, flat.data(), S - 1) != WirehairV3_InvalidSize)
+            return Fail(failure, "short stride");
     }
 
-    // Exports 17-24: Decoder stateful op-stream (push_packet, reserve_slot, commit_slot, try_decode, recover, recover_block)
+    // Decoder stateful op-stream (push_packet, reserve_slot, commit_slot, try_decode, recover, recover_block)
     const uint32_t max_extra = input.U8() % 20u; // 0 -> default 16; 1..19 explicit
-    AlignedArena ext_out(static_cast<size_t>(K) * S);
+    AlignedArena ext_out(static_cast<size_t>(wirehair_v3_external_output_bytes(desc.message_bytes, S)));
 
     WirehairV3DecoderOptions dopts{};
-    dopts.struct_bytes = sizeof(dopts);
-    dopts.options_version = WIREHAIR_V3_API_VERSION;
+
     dopts.max_extra_repairs = max_extra;
     dopts.isa_override = isa_ov;
     dopts.external_output_buf = use_ext_out ? ext_out.ptr : nullptr;
@@ -471,7 +421,7 @@ bool FuzzV3StatefulCase(
                 return Fail(failure, "unexpected PoolFull after solved");
             }
         } else if (op == 3u) {
-            // Reserve zero-copy slot (Export 20)
+            // Reserve zero-copy slot
             uint32_t slot_id = 0u, cap = 0u;
             void* buf = nullptr;
             const WirehairV3Result rc = wirehair_v3_decoder_reserve_slot(dec, &slot_id, &buf, &cap);
@@ -480,12 +430,12 @@ bool FuzzV3StatefulCase(
                 held_slots.push_back({slot_id, buf, cap});
             }
         } else if (op == 4u && !held_slots.empty()) {
-            // Commit valid or 0/0 release on a held slot (Export 21)
+            // Commit or cancel a held slot.
             const size_t pick = input.U8() % held_slots.size();
             const HeldSlot hs = held_slots[pick];
             held_slots.erase(held_slots.begin() + static_cast<ptrdiff_t>(pick));
             if (input.Bool()) {
-                (void)wirehair_v3_decoder_commit_slot(dec, hs.slot, 0u, 0u);
+                (void)wirehair_v3_decoder_abort_slot(dec, hs.slot);
             } else {
                 uint32_t out_len = 0u;
                 if (wirehair_v3_encoder_emit_packet(enc, pid, hs.buf, hs.cap, &out_len) != WirehairV3_Success) {
@@ -514,13 +464,13 @@ bool FuzzV3StatefulCase(
                 const bool was_solved = solved;
                 const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dec, pid, pkt.data(), out_len);
                 if (!was_solved &&
-                    (rc == WirehairV3_Success || rc == WirehairV3_NeedMore || rc == WirehairV3_InvalidInput)) {
+                    (rc == WirehairV3_Success || rc == WirehairV3_NeedMore || rc == WirehairV3_CorruptPayload)) {
                     tainted_by_corrupt_packet = true;
                 }
                 if (rc == WirehairV3_Success) solved = true;
             }
         } else if (op == 6u) {
-            // Explicit try_decode (Export 22)
+            // Explicit try_decode
             const WirehairV3Result rc = wirehair_v3_decoder_try_decode(dec);
             if (rc == WirehairV3_Success) {
                 solved = true;
@@ -528,7 +478,7 @@ bool FuzzV3StatefulCase(
                 decoder_poisoned = true;
             }
         } else {
-            // Early / post-solve recover probe (Export 23)
+            // Early / post-solve recover probe
             uint64_t dummy = 0u;
             uint8_t tiny[8];
             const WirehairV3Result rc = wirehair_v3_decoder_recover(dec, tiny, sizeof(tiny), &dummy);
@@ -540,7 +490,7 @@ bool FuzzV3StatefulCase(
 
     // Release any remaining uncommitted reserved slots
     for (size_t i = 0u; i < held_slots.size(); ++i) {
-        (void)wirehair_v3_decoder_commit_slot(dec, held_slots[i].slot, 0u, 0u);
+        (void)wirehair_v3_decoder_abort_slot(dec, held_slots[i].slot);
     }
 
     // P1-R3-04: `commit_slot` stages packets without auto-solving when < K+extra or filling the pool,

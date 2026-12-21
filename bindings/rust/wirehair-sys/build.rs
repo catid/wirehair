@@ -13,9 +13,8 @@ fn find_wirehair_root() -> PathBuf {
         );
     }
 
-    let manifest_dir = PathBuf::from(
-        env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
-    );
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
 
     // Default relative search:
     // 1. <repo>/bindings/rust/wirehair-sys -> <repo> (3 levels up)
@@ -41,8 +40,7 @@ fn find_wirehair_root() -> PathBuf {
 }
 
 fn is_wirehair_root(p: &Path) -> bool {
-    p.join("include/wirehair/wirehair_v3.h").is_file()
-        && p.join("codec/v3/wh3_c_api.cpp").is_file()
+    p.join("include/wirehair/wirehair_v3.h").is_file() && p.join("codec/v3/wh3_c_api.cpp").is_file()
 }
 
 fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
@@ -299,7 +297,13 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
                 let out_dir = env::var("OUT_DIR").unwrap_or_default();
                 let mangled_out: String = out_dir
                     .chars()
-                    .map(|c| if c == '/' || c == '\\' || c == ':' { '#' } else { c })
+                    .map(|c| {
+                        if c == '/' || c == '\\' || c == ':' {
+                            '#'
+                        } else {
+                            c
+                        }
+                    })
                     .collect();
                 let matching: Vec<&PathBuf> = gcdas
                     .iter()
@@ -327,11 +331,18 @@ fn apply_opt_pgo(b: &mut cc::Build, is_msvc: bool, emit_rerun: bool) {
                 b.flag("-Wno-missing-profile");
             }
         }
-        other => panic!("Unknown WH_PGO_MODE='{}' (expected OFF, GENERATE, or USE)", other),
+        other => panic!(
+            "Unknown WH_PGO_MODE='{}' (expected OFF, GENERATE, or USE)",
+            other
+        ),
     }
 }
 
-fn find_clang_profile_runtime(comp: &cc::Tool, target_arch: &str, target_os: &str) -> Option<PathBuf> {
+fn find_clang_profile_runtime(
+    comp: &cc::Tool,
+    target_arch: &str,
+    target_os: &str,
+) -> Option<PathBuf> {
     let mut candidates: Vec<String> = Vec::new();
     if target_os == "macos" || target_os == "ios" {
         candidates.push("libclang_rt.profile_osx.a".to_string());
@@ -494,7 +505,11 @@ fn main() {
             .unwrap_or(false)
         {
             flags.push("-march=armv8-a+simd+nosve+nosha3+nocrypto".to_string());
-        } else if is_clang && probe.is_flag_supported("-march=armv8-a+simd").unwrap_or(false) {
+        } else if is_clang
+            && probe
+                .is_flag_supported("-march=armv8-a+simd")
+                .unwrap_or(false)
+        {
             flags.push("-march=armv8-a+simd".to_string());
             for feat in ["-sha3", "-crypto", "-sve", "-lse"] {
                 flags.push("-Xclang".to_string());
@@ -507,7 +522,10 @@ fn main() {
                 "Refusing to build AArch64 baseline without verified +nocrypto/+nosve/+nosha3 isolation"
             );
         }
-        if probe.is_flag_supported("-mno-outline-atomics").unwrap_or(false) {
+        if probe
+            .is_flag_supported("-mno-outline-atomics")
+            .unwrap_or(false)
+        {
             flags.push("-mno-outline-atomics".to_string());
         }
         if !verify_arm64_baseline_no_leak(&root, is_msvc, &flags, &[], &[], false) {
@@ -529,7 +547,7 @@ fn main() {
 
     let mut active_leaves: Vec<SimdLeaf> = Vec::new();
     let mut arm64_pmull_base_flags: Vec<&str> = Vec::new();
-    if !is_msvc && target_arch == "x86_64" {
+    if target_arch == "x86_64" {
         let candidates = [
             SimdLeaf {
                 lib_name: "wirehair_v3_isa_ssse3",
@@ -582,11 +600,18 @@ fn main() {
         ];
 
         for leaf in candidates {
-            if all_flags_supported(&root, is_msvc, leaf.flags) {
+            if is_msvc || all_flags_supported(&root, is_msvc, leaf.flags) {
                 active_leaves.push(leaf);
             }
         }
-    } else if !is_msvc && target_arch == "aarch64" {
+    } else if is_msvc && target_arch == "aarch64" {
+        active_leaves.push(SimdLeaf {
+            lib_name: "wirehair_v3_isa_neon",
+            macro_name: "WH3_COMPILED_NEON",
+            file: "kernels/wh3_kernels_neon.cpp",
+            flags: &[],
+        });
+    } else if target_arch == "aarch64" {
         if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
             arm64_pmull_base_flags.push("-mcpu=generic");
         }
@@ -688,7 +713,10 @@ fn main() {
         for f in &x86_baseline_flags {
             lb.flag(f);
         }
-        if !matches!(leaf.lib_name, "wirehair_v3_isa_neon_pmull" | "wirehair_v3_isa_neon_sha3") {
+        if !matches!(
+            leaf.lib_name,
+            "wirehair_v3_isa_neon_pmull" | "wirehair_v3_isa_neon_sha3"
+        ) {
             for f in &arm64_baseline_flags {
                 lb.flag(f);
             }
@@ -697,8 +725,23 @@ fn main() {
                 lb.flag(f);
             }
         }
-        for &f in leaf.flags {
-            lb.flag(f);
+        if is_msvc && target_arch == "x86_64" {
+            if probe_compiler.is_like_clang() {
+                for f in leaf.flags {
+                    lb.flag(format!("/clang:{f}"));
+                }
+            } else {
+                lb.flag(match leaf.flags[0] {
+                    "-mssse3" => "/arch:AVX",
+                    "-mavx2" => "/arch:AVX2",
+                    "-mavx512f" => "/arch:AVX512",
+                    _ => unreachable!(),
+                });
+            }
+        } else {
+            for &f in leaf.flags {
+                lb.flag(f);
+            }
         }
         apply_opt_pgo(&mut lb, is_msvc, false);
         lb.compile(leaf.lib_name);

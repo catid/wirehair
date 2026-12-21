@@ -217,7 +217,8 @@ inline void sstrip_xor_into(uint8_t* dst64, const ScalarStrip64& v) noexcept {
     }
 }
 
-WH3_SCALAR_ALWAYS_INLINE ScalarStrip64 sstrip_load_rhs(const uint8_t* const* input_ptrs,
+template <typename Inputs>
+WH3_SCALAR_ALWAYS_INLINE ScalarStrip64 sstrip_load_rhs(Inputs input_ptrs,
                                      uint32_t pkt_count,
                                      uint32_t row,
                                      size_t off,
@@ -1371,9 +1372,9 @@ bool scalar_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
     return scalar_execute_pencil_64(sched, orig_A, orig_B, rhs_h_x64, out_x_f_x64, scratch64);
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
-                                const uint8_t* const* input_ptrs,
+                                Inputs input_ptrs,
                                 size_t off,
                                 size_t strip_len,
                                 uint8_t* d_stripe,
@@ -1685,6 +1686,10 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 bool scalar_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->slot_inputs) {
+        return scalar_solve_strip_64_impl<uint16_t>(
+        plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return scalar_solve_strip_64_impl<uint16_t>(
         plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
@@ -1763,7 +1768,7 @@ const Wh3KernelTable kScalarTable = {
     &scalar_emit_sparse_64_u32
 };
 
-const Wh3IsaTestHooks kScalarTestHooks = {
+[[maybe_unused]] const Wh3IsaTestHooks kScalarTestHooks = {
     "Scalar",
     static_cast<uint32_t>(WirehairV3Isa_Scalar),
     0u,
@@ -1826,7 +1831,9 @@ uint32_t detect_x86_caps_bits() noexcept {
     uint32_t r1[4] = {};
     cpuid_ex(1u, 0u, r1);
     if ((r1[2] >> 1u) & 1u)  bits |= kCapPclmul;
+#if !defined(_MSC_VER) || defined(__clang__)
     if ((r1[2] >> 9u) & 1u)  bits |= kCapSsse3;
+#endif
     if ((r1[2] >> 19u) & 1u) bits |= kCapSse41;
     if ((r1[2] >> 23u) & 1u) bits |= kCapPopcnt;
     const bool osxsave = ((r1[2] >> 27u) & 1u) != 0u;
@@ -1838,6 +1845,10 @@ uint32_t detect_x86_caps_bits() noexcept {
     const bool os_avx    = (xcr0 & 0x6ULL) == 0x6ULL;
     const bool os_avx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;
     if (!os_avx) return bits;
+#if defined(_MSC_VER) && !defined(__clang__)
+    // Native cl builds the SSSE3 leaf with /arch:AVX.
+    if ((r1[2] >> 9u) & 1u)  bits |= kCapSsse3;
+#endif
 
     uint32_t r7[4] = {};
     cpuid_ex(7u, 0u, r7);
@@ -1913,55 +1924,71 @@ const Wh3KernelTable* get_wh3_kernels_scalar() noexcept {
     return &kScalarTable;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_scalar() noexcept {
     return &kScalarTestHooks;
 }
+#endif
 
 #if !defined(WH3_COMPILED_SSSE3)
 const Wh3KernelTable* get_wh3_kernels_ssse3() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_ssse3(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_AVX2)
 const Wh3KernelTable* get_wh3_kernels_avx2() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx2() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_avx2(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_AVX2_GFNI)
 const Wh3KernelTable* get_wh3_kernels_avx2_gfni() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx2_gfni() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_avx2_gfni(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_AVX512)
 const Wh3KernelTable* get_wh3_kernels_avx512() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_avx512(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_AVX512_GFNI)
 const Wh3KernelTable* get_wh3_kernels_avx512_gfni() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_avx512_gfni(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_NEON)
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_neon(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
 #endif
 #if !defined(WH3_COMPILED_NEON_PMULL)
 const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept { return nullptr; }
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept { return nullptr; }
+#endif
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }
@@ -2058,7 +2085,11 @@ inline bool host_has_arm64_pmull() noexcept {
 }
 #endif
 
-inline uint32_t resolve_wh3_isa_id(uint32_t isa_override) noexcept {
+inline uint32_t preferred_wh3_isa_id(uint32_t isa_override) noexcept {
+#if defined(WH3_COMPILED_NEON_SHA3) && !WH3_IS_BIG_ENDIAN
+    if ((isa_override == WirehairV3Isa_Auto || isa_override == WirehairV3Isa_NEON_SHA3) &&
+        (arm64_caps() & 6u) == 6u) return WirehairV3Isa_NEON_SHA3;
+#endif
     if (isa_override > static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL)) {
         return 0u;
     }
@@ -2180,6 +2211,11 @@ inline uint32_t resolve_wh3_isa_id(uint32_t isa_override) noexcept {
 #endif
 }
 
+inline uint32_t resolve_wh3_isa_id(uint32_t requested) noexcept {
+    const uint32_t selected = preferred_wh3_isa_id(requested);
+    return (requested == WirehairV3Isa_Auto || selected == requested) ? selected : 0u;
+}
+
 }  // namespace
 
 const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept {
@@ -2191,15 +2227,15 @@ const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return get_wh3_kernels_avx512();
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return get_wh3_kernels_avx512_gfni();
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return get_wh3_kernels_neon();
-        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):
+        case WirehairV3Isa_NEON_PMULL: return get_wh3_kernels_neon_pmull();
 #if defined(WH3_COMPILED_NEON_SHA3)
-            if (arm64_caps() & 4u) return get_wh3_kernels_neon_sha3();
+        case WirehairV3Isa_NEON_SHA3: return get_wh3_kernels_neon_sha3();
 #endif
-            return get_wh3_kernels_neon_pmull();
         default:                                               return nullptr;
     }
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept {
     switch (resolve_wh3_isa_id(isa_override)) {
         case static_cast<uint32_t>(WirehairV3Isa_Scalar):      return &kScalarTestHooks;
@@ -2209,14 +2245,14 @@ const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return get_wh3_test_hooks_avx512();
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return get_wh3_test_hooks_avx512_gfni();
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return get_wh3_test_hooks_neon();
-        case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):
+        case WirehairV3Isa_NEON_PMULL: return get_wh3_test_hooks_neon_pmull();
 #if defined(WH3_COMPILED_NEON_SHA3)
-            if (arm64_caps() & 4u) return get_wh3_test_hooks_neon_sha3();
+        case WirehairV3Isa_NEON_SHA3: return get_wh3_test_hooks_neon_sha3();
 #endif
-            return get_wh3_test_hooks_neon_pmull();
         default:                                               return nullptr;
     }
 }
+#endif
 
 Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
     switch (isa_id) {
@@ -2226,6 +2262,7 @@ Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_AVX512):      return &wh3_emit_direct_w_avx512;
         case static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI): return &wh3_emit_direct_w_avx512_gfni;
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return &wh3_emit_direct_w_neon;
+        case WirehairV3Isa_NEON_SHA3:
         case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):  return &wh3_emit_direct_w_neon_pmull;
         case static_cast<uint32_t>(WirehairV3Isa_Scalar):
         default:                                               return &wh3_emit_direct_w_scalar;

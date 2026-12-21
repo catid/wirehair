@@ -1,5 +1,5 @@
 /*
-    Strict C99 ABI Consumer Test for <wirehair/wirehair_v3.h> (All 24/24 WIREHAIR_3.0 Exports!)
+    Strict C99 ABI Consumer Test for <wirehair/wirehair_v3.h> (All 26/26 WIREHAIR_3.0 Exports!)
     Compiled with -std=c99 -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror
 */
 
@@ -40,11 +40,9 @@ typedef struct { void*    v; } wh3_c_abi_ptr_wrap_;
 
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3Result) == 4u,       enum_result_4b);
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3Regime) == 4u,       enum_regime_4b);
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3SourcePolicy) == 4u, enum_policy_4b);
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3IsaOverride) == 4u,  enum_isa_4b);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3Result) == WH3_C_ABI_ALIGNOF_U32,       enum_result_align);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3Regime) == WH3_C_ABI_ALIGNOF_U32,       enum_regime_align);
-WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3SourcePolicy) == WH3_C_ABI_ALIGNOF_U32, enum_policy_align);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3IsaOverride) == WH3_C_ABI_ALIGNOF_U32,  enum_isa_align);
 
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3Descriptor) == 32u,                                desc_size_32b);
@@ -59,33 +57,30 @@ WH3_C_STATIC_ASSERT(sizeof(WirehairV3Requirements) == 40u,                      
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3Requirements) == WH3_C_ABI_ALIGNOF_U64,   req_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, message_bytes) == 8u,              req_off_msg);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, block_bytes) == 16u,               req_off_blk);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, regime) == 32u,                    req_off_regime);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3Requirements, regime) == 28u,                    req_off_regime);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3Exec) == 2u * sizeof(void*) + 8u,                  exec_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3Exec) == 3u * sizeof(void*),                  exec_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3Exec) == WH3_C_ABI_ALIGNOF_PTR,              exec_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3Exec, max_workers) == 2u * sizeof(void*),        exec_off_mw);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 32u + 2u * sizeof(void*),       eopts_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 4u * sizeof(void*),       eopts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3EncoderOptions) == WH3_C_ABI_ALIGNOF_PTR,    eopts_align);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, exec) == 16u,                    eopts_off_exec);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, reserved) == 24u + 2u * sizeof(void*), eopts_off_res);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, exec) == 0u,                    eopts_off_exec);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanOptions) == 32u + 2u * sizeof(void*),          popts_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanOptions) == 8u + 3u * sizeof(void*),          popts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanOptions) == WH3_C_ABI_ALIGNOF_PTR,       popts_align);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanOptions, exec) == 16u,                       popts_off_exec);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanOptions, reserved) == 24u + 2u * sizeof(void*), popts_off_res);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanOptions, exec) == 8u,                       popts_off_exec);
 
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanRequirements) == 32u,                          preq_size_32b);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanRequirements) == WH3_C_ABI_ALIGNOF_U64, preq_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, block_count) == 16u,           preq_off_k);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, regime) == 28u,                preq_off_reg);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 48u + 2u * sizeof(void*),       dopts_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 24u + 4u * sizeof(void*),       dopts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3DecoderOptions) == WH3_C_ABI_ALIGNOF_U64, dopts_align);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_buf) == 16u,     dopts_off_buf);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 24u,   dopts_off_bytes);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, exec) == 32u,                    dopts_off_exec);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, reserved) == 40u + 2u * sizeof(void*), dopts_off_res);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_buf) == 24u + 3u * sizeof(void*),     dopts_off_buf);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 0u,   dopts_off_bytes);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, exec) == 24u,                    dopts_off_exec);
 
 static void* alloc_aligned64(size_t bytes, void** raw_out)
 {
@@ -124,7 +119,6 @@ int main(void)
     uint8_t pkt[13u];
     uint8_t rep_single[13u];
     uint8_t rep_batch_buf[4][13u];
-    void* rep_batch_ptrs[4];
     uint32_t rep_batch_ids[4];
     uint32_t pkt_len = 0u;
     uint32_t blk_len = 0u;
@@ -143,7 +137,6 @@ int main(void)
     }
     if (sizeof(WirehairV3Result) != 4u ||
         sizeof(WirehairV3Regime) != 4u ||
-        sizeof(WirehairV3SourcePolicy) != 4u ||
         sizeof(WirehairV3IsaOverride) != 4u) {
         fprintf(stderr, "Enum width regression under -fshort-enums\n");
         return 1;
@@ -154,11 +147,10 @@ int main(void)
     }
     memcpy(msg_copy, msg, sizeof(msg));
 
-    /* 1-5: result_string, active_isa_name (including NEON_PMULL), descriptor_init, serialize, validate */
+    /* result_string, active_isa_name (including NEON_PMULL), descriptor_init, serialize, validate */
     if (strcmp(wirehair_v3_result_string(WirehairV3_Success), "WirehairV3_Success") != 0 ||
         wirehair_v3_active_isa_name(WirehairV3Isa_Auto) == NULL ||
-        wirehair_v3_active_isa_name(WirehairV3Isa_Scalar) == NULL ||
-        wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL) == NULL) {
+        wirehair_v3_active_isa_name(WirehairV3Isa_Scalar) == NULL) {
         fprintf(stderr, "diagnostic API check failed\n");
         return 1;
     }
@@ -178,7 +170,8 @@ int main(void)
        P1-R3-02: Require NEON_PMULL activation iff both compiled into library and hardware-present. */
     if (WH3_TEST_COMPILED_NEON_PMULL && ((getauxval(16UL) & (1UL << 4u)) != 0UL)) {
         if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "NEON_PMULL") != 0 ||
-            strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0) {
+            (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0 &&
+             strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_SHA3") != 0)) {
             fprintf(stderr, "ARM64 HWCAP_PMULL host failed to activate NEON_PMULL\n");
             return 1;
         }
@@ -200,16 +193,13 @@ int main(void)
                 msg_pm[i_pm] = (unsigned char)((i_pm * 73u + 19u) & 0xFFu);
             }
             memset(&pop_pm, 0, sizeof(pop_pm));
-            pop_pm.struct_bytes = (uint32_t)sizeof(pop_pm);
-            pop_pm.options_version = WIREHAIR_V3_API_VERSION;
+
             pop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
             memset(&eop_pm, 0, sizeof(eop_pm));
-            eop_pm.struct_bytes = (uint32_t)sizeof(eop_pm);
-            eop_pm.options_version = WIREHAIR_V3_API_VERSION;
+
             eop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
             memset(&dop_pm, 0, sizeof(dop_pm));
-            dop_pm.struct_bytes = (uint32_t)sizeof(dop_pm);
-            dop_pm.options_version = WIREHAIR_V3_API_VERSION;
+
             dop_pm.isa_override = WirehairV3Isa_NEON_PMULL;
             if (wirehair_v3_descriptor_init(&d_pm, 0ULL, sizeof(msg_pm), 64u, 7u) != WirehairV3_Success ||
                 wirehair_v3_plan_requirements(0ULL, 48u, 7u, &pop_pm, &pr_pm) != WirehairV3_Success ||
@@ -242,7 +232,7 @@ int main(void)
         }
     } else {
         if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON") != 0 ||
-            strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "Scalar") != 0) {
+            wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL) != NULL) {
             fprintf(stderr, "ARM64 non-PMULL host failed baseline NEON / Scalar fallback check\n");
             return 1;
         }
@@ -260,8 +250,7 @@ int main(void)
         const uint32_t cut_ks[4] = {58368u, 58369u, 60000u, 60001u};
         size_t ck = 0u;
         memset(&dopts_1024, 0, sizeof(dopts_1024));
-        dopts_1024.struct_bytes      = (uint32_t)sizeof(dopts_1024);
-        dopts_1024.options_version   = WIREHAIR_V3_API_VERSION;
+
         dopts_1024.max_extra_repairs = 1024u;
         for (ck = 0u; ck < 4u; ++ck) {
             const uint32_t k_chk = cut_ks[ck];
@@ -306,18 +295,15 @@ int main(void)
     }
 
     memset(&enc_opts, 0, sizeof(enc_opts));
-    enc_opts.struct_bytes    = (uint32_t)sizeof(enc_opts);
-    enc_opts.options_version = WIREHAIR_V3_API_VERSION;
-    enc_opts.source_policy   = WirehairV3Source_BorrowedImmutable;
+
     enc_opts.isa_override    = WirehairV3Isa_Auto;
 
     memset(&dec_opts, 0, sizeof(dec_opts));
-    dec_opts.struct_bytes      = (uint32_t)sizeof(dec_opts);
-    dec_opts.options_version   = WIREHAIR_V3_API_VERSION;
+
     dec_opts.max_extra_repairs = 16u;
     dec_opts.isa_override      = WirehairV3Isa_Auto;
 
-    /* 6, 13: encoder_requirements, decoder_requirements */
+    /* encoder_requirements, decoder_requirements */
     if (wirehair_v3_encoder_requirements(&desc_chk, &enc_opts, &enc_req) != WirehairV3_Success ||
         wirehair_v3_decoder_requirements(&desc_chk, &dec_opts, &dec_req) != WirehairV3_Success ||
         enc_req.regime != WirehairV3Regime_Pc16 ||
@@ -332,30 +318,20 @@ int main(void)
         goto cleanup;
     }
 
-    /* 7, 8, 9, 14: encoder_init, encode_block, detach_input, decoder_init */
     if (wirehair_v3_encoder_init(&desc_chk, msg, &enc_opts, enc_arena, (size_t)enc_req.arena_bytes, &enc) != WirehairV3_Success ||
-        wirehair_v3_encoder_encode_block(enc) != WirehairV3_Success ||
-        wirehair_v3_encoder_detach_input(enc) != WirehairV3_Success ||
         wirehair_v3_decoder_init(&desc_chk, &dec_opts, dec_arena, (size_t)dec_req.arena_bytes, &dec) != WirehairV3_Success) {
-        fprintf(stderr, "encoder/decoder init/encode/detach failed\n");
+        fprintf(stderr, "encoder/decoder init failed\n");
         goto cleanup;
     }
-    /* BUG-16: encode_block() on a detached encoder must return WirehairV3_NotReady */
-    if (wirehair_v3_encoder_encode_block(enc) != WirehairV3_NotReady) {
-        fprintf(stderr, "detached encode_block should return WirehairV3_NotReady\n");
-        goto cleanup;
-    }
-    /* Poison caller message after detach_input() to prove zero dangling dependency */
     memset(msg, 0xFF, sizeof(msg));
 
-    /* 11, 12: emit_repair + emit_repair_batch FULL 4-element consistency (S8-OPT-12) */
+    /* emit_repair + emit_repairs FULL 4-element consistency (S8-OPT-12) */
     for (i = 0u; i < 4u; ++i) {
         rep_batch_ids[i]  = enc_req.block_count + (uint32_t)i;
-        rep_batch_ptrs[i] = rep_batch_buf[i];
     }
     memset(rep_batch_buf, 0xCC, sizeof(rep_batch_buf));
-    if (wirehair_v3_encoder_emit_repair_batch(enc, rep_batch_ids, rep_batch_ptrs, 4u, 13u) != WirehairV3_Success) {
-        fprintf(stderr, "emit_repair_batch failed\n");
+    if (wirehair_v3_encoder_emit_repairs(enc, rep_batch_ids, 4u, rep_batch_buf, 13u) != WirehairV3_Success) {
+        fprintf(stderr, "emit_repairs failed\n");
         goto cleanup;
     }
     for (i = 0u; i < 4u; ++i) {
@@ -364,12 +340,28 @@ int main(void)
         if (wirehair_v3_encoder_emit_repair(enc, rep_batch_ids[i], rep_single, sizeof(rep_single), &pkt_len) != WirehairV3_Success ||
             pkt_len != 13u ||
             memcmp(rep_single, rep_batch_buf[i], 13u) != 0) {
-            fprintf(stderr, "emit_repair / emit_repair_batch mismatch at batch elem %zu\n", i);
+            fprintf(stderr, "emit_repair / emit_repairs mismatch at batch elem %zu\n", i);
             goto cleanup;
         }
     }
 
-    /* 15, 16: reserve_slot + commit_slot on the 4 pre-emitted batch repairs */
+    {
+        uint8_t contiguous[4][13];
+        uint32_t slot, cap;
+        void* addr = NULL;
+        if (wirehair_v3_encoder_emit_range(enc, enc_req.block_count, 4u, contiguous, 0u) != WirehairV3_Success ||
+            memcmp(contiguous, rep_batch_buf, sizeof(contiguous)) != 0 ||
+            wirehair_v3_external_output_bytes(desc.message_bytes, 13u) != sizeof(msg_copy) ||
+            wirehair_v3_external_output_bytes(UINT64_MAX, 13u) != 0 ||
+            wirehair_v3_decoder_reserve_slot(dec, &slot, &addr, &cap) != WirehairV3_Success ||
+            wirehair_v3_decoder_abort_slot(dec, slot) != WirehairV3_Success ||
+            wirehair_v3_decoder_abort_slot(dec, slot) != WirehairV3_InvalidInput) {
+            fprintf(stderr, "range, sizing or cancellation check failed\n");
+            goto cleanup;
+        }
+    }
+
+    /* reserve_slot + commit_slot on the 4 pre-emitted batch repairs */
     for (i = 0u; i < 4u; ++i) {
         uint32_t slot = 0u;
         uint32_t cap  = 0u;
@@ -385,13 +377,13 @@ int main(void)
         }
     }
 
-    /* 17: try_decode before K packets must return NeedMore */
+    /* try_decode before K packets must return NeedMore */
     if (wirehair_v3_decoder_try_decode(dec) != WirehairV3_NeedMore) {
         fprintf(stderr, "early try_decode should return NeedMore\n");
         goto cleanup;
     }
 
-    /* 10, 18: emit_packet (on detached encoder, including partial final block!) + push_packet */
+    /* emit_packet (including partial final block!) + push_packet */
     for (id = 0u; id < 900u; ++id) {
         WirehairV3Result r;
         if (id < enc_req.block_count && (id & 1u) == 0u) {
@@ -414,7 +406,7 @@ int main(void)
         }
     }
 
-    /* 19, 20: recover + recover_block (including final partial block K-1!) */
+    /* recover + recover_block (including final partial block K-1!) */
     if (wirehair_v3_decoder_recover(dec, out, sizeof(out), &rec_len) != WirehairV3_Success ||
         rec_len != sizeof(msg_copy) - 5u ||
         memcmp(msg_copy, out, (size_t)rec_len) != 0) {
@@ -434,7 +426,16 @@ int main(void)
         goto cleanup;
     }
 
-    /* 21-24: plan_requirements, plan_init, encoder_requirements_with_plan, encoder_init_with_plan + NULL packet_bytes_out */
+    {
+        const void* view = NULL;
+        if (wirehair_v3_decoder_message_view(dec, &view, &rec_len) != WirehairV3_Success ||
+            rec_len != desc_chk.message_bytes || memcmp(view, msg_copy, (size_t)rec_len) != 0) {
+            fprintf(stderr, "message view mismatch\n");
+            goto cleanup;
+        }
+    }
+
+    /* plan_requirements, plan_init, encoder_requirements_with_plan, encoder_init_with_plan + NULL packet_bytes_out */
     {
         WirehairV3PlanOptions popts;
         WirehairV3PlanRequirements preq;
@@ -461,8 +462,7 @@ int main(void)
             msg16[j] = (uint8_t)((j * 73u + 29u) & 0xFFu);
         }
         memset(&popts, 0, sizeof(popts));
-        popts.struct_bytes    = (uint32_t)sizeof(popts);
-        popts.options_version = WIREHAIR_V3_API_VERSION;
+
         popts.isa_override    = WirehairV3Isa_Auto;
 
         if (wirehair_v3_plan_requirements(0ULL, 16u, 0xCAFEu, &popts, &preq) != WirehairV3_Success ||
@@ -482,9 +482,7 @@ int main(void)
             goto plan_cleanup;
         }
         memset(&eo16, 0, sizeof(eo16));
-        eo16.struct_bytes    = (uint32_t)sizeof(eo16);
-        eo16.options_version = WIREHAIR_V3_API_VERSION;
-        eo16.source_policy   = WirehairV3Source_BorrowedImmutable;
+
         eo16.isa_override    = WirehairV3Isa_Auto;
 
         if (wirehair_v3_encoder_requirements_with_plan(plan16, &d16, &eo16, &pe_req) != WirehairV3_Success ||
@@ -554,15 +552,15 @@ int main(void)
                 }
             }
             bad_out_ptrs[0] = pe_arena;
-            if (wirehair_v3_encoder_emit_repair_batch(enc_p, (const uint32_t*)pe_arena, good_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput ||
-                wirehair_v3_encoder_emit_repair_batch(enc_p, (const uint32_t*)plan_arena, good_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput ||
-                wirehair_v3_encoder_emit_repair_batch(enc_p, &good_rid, bad_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput) {
-                fprintf(stderr, "P1-02 emit_repair_batch arena aliasing check failed\n");
+            if (wirehair_v3_encoder_emit_repairs(enc_p, (const uint32_t*)pe_arena, 1u, good_out_ptrs[0], 64u) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_emit_repairs(enc_p, (const uint32_t*)plan_arena, 1u, good_out_ptrs[0], 64u) != WirehairV3_InvalidInput ||
+                wirehair_v3_encoder_emit_repairs(enc_p, &good_rid, 1u, bad_out_ptrs[0], 64u) != WirehairV3_InvalidInput) {
+                fprintf(stderr, "P1-02 emit_repairs arena aliasing check failed\n");
                 goto plan_cleanup;
             }
             bad_out_ptrs[0] = plan_arena;
-            if (wirehair_v3_encoder_emit_repair_batch(enc_p, &good_rid, bad_out_ptrs, 1u, 64u) != WirehairV3_InvalidInput) {
-                fprintf(stderr, "P1-02 emit_repair_batch plan_arena aliasing check failed\n");
+            if (wirehair_v3_encoder_emit_repairs(enc_p, &good_rid, 1u, bad_out_ptrs[0], 64u) != WirehairV3_InvalidInput) {
+                fprintf(stderr, "P1-02 emit_repairs plan_arena aliasing check failed\n");
                 goto plan_cleanup;
             }
         }
@@ -579,7 +577,7 @@ plan_cleanup:
     }
 
 all_ok:
-    printf("Wh3CConsumer PASS (24/24 WIREHAIR_3.0 APIs verified, ISA=%s, K=%u, regime=%d)\n",
+    printf("Wh3CConsumer PASS (26/26 WIREHAIR_3.0 APIs verified, ISA=%s, K=%u, regime=%d)\n",
            wirehair_v3_active_isa_name(WirehairV3Isa_Auto),
            enc_req.block_count,
            (int)enc_req.regime);

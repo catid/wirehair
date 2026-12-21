@@ -148,7 +148,8 @@ inline void store_strip_len(uint8_t* dst, Strip64 v, size_t strip_len) noexcept 
     }
 }
 
-inline Strip64 load_rhs_64(const uint8_t* const* input_ptrs,
+template <typename Inputs>
+inline Strip64 load_rhs_64(Inputs input_ptrs,
                            uint32_t pkt_count,
                            uint32_t row,
                            size_t off,
@@ -1726,9 +1727,9 @@ bool ssse3_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 // 6. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
 // ============================================================================
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 void ssse3_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
-                             const uint8_t* const* WH3_RESTRICT input_ptrs,
+                             Inputs input_ptrs,
                              size_t off, size_t strip_len,
                              uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
@@ -1962,9 +1963,9 @@ void ssse3_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     }
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 bool ssse3_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
-                               const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
+                               Inputs input_ptrs, size_t off, size_t strip_len,
                                uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (strip_len > 64u || (strip_len & 7u) != 0u) {
@@ -2117,6 +2118,9 @@ bool ssse3_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 bool ssse3_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                               size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                               uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->slot_inputs) {
+        return ssse3_solve_strip_64_impl<uint16_t>(plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return ssse3_solve_strip_64_impl<uint16_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 
@@ -2276,7 +2280,7 @@ const Wh3KernelTable kSsse3Table = {
     &ssse3_emit_sparse_64_u32
 };
 
-const Wh3IsaTestHooks kSsse3TestHooks = {
+[[maybe_unused]] const Wh3IsaTestHooks kSsse3TestHooks = {
     "SSSE3",
     static_cast<uint32_t>(WirehairV3Isa_SSSE3),
     0u,
@@ -2368,9 +2372,11 @@ const Wh3KernelTable* get_wh3_kernels_ssse3() noexcept {
     return &kSsse3Table;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept {
     return &kSsse3TestHooks;
 }
+#endif
 
 }  // namespace v3
 }  // namespace wirehair

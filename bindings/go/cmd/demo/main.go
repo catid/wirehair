@@ -84,7 +84,7 @@ func runDemo(k, blockBytes, workers uint32) error {
 		}
 	}
 
-	recovered, err := dec.ExternalOutputView()
+	recovered, err := dec.MessageView()
 	if err != nil {
 		return err
 	}

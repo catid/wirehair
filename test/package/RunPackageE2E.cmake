@@ -74,7 +74,10 @@ function(assert_install_manifest prefix label)
     if(NOT EXISTS "${prefix}/include/wirehair/wirehair_v3.h")
         message(FATAL_ERROR "${label}: public V3 header was not installed")
     endif()
-    foreach(legacy_hdr IN ITEMS wirehair.h wirehair.hpp wirehair_k6.h wirehair_small.h)
+    if(NOT EXISTS "${prefix}/include/wirehair/wirehair.hpp")
+        message(FATAL_ERROR "${label}: public V3 C++20 header was not installed")
+    endif()
+    foreach(legacy_hdr IN ITEMS wirehair.h wirehair_k6.h wirehair_small.h)
         if(EXISTS "${prefix}/include/wirehair/${legacy_hdr}")
             message(FATAL_ERROR "${label}: legacy header unexpectedly installed: ${legacy_hdr}")
         endif()
@@ -161,7 +164,8 @@ function(assert_metadata_in_install_manifest prefix label)
     set(expected
         "${prefix}/${custom_libdir}/pkgconfig/wirehair.pc"
         "${prefix}/share/licenses/wirehair/LICENSE"
-        "${prefix}/include/wirehair/wirehair_v3.h")
+        "${prefix}/include/wirehair/wirehair_v3.h"
+        "${prefix}/include/wirehair/wirehair.hpp")
     foreach(path IN LISTS expected)
         set(found OFF)
         foreach(manifest IN LISTS manifests)

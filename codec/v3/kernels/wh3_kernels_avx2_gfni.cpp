@@ -124,7 +124,8 @@ inline void store_strip_len(uint8_t* dst, Strip64 v, size_t strip_len) noexcept 
     }
 }
 
-inline Strip64 load_rhs_64(const uint8_t* const* input_ptrs,
+template <typename Inputs>
+inline Strip64 load_rhs_64(Inputs input_ptrs,
                            uint32_t pkt_count,
                            uint32_t row,
                            size_t off,
@@ -222,6 +223,10 @@ inline void avx2_transpose_8x32_half(uint8_t* base) noexcept {
         const __m256i t = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi16(a, sh), b), mask);
         b = _mm256_xor_si256(b, t);
         a = _mm256_xor_si256(a, _mm256_slli_epi16(t, sh));
+#if defined(__GNUC__) && !defined(__clang__)
+        // Keep each final pair together so GCC does not spill the shifted masks.
+        if (sh == 4) __asm__("" : "+x"(a), "+x"(b));
+#endif
     };
 
     swap_stage(r0, r1, m55, 1); swap_stage(r2, r3, m55, 1);
@@ -559,6 +564,10 @@ inline __m256i avx2_siphash_4(__m256i iv0, __m256i iv1, __m256i iv2, __m256i iv3
     const __m256i rot16 = _mm256_setr_epi8(
         6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13,
         6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13);
+#if defined(__GNUC__) && !defined(__clang__)
+    // Keep the four initial vectors in registers through the batch loop.
+    __asm__("" : "+x"(iv0), "+x"(iv1), "+x"(iv2), "+x"(iv3));
+#endif
     __m256i v0 = iv0, v1 = iv1, v2 = iv2, v3 = _mm256_xor_si256(iv3, m);
     avx2_sipround(v0, v1, v2, v3, rot16);
     avx2_sipround(v0, v1, v2, v3, rot16);
@@ -590,14 +599,11 @@ void avx2_gfni_siphash24_batch(uint64_t k0, uint64_t k1, const uint64_t* msgs,
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, m));
     }
     if (i < count) {
-        alignas(32) uint64_t mb[4] = {};
-        alignas(32) uint64_t ob[4] = {};
-        const size_t rem = count - i;
-        for (size_t j = 0u; j < rem; ++j) mb[j] = msgs[i + j];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ob),
-                           avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff,
-                                          _mm256_load_si256(reinterpret_cast<const __m256i*>(mb))));
-        for (size_t j = 0u; j < rem; ++j) out[i + j] = ob[j];
+        const __m256i mask = _mm256_cmpgt_epi64(_mm256_set1_epi64x(static_cast<long long>(count - i)),
+                                                _mm256_set_epi64x(3, 2, 1, 0));
+        const __m256i vm = _mm256_maskload_epi64(reinterpret_cast<const long long*>(msgs + i), mask);
+        _mm256_maskstore_epi64(reinterpret_cast<long long*>(out + i), mask,
+                               avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm));
     }
 }
 
@@ -619,10 +625,10 @@ void avx2_gfni_siphash24_counter_batch(uint64_t k0, uint64_t k1, uint64_t ctr_st
         vm = _mm256_add_epi64(vm, vinc);
     }
     if (i < count) {
-        alignas(32) uint64_t ob[4] = {};
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ob), avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm));
-        const size_t rem = count - i;
-        for (size_t j = 0u; j < rem; ++j) out[i + j] = ob[j];
+        const __m256i mask = _mm256_cmpgt_epi64(_mm256_set1_epi64x(static_cast<long long>(count - i)),
+                                                _mm256_set_epi64x(3, 2, 1, 0));
+        _mm256_maskstore_epi64(reinterpret_cast<long long*>(out + i), mask,
+                               avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm));
     }
 }
 
@@ -1020,6 +1026,10 @@ void avx2_gfni_symbolic_f_and_h_u32(const Wh3SparseStripPlanU32* plan, uint64_t*
     avx2_gfni_symbolic_f_and_h_impl<uint32_t>(plan, F_slab, H_aug, w0, sw, u_words, row_words);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC otherwise packs lambda captures into YMM temporaries that spill across the outer loop.
+__attribute__((optimize("no-tree-slp-vectorize")))
+#endif
 uint32_t avx2_gfni_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_entries,
                              uint8_t* is_piv, uint16_t* piv_cols, uint32_t q, uint32_t u,
                              uint32_t row_words) noexcept {
@@ -1688,9 +1698,9 @@ bool avx2_gfni_execute_pencil_64_panels(const Wh3PencilSchedule* sched,
 // 6. Whole-Strip 64B Payload Solver & Batched 5/6-Way Emitter (u16 & u32)
 // ============================================================================
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
-                            const uint8_t* const* WH3_RESTRICT input_ptrs,
+                            Inputs input_ptrs,
                             size_t off, size_t strip_len,
                             uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
@@ -1996,9 +2006,9 @@ void avx2_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
     }
 }
 
-template <typename ColIdx>
+template <typename ColIdx, typename Inputs>
 bool avx2_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
-                                   const uint8_t* const* input_ptrs, size_t off, size_t strip_len,
+                                   Inputs input_ptrs, size_t off, size_t strip_len,
                                    uint8_t* d_stripe, uint8_t* w_buf,
                                    uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
     if (strip_len > 64u || (strip_len & 7u) != 0u) {
@@ -2165,6 +2175,9 @@ bool avx2_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 bool avx2_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                   size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                   uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (plan->slot_inputs) {
+        return avx2_gfni_solve_strip_64_impl<uint16_t>(plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return avx2_gfni_solve_strip_64_impl<uint16_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 
@@ -2322,7 +2335,7 @@ const Wh3KernelTable kAvx2GfniTable = {
     &avx2_gfni_emit_sparse_64_u32
 };
 
-const Wh3IsaTestHooks kAvx2GfniTestHooks = {
+[[maybe_unused]] const Wh3IsaTestHooks kAvx2GfniTestHooks = {
     "AVX2_GFNI",
     static_cast<uint32_t>(WirehairV3Isa_AVX2_GFNI),
     0u,
@@ -2414,9 +2427,11 @@ const Wh3KernelTable* get_wh3_kernels_avx2_gfni() noexcept {
     return &kAvx2GfniTable;
 }
 
+#if defined(WH3_TEST_HOOKS)
 const Wh3IsaTestHooks* get_wh3_test_hooks_avx2_gfni() noexcept {
     return &kAvx2GfniTestHooks;
 }
+#endif
 
 }  // namespace v3
 }  // namespace wirehair

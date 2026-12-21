@@ -2,7 +2,7 @@
 
 use wirehair::{
     active_isa_name, DecodeStatus, Decoder, DecoderOptions, Descriptor, Encoder, EncoderOptions,
-    IsaOverride,
+    IsaOverride, ThreadPool,
 };
 
 fn run_demo(k: u32, block_bytes: u32, workers: u32) -> wirehair::Result<()> {
@@ -15,11 +15,16 @@ fn run_demo(k: u32, block_bytes: u32, workers: u32) -> wirehair::Result<()> {
     let wire_desc = desc.serialize()?;
     let rx_desc = Descriptor::validate(&wire_desc)?;
 
-    let enc = Encoder::new(desc, &message, EncoderOptions::default().with_workers(workers))?;
+    let pool = ThreadPool::new(workers)?;
+    let enc = Encoder::new(
+        desc,
+        &message,
+        EncoderOptions::default().with_pool(pool.clone()),
+    )?;
     let mut dec = Decoder::new(
         rx_desc,
         DecoderOptions::default()
-            .with_workers(workers)
+            .with_pool(pool)
             .with_external_output(true),
     )?;
 

@@ -20,8 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # Frozen exact ABI symbol manifests (prevents synchronized rename/deletion in abi/wirehair.map!)
 FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_active_isa_name",
+    "wirehair_v3_decoder_abort_slot",
     "wirehair_v3_decoder_commit_slot",
     "wirehair_v3_decoder_init",
+    "wirehair_v3_decoder_message_view",
     "wirehair_v3_decoder_push_packet",
     "wirehair_v3_decoder_recover",
     "wirehair_v3_decoder_recover_block",
@@ -31,21 +33,21 @@ FROZEN_WIREHAIR_3_0_EXPORTS: FrozenSet[str] = frozenset({
     "wirehair_v3_descriptor_init",
     "wirehair_v3_descriptor_serialize",
     "wirehair_v3_descriptor_validate",
-    "wirehair_v3_encoder_detach_input",
     "wirehair_v3_encoder_emit_packet",
+    "wirehair_v3_encoder_emit_range",
     "wirehair_v3_encoder_emit_repair",
-    "wirehair_v3_encoder_emit_repair_batch",
-    "wirehair_v3_encoder_encode_block",
+    "wirehair_v3_encoder_emit_repairs",
     "wirehair_v3_encoder_init",
     "wirehair_v3_encoder_init_with_plan",
     "wirehair_v3_encoder_requirements",
     "wirehair_v3_encoder_requirements_with_plan",
+    "wirehair_v3_external_output_bytes",
     "wirehair_v3_plan_init",
     "wirehair_v3_plan_requirements",
     "wirehair_v3_result_string",
 })
 
-if len(FROZEN_WIREHAIR_3_0_EXPORTS) != 24:
+if len(FROZEN_WIREHAIR_3_0_EXPORTS) != 26:
     raise RuntimeError("Corrupted frozen ABI manifest constants")
 
 # Standalone AVX-512 opmask instructions (forbidden in AVX2_GFNI, AVX2, SSSE3, and baseline x86 — P2A-P1-27):
@@ -1694,7 +1696,7 @@ def run_parser_selftest() -> None:
         _, cc_errs = audit_compile_commands(Path(td_rsp))
         expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
 
-    # Verify frozen 24-symbol WIREHAIR_3.0 set rejects synchronized rename and legacy WIREHAIR_2.0 blocks:
+    # Verify frozen 26-symbol WIREHAIR_3.0 set rejects synchronized rename and legacy WIREHAIR_2.0 blocks:
     with tempfile.TemporaryDirectory() as td_map:
         bad_map = Path(td_map) / "wirehair.map"
         v3_mod = (set(FROZEN_WIREHAIR_3_0_EXPORTS) - {"wirehair_v3_result_string"}) | {"wirehair_v3_renamed_fn"}
@@ -1846,6 +1848,7 @@ def audit_objects(
     expected_objs: List[Path],
     *,
     max_pencil_vpclmul: int = 2,
+    hooks_off: bool = False,
 ) -> Tuple[int, List[str]]:
     errors: List[str] = []
     if max_pencil_vpclmul < 0:
@@ -1869,6 +1872,11 @@ def audit_objects(
     objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump", "aarch64-linux-gnu-objdump")
     for obj in v3_objs:
         name = obj.name
+        if hooks_off:
+            nm = pick_tool("llvm-nm-20", "llvm-nm", "nm", "aarch64-linux-gnu-nm")
+            symbols = subprocess.run([nm, "-C", str(obj)], check=True, capture_output=True, text=True)
+            if "wh3_test_hooks" in symbols.stdout or "TestHooks" in symbols.stdout:
+                errors.append(f"{obj}: test hooks present in production build")
         if name in ("wh3_kernels_neon_sha3.cpp.o", "wh3_kernels_neon_sha3.cpp.obj",
                     "wh3_isa_neon_sha3.o"):
             errors.extend(audit_arm64_neon_obj(obj, allow_pmull64=True, allow_sha3=True))
@@ -1938,7 +1946,7 @@ def parse_header_v3_exports(header_path: Path) -> Set[str]:
     return set(syms)
 
 
-def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tuple[int, List[str]]:
+def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 26) -> Tuple[int, List[str]]:
     errors: List[str] = []
     if not so_path.exists():
         return 0, [f"Shared library {so_path} does not exist"]
@@ -1955,7 +1963,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tu
         return 0, [str(exc)]
     if exp_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
-            f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 24-symbol ABI! "
+            f"{map_path}: WIREHAIR_3.0 manifest drift vs frozen 26-symbol ABI! "
             f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - exp_v3)}, "
             f"extra={sorted(exp_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
@@ -1965,7 +1973,7 @@ def audit_shared_lib(so_path: Path, expected_v3_count: Optional[int] = 24) -> Tu
     hdr_v3 = parse_header_v3_exports(hdr_path)
     if hdr_v3 != FROZEN_WIREHAIR_3_0_EXPORTS:
         errors.append(
-            f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 24-symbol ABI: "
+            f"{hdr_path}: WIREHAIR_3.0 header drift vs frozen 26-symbol ABI: "
             f"missing={sorted(FROZEN_WIREHAIR_3_0_EXPORTS - hdr_v3)}, "
             f"extra={sorted(hdr_v3 - FROZEN_WIREHAIR_3_0_EXPORTS)}"
         )
@@ -2025,7 +2033,8 @@ def main() -> int:
     ap.add_argument("--build-dir", default=None, type=Path)
     ap.add_argument("--shared-lib", default=None, type=Path)
     ap.add_argument("--require-shared", action="store_true")
-    ap.add_argument("--expected-v3-exports", default=24, type=int)
+    ap.add_argument("--hooks-off", action="store_true", help="Require production objects without test hooks")
+    ap.add_argument("--expected-v3-exports", default=26, type=int)
     ap.add_argument("--max-pencil-vpclmul", default=2, type=int)
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path)
     ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path)
@@ -2037,7 +2046,7 @@ def main() -> int:
         print(
             "PASS: audit_isa.py GNU+LLVM x86/ARM64 parser, EVEX/AVX-512VL/opmask, "
             "ZMM/Q spill (incl. call-loops/stnp/baseline-ARM), BUG-05/C-BUG-04 krylov+outlined vpclmulqdq, "
-            "pure-binary GFNI, @rsp/-march=native & frozen 24-symbol WIREHAIR_3.0 ELF/Mach-O ABI self-tests passed."
+            "pure-binary GFNI, @rsp/-march=native & frozen 26-symbol WIREHAIR_3.0 ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -2058,7 +2067,7 @@ def main() -> int:
         exp_objs, cc_errs = audit_compile_commands(args.build_dir)
         errs.extend(cc_errs)
         verified_cc = (not cc_errs)
-        n_b, obj_errs = audit_objects(args.build_dir, exp_objs, max_pencil_vpclmul=args.max_pencil_vpclmul)
+        n_b, obj_errs = audit_objects(args.build_dir, exp_objs, max_pencil_vpclmul=args.max_pencil_vpclmul, hooks_off=args.hooks_off)
         n_objs += n_b
         errs.extend(obj_errs)
 

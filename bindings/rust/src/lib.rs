@@ -64,8 +64,6 @@ pub const DESCRIPTOR_BYTES: usize = sys::WIREHAIR_V3_DESCRIPTOR_BYTES;
 pub const ARENA_ALIGNMENT: usize = sys::WIREHAIR_V3_ARENA_ALIGNMENT;
 /// Standard certified V3.0 K-only profile identifier (`"WHV3K001"`).
 pub const PROFILE_DEFAULT: u64 = sys::WIREHAIR_V3_PROFILE_DEFAULT;
-/// Explicit R2 K-only profile constant (`0x5748_5633_4B30_3031`).
-pub const PROFILE_STANDARD_2026_12_R2: u64 = sys::WIREHAIR_V3_PROFILE_STANDARD_2026_12_R2;
 
 /// Convenience `Result` alias for Wirehair V3 operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -79,12 +77,14 @@ pub enum Error {
     InvalidInput,
     /// Message, block, packet, or option struct size is invalid or overflows bounds.
     InvalidSize,
-    /// Descriptor encoding version or options ABI version is unsupported.
+    /// Descriptor encoding version is unsupported.
     UnsupportedVersion,
     /// Descriptor profile identifier is unsupported.
     UnsupportedProfile,
-    /// A reserved ABI field was non-zero.
-    ReservedNonzero,
+    /// Extra equations disagree with the received payload.
+    CorruptPayload,
+    /// Explicit ISA unavailable on this build or host.
+    UnsupportedIsa,
     /// Caller-supplied buffer is too small for the requested operation.
     BufferTooSmall,
     /// Arena base pointer was not 64-byte aligned.
@@ -95,7 +95,7 @@ pub enum Error {
     DuplicateConflict,
     /// Seed failed to produce a full-rank encoding matrix (retry with another seed).
     BadSeed,
-    /// Handle is not in the required state (e.g. decoder not decoded yet, encoder detached, or reserved slot open).
+    /// Handle is not in the required state (e.g. decoder not decoded yet, or reserved slot open).
     NotReady,
     /// Unrecognized numeric result code from the C library.
     Unknown(i32),
@@ -111,7 +111,8 @@ impl Error {
             sys::WirehairV3_InvalidSize => Err(Self::InvalidSize),
             sys::WirehairV3_UnsupportedVersion => Err(Self::UnsupportedVersion),
             sys::WirehairV3_UnsupportedProfile => Err(Self::UnsupportedProfile),
-            sys::WirehairV3_ReservedNonzero => Err(Self::ReservedNonzero),
+            sys::WirehairV3_UnsupportedIsa => Err(Self::UnsupportedIsa),
+            sys::WirehairV3_CorruptPayload => Err(Self::CorruptPayload),
             sys::WirehairV3_BufferTooSmall => Err(Self::BufferTooSmall),
             sys::WirehairV3_UnalignedArena => Err(Self::UnalignedArena),
             sys::WirehairV3_PoolFull => Err(Self::PoolFull),
@@ -130,7 +131,8 @@ impl Error {
             Self::InvalidSize => sys::WirehairV3_InvalidSize,
             Self::UnsupportedVersion => sys::WirehairV3_UnsupportedVersion,
             Self::UnsupportedProfile => sys::WirehairV3_UnsupportedProfile,
-            Self::ReservedNonzero => sys::WirehairV3_ReservedNonzero,
+            Self::UnsupportedIsa => sys::WirehairV3_UnsupportedIsa,
+            Self::CorruptPayload => sys::WirehairV3_CorruptPayload,
             Self::BufferTooSmall => sys::WirehairV3_BufferTooSmall,
             Self::UnalignedArena => sys::WirehairV3_UnalignedArena,
             Self::PoolFull => sys::WirehairV3_PoolFull,
@@ -191,27 +193,6 @@ impl Regime {
     }
 }
 
-/// Encoder input lifetime and preparation policy (`WirehairV3SourcePolicy`).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum SourcePolicy {
-    /// Borrows caller's immutable slice until detached; use with [`BorrowedEncoder`].
-    BorrowedImmutable,
-    /// Immediately detaches from caller's input buffer after initialization.
-    OwnedCopy,
-    /// Eagerly prepares strip-major intermediate blocks and detaches on init (default).
-    PreparedFast,
-}
-
-impl SourcePolicy {
-    fn to_raw(self) -> sys::WirehairV3SourcePolicy {
-        match self {
-            Self::BorrowedImmutable => sys::WirehairV3Source_BorrowedImmutable,
-            Self::OwnedCopy => sys::WirehairV3Source_OwnedCopy,
-            Self::PreparedFast => sys::WirehairV3Source_PreparedFast,
-        }
-    }
-}
-
 /// Runtime SIMD kernel override (`WirehairV3IsaOverride`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
 pub enum IsaOverride {
@@ -234,6 +215,8 @@ pub enum IsaOverride {
     Neon,
     /// ARMv8-A NEON + 64-bit Polynomial Multiply (`PMULL64` / `+aes`).
     NeonPmull,
+    /// ARMv8 NEON with PMULL and SHA3.
+    NeonSha3,
 }
 
 impl IsaOverride {
@@ -247,6 +230,7 @@ impl IsaOverride {
             Self::Avx512 => sys::WirehairV3Isa_AVX512,
             Self::Avx512Gfni => sys::WirehairV3Isa_AVX512_GFNI,
             Self::Neon => sys::WirehairV3Isa_NEON,
+            Self::NeonSha3 => sys::WirehairV3Isa_NEON_SHA3,
             Self::NeonPmull => sys::WirehairV3Isa_NEON_PMULL,
         }
     }
@@ -421,17 +405,18 @@ impl Requirements {
             block_bytes: raw.block_bytes,
             final_block_bytes: raw.final_block_bytes,
             block_count: raw.block_count,
-            arena_alignment: raw.arena_alignment,
+            arena_alignment: raw.arena_alignment as u32,
             regime: Regime::from_raw(raw.regime)?,
         })
     }
 }
 
-/// Configuration options for [`Encoder`] and [`BorrowedEncoder`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// Configuration options for [`Encoder`].
+#[derive(Debug, Clone)]
 pub struct EncoderOptions {
-    /// Source buffer policy (default: [`SourcePolicy::PreparedFast`]).
-    pub source_policy: SourcePolicy,
+    /// Optional shared executor, retained for the codec lifetime.
+    pub pool: Option<Arc<ThreadPool>>,
+
     /// Runtime SIMD ISA override (default: [`IsaOverride::Auto`]).
     pub isa_override: IsaOverride,
     /// Worker thread count (`0` or `1` = single-threaded; `2..=63` = strip-parallel MT).
@@ -441,17 +426,18 @@ pub struct EncoderOptions {
 impl Default for EncoderOptions {
     fn default() -> Self {
         Self {
-            source_policy: SourcePolicy::PreparedFast,
             isa_override: IsaOverride::Auto,
+            pool: None,
             workers: 1,
         }
     }
 }
 
 impl EncoderOptions {
-    /// Set encoder source policy.
-    pub fn with_source_policy(mut self, source_policy: SourcePolicy) -> Self {
-        self.source_policy = source_policy;
+    /// Bind a shared executor.
+    pub fn with_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.workers = pool.max_workers;
+        self.pool = Some(pool);
         self
     }
 
@@ -463,14 +449,17 @@ impl EncoderOptions {
 
     /// Set worker thread count (`0` or `1` for 1T; `2..=63` for strip-parallel MT).
     pub fn with_workers(mut self, workers: u32) -> Self {
+        self.pool = None;
         self.workers = workers;
         self
     }
 }
 
 /// Configuration options for [`Decoder`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DecoderOptions {
+    /// Optional shared executor, retained for the codec lifetime.
+    pub pool: Option<Arc<ThreadPool>>,
     /// Extra repair slots beyond `K` (`0` uses C default `16`; maximum `1024`).
     pub max_extra_repairs: u32,
     /// Runtime SIMD ISA override (default: [`IsaOverride::Auto`]).
@@ -489,6 +478,7 @@ impl Default for DecoderOptions {
         Self {
             max_extra_repairs: 16,
             isa_override: IsaOverride::Auto,
+            pool: None,
             workers: 1,
             use_external_output: false,
         }
@@ -496,6 +486,12 @@ impl Default for DecoderOptions {
 }
 
 impl DecoderOptions {
+    /// Bind a shared executor.
+    pub fn with_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.workers = pool.max_workers;
+        self.pool = Some(pool);
+        self
+    }
     /// Set extra repair pool capacity (`0` uses default `16`, max `1024`).
     pub fn with_max_extra_repairs(mut self, max_extra_repairs: u32) -> Self {
         self.max_extra_repairs = max_extra_repairs;
@@ -510,6 +506,7 @@ impl DecoderOptions {
 
     /// Set worker thread count (`0` or `1` for 1T; `2..=63` for strip-parallel MT).
     pub fn with_workers(mut self, workers: u32) -> Self {
+        self.pool = None;
         self.workers = workers;
         self
     }
@@ -582,18 +579,33 @@ struct PoolState {
 }
 
 /// Synchronous strip-parallel worker pool implementing `WirehairV3Exec`.
-struct ThreadPool {
+pub struct ThreadPool {
     state: Arc<PoolState>,
     workers: Vec<JoinHandle<()>>,
     max_workers: u32,
 }
 
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("workers", &self.max_workers)
+            .finish()
+    }
+}
 impl ThreadPool {
-    fn new(workers: u32) -> Result<Option<Arc<Self>>> {
+    fn bind(workers: u32, shared: Option<&Arc<Self>>) -> Result<Option<Arc<Self>>> {
+        if let Some(pool) = shared {
+            return Ok(Some(pool.clone()));
+        }
         if workers <= 1 {
             return Ok(None);
         }
-        if workers > MAX_WORKERS {
+        Self::new(workers).map(Some)
+    }
+
+    /// Create a synchronous pool that may be shared by multiple codecs.
+    pub fn new(workers: u32) -> Result<Arc<Self>> {
+        if workers == 0 || workers > MAX_WORKERS {
             return Err(Error::InvalidInput);
         }
         let bg_count = (workers - 1) as usize;
@@ -680,19 +692,18 @@ impl ThreadPool {
         }
 
         let workers_vec = std::mem::take(&mut spawn_guard.workers);
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             state,
             workers: workers_vec,
             max_workers: workers,
-        })))
+        }))
     }
 
     fn as_exec(&self) -> sys::WirehairV3Exec {
         sys::WirehairV3Exec {
             parallel_for: Some(parallel_for_trampoline),
             exec_ctx: Arc::as_ptr(&self.state) as *mut c_void,
-            max_workers: self.max_workers,
-            reserved: 0,
+            max_workers: self.max_workers as usize,
         }
     }
 }
@@ -765,7 +776,7 @@ fn build_raw_encoder_options(
     options: EncoderOptions,
     pool: Option<&Arc<ThreadPool>>,
 ) -> Result<sys::WirehairV3EncoderOptions> {
-    let exec = match pool {
+    let exec = match pool.or(options.pool.as_ref()) {
         Some(p) => p.as_exec(),
         None => {
             if options.workers > MAX_WORKERS {
@@ -776,8 +787,7 @@ fn build_raw_encoder_options(
                 sys::WirehairV3Exec {
                     parallel_for: Some(parallel_for_trampoline),
                     exec_ctx: std::ptr::null_mut(),
-                    max_workers: options.workers,
-                    reserved: 0,
+                    max_workers: options.workers as usize,
                 }
             } else {
                 sys::WirehairV3Exec::default()
@@ -785,12 +795,8 @@ fn build_raw_encoder_options(
         }
     };
     Ok(sys::WirehairV3EncoderOptions {
-        struct_bytes: std::mem::size_of::<sys::WirehairV3EncoderOptions>() as u32,
-        options_version: sys::WIREHAIR_V3_API_VERSION,
-        source_policy: options.source_policy.to_raw(),
-        isa_override: options.isa_override.to_raw(),
+        isa_override: options.isa_override.to_raw() as usize,
         exec,
-        reserved: 0,
     })
 }
 
@@ -800,7 +806,7 @@ fn build_raw_decoder_options(
     ext_ptr: *mut c_void,
     ext_bytes: u64,
 ) -> Result<sys::WirehairV3DecoderOptions> {
-    let exec = match pool {
+    let exec = match pool.or(options.pool.as_ref()) {
         Some(p) => p.as_exec(),
         None => {
             if options.workers > MAX_WORKERS {
@@ -810,8 +816,7 @@ fn build_raw_decoder_options(
                 sys::WirehairV3Exec {
                     parallel_for: Some(parallel_for_trampoline),
                     exec_ctx: std::ptr::null_mut(),
-                    max_workers: options.workers,
-                    reserved: 0,
+                    max_workers: options.workers as usize,
                 }
             } else {
                 sys::WirehairV3Exec::default()
@@ -819,16 +824,12 @@ fn build_raw_decoder_options(
         }
     };
     Ok(sys::WirehairV3DecoderOptions {
-        struct_bytes: std::mem::size_of::<sys::WirehairV3DecoderOptions>() as u32,
-        options_version: sys::WIREHAIR_V3_API_VERSION,
         max_extra_repairs: options.max_extra_repairs,
         isa_override: options.isa_override.to_raw(),
+        use_external_output: options.use_external_output as u64,
         external_output_buf: ext_ptr,
-        #[cfg(target_pointer_width = "32")]
-        external_ptr_pad: 0,
         external_output_bytes: ext_bytes,
         exec,
-        reserved: 0,
     })
 }
 
@@ -874,86 +875,11 @@ fn emit_repair_raw(
     Ok(written as usize)
 }
 
-fn emit_repair_batch_raw(
-    raw: *const sys::WirehairV3Encoder,
-    repair_ids: &[u32],
-    outputs: &mut [&mut [u8]],
-) -> Result<()> {
-    if repair_ids.len() != outputs.len() {
-        return Err(Error::InvalidInput);
-    }
-    if repair_ids.is_empty() {
-        return Ok(());
-    }
-    let count = u32::try_from(repair_ids.len()).map_err(|_| Error::InvalidSize)?;
-    let min_cap = outputs
-        .iter()
-        .map(|s| s.len())
-        .min()
-        .unwrap_or(0);
-    let each_cap = u32::try_from(min_cap).unwrap_or(u32::MAX);
-
-    let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(outputs.len());
-    for slice in outputs.iter_mut() {
-        ptrs.push(slice.as_mut_ptr().cast::<c_void>());
-    }
-
-    // SAFETY: `outputs` guarantees mutually non-aliasing writable slices of at least `each_cap` bytes.
-    let rc = unsafe {
-        sys::wirehair_v3_encoder_emit_repair_batch(
-            raw,
-            repair_ids.as_ptr(),
-            ptrs.as_ptr(),
-            count,
-            each_cap,
-        )
-    };
-    Error::from_raw(rc)
-}
-
-fn emit_repair_batch_flat_raw(
-    raw: *const sys::WirehairV3Encoder,
-    block_bytes: u32,
-    repair_ids: &[u32],
-    flat_out: &mut [u8],
-) -> Result<()> {
-    if repair_ids.is_empty() {
-        return Ok(());
-    }
-    let count = u32::try_from(repair_ids.len()).map_err(|_| Error::InvalidSize)?;
-    let stride = block_bytes as usize;
-    let total = repair_ids
-        .len()
-        .checked_mul(stride)
-        .ok_or(Error::InvalidSize)?;
-    if flat_out.len() < total {
-        return Err(Error::BufferTooSmall);
-    }
-
-    let base = flat_out.as_mut_ptr();
-    let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(repair_ids.len());
-    for i in 0..repair_ids.len() {
-        // SAFETY: `i * stride + stride <= total <= flat_out.len()`, so each slice is in-bounds and disjoint.
-        let p = unsafe { base.add(i * stride) };
-        ptrs.push(p.cast::<c_void>());
-    }
-
-    // SAFETY: Each pointer in `ptrs` points to a disjoint `block_bytes` region inside `flat_out`.
-    let rc = unsafe {
-        sys::wirehair_v3_encoder_emit_repair_batch(
-            raw,
-            repair_ids.as_ptr(),
-            ptrs.as_ptr(),
-            count,
-            block_bytes,
-        )
-    };
-    Error::from_raw(rc)
-}
-
 /// Configuration options for [`EncoderPlan::new`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PlanOptions {
+    /// Optional shared executor, retained for the codec lifetime.
+    pub pool: Option<Arc<ThreadPool>>,
     /// Runtime SIMD ISA override (`IsaOverride::Auto` by default).
     pub isa_override: IsaOverride,
     /// Pre-cached sequential repair supports `[K .. K + count)` (`0` = default `max(64, min(K, 4096))`, `u32::MAX` = disabled).
@@ -967,12 +893,19 @@ impl Default for PlanOptions {
         Self {
             isa_override: IsaOverride::Auto,
             prefix_repair_cache: 0,
+            pool: None,
             workers: 1,
         }
     }
 }
 
 impl PlanOptions {
+    /// Bind a shared executor.
+    pub fn with_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.workers = pool.max_workers;
+        self.pool = Some(pool);
+        self
+    }
     /// Set runtime SIMD ISA override.
     pub fn with_isa_override(mut self, isa_override: IsaOverride) -> Self {
         self.isa_override = isa_override;
@@ -987,12 +920,14 @@ impl PlanOptions {
 
     /// Set worker thread count for plan compilation (`0..=63`; `0` or `1` runs single-threaded).
     pub fn with_workers(mut self, workers: u32) -> Self {
+        self.pool = None;
         self.workers = workers;
         self
     }
 
     /// Alias for [`PlanOptions::with_workers`] (`0..=63`; `0` or `1` runs single-threaded).
     pub fn with_max_threads(mut self, max_threads: u32) -> Self {
+        self.pool = None;
         self.workers = max_threads;
         self
     }
@@ -1037,7 +972,7 @@ fn build_raw_plan_options(
     options: PlanOptions,
     pool: Option<&Arc<ThreadPool>>,
 ) -> Result<sys::WirehairV3PlanOptions> {
-    let exec = match pool {
+    let exec = match pool.or(options.pool.as_ref()) {
         Some(p) => p.as_exec(),
         None => {
             if options.workers > MAX_WORKERS {
@@ -1047,8 +982,7 @@ fn build_raw_plan_options(
                 sys::WirehairV3Exec {
                     parallel_for: Some(parallel_for_trampoline),
                     exec_ctx: std::ptr::null_mut(),
-                    max_workers: options.workers,
-                    reserved: 0,
+                    max_workers: options.workers as usize,
                 }
             } else {
                 sys::WirehairV3Exec::default()
@@ -1056,12 +990,9 @@ fn build_raw_plan_options(
         }
     };
     Ok(sys::WirehairV3PlanOptions {
-        struct_bytes: std::mem::size_of::<sys::WirehairV3PlanOptions>() as u32,
-        options_version: sys::WIREHAIR_V3_API_VERSION,
         isa_override: options.isa_override.to_raw(),
         prefix_repair_cache: options.prefix_repair_cache,
         exec,
-        reserved: 0,
     })
 }
 
@@ -1069,9 +1000,8 @@ fn build_raw_plan_options(
 ///
 /// Once constructed via [`EncoderPlan::new`], the plan is 100% bitwise immutable (`Send + Sync`)
 /// and may be shared across threads and reused across arbitrary packet sizes `S in [7 B .. 64 MiB]`
-/// (via [`Encoder::with_plan`] or zero-copy [`BorrowedEncoder::with_plan`]).
-/// For `K <= 32`, `EncoderPlan` precomputes the Direct-Form `GF(2^64)` generator matrix `W`,
-/// enabling sub-microsecond encoder initialization with [`SourcePolicy::OwnedCopy`] or [`BorrowedEncoder::with_plan`].
+/// via [`Encoder::with_plan`]. For `K <= 32` the plan precomputes the
+/// Direct-Form generator matrix `W`.
 pub struct EncoderPlan {
     raw: NonNull<sys::WirehairV3EncoderPlan>,
     req: PlanRequirements,
@@ -1092,7 +1022,11 @@ impl fmt::Debug for EncoderPlan {
 
 impl EncoderPlan {
     /// Query arena requirements for an immutable `(K, seed)` encoder plan using [`PROFILE_DEFAULT`].
-    pub fn requirements(block_count: u32, seed: u32, options: PlanOptions) -> Result<PlanRequirements> {
+    pub fn requirements(
+        block_count: u32,
+        seed: u32,
+        options: PlanOptions,
+    ) -> Result<PlanRequirements> {
         Self::requirements_with_profile(PROFILE_DEFAULT, block_count, seed, options)
     }
 
@@ -1107,7 +1041,13 @@ impl EncoderPlan {
         let mut raw_req = sys::WirehairV3PlanRequirements::default();
         // SAFETY: raw_opts and raw_req are valid disjoint stack structs.
         let rc = unsafe {
-            sys::wirehair_v3_plan_requirements(profile_id, block_count, seed, &raw_opts, &mut raw_req)
+            sys::wirehair_v3_plan_requirements(
+                profile_id,
+                block_count,
+                seed,
+                &raw_opts,
+                &mut raw_req,
+            )
         };
         Error::from_raw(rc)?;
         PlanRequirements::from_raw(raw_req)
@@ -1125,13 +1065,19 @@ impl EncoderPlan {
         seed: u32,
         options: PlanOptions,
     ) -> Result<Self> {
-        let pool = ThreadPool::new(options.workers)?;
+        let pool = ThreadPool::bind(options.workers, options.pool.as_ref())?;
         let raw_opts = build_raw_plan_options(options, pool.as_ref())?;
 
         let mut raw_req = sys::WirehairV3PlanRequirements::default();
         // SAFETY: Valid stack structs.
         let rc = unsafe {
-            sys::wirehair_v3_plan_requirements(profile_id, block_count, seed, &raw_opts, &mut raw_req)
+            sys::wirehair_v3_plan_requirements(
+                profile_id,
+                block_count,
+                seed,
+                &raw_opts,
+                &mut raw_req,
+            )
         };
         Error::from_raw(rc)?;
         let req = PlanRequirements::from_raw(raw_req)?;
@@ -1175,9 +1121,7 @@ impl EncoderPlan {
 
 /// Owned, self-contained Wirehair V3 encoder (`'static`).
 ///
-/// Created with [`SourcePolicy::PreparedFast`] (default) or [`SourcePolicy::OwnedCopy`],
-/// or promoted from a [`BorrowedEncoder`] via [`BorrowedEncoder::into_detached`].
-///
+
 /// `Encoder` is both `Send` and `Sync`: emitting systematic/repair packets concurrently
 /// through `&Encoder` is synchronized and safe across threads.
 pub struct Encoder {
@@ -1191,7 +1135,7 @@ pub struct Encoder {
     _plan: Option<Arc<EncoderPlan>>,
 }
 
-// SAFETY: Encoder owns its arena and pool exclusively and holds no borrowed caller pointers.
+// SAFETY: Encoder owns its arena and retains its pool and holds no borrowed caller pointers.
 unsafe impl Send for Encoder {}
 // SAFETY: `&Encoder` only invokes `const WirehairV3Encoder*` C emission routines, whose internal
 // repair prefix cache uses atomic release/acquire synchronization and whose `ThreadPool` serializes
@@ -1221,18 +1165,13 @@ impl Encoder {
     }
 
     /// Create an owned Wirehair V3 encoder for `message`.
-    ///
-    /// Rejects [`SourcePolicy::BorrowedImmutable`] with [`Error::InvalidInput`] (use
-    /// [`BorrowedEncoder::new`] so Rust enforces the input slice lifetime at compile time).
+
     pub fn new(desc: Descriptor, message: &[u8], options: EncoderOptions) -> Result<Self> {
-        if options.source_policy == SourcePolicy::BorrowedImmutable {
-            return Err(Error::InvalidInput);
-        }
         if message.len() as u64 != desc.message_bytes() {
             return Err(Error::InvalidSize);
         }
 
-        let pool = ThreadPool::new(options.workers)?;
+        let pool = ThreadPool::bind(options.workers, options.pool.as_ref())?;
         let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
 
         let mut raw_req = sys::WirehairV3Requirements::default();
@@ -1248,7 +1187,7 @@ impl Encoder {
 
         let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
         // SAFETY: `arena` is 64B-aligned and sized to `req.arena_bytes`; `message` has exact length
-        // `desc.message_bytes()`; `OwnedCopy`/`PreparedFast` detach immediately inside init.
+        // `desc.message_bytes()`. The encoder consumes the input during init.
         let rc = unsafe {
             sys::wirehair_v3_encoder_init(
                 desc.as_raw(),
@@ -1294,23 +1233,18 @@ impl Encoder {
     }
 
     /// Create an owned `'static` Wirehair V3 encoder backed by a shared [`EncoderPlan`].
-    ///
-    /// For `K <= 32`, passing `EncoderOptions::default().with_source_policy(SourcePolicy::OwnedCopy)`
-    /// uses the sub-microsecond Direct-Form `W` path (`0 B` `D`-table!).
+
     pub fn with_plan(
         plan: Arc<EncoderPlan>,
         desc: Descriptor,
         message: &[u8],
         options: EncoderOptions,
     ) -> Result<Self> {
-        if options.source_policy == SourcePolicy::BorrowedImmutable {
-            return Err(Error::InvalidInput);
-        }
         if message.len() as u64 != desc.message_bytes() {
             return Err(Error::InvalidSize);
         }
 
-        let pool = ThreadPool::new(options.workers)?;
+        let pool = ThreadPool::bind(options.workers, options.pool.as_ref())?;
         let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
 
         let mut raw_req = sys::WirehairV3Requirements::default();
@@ -1365,23 +1299,6 @@ impl Encoder {
         self.req
     }
 
-    /// Invoke `wirehair_v3_encoder_encode_block`.
-    ///
-    /// On a detached [`Encoder`], this returns [`Error::NotReady`] as defined by the C ABI;
-    /// use [`BorrowedEncoder::encode_block`] when re-encoding from a live input slice.
-    pub fn encode_block(&mut self) -> Result<()> {
-        // SAFETY: self.raw is a valid initialized encoder handle.
-        let rc = unsafe { sys::wirehair_v3_encoder_encode_block(self.raw.as_ptr()) };
-        Error::from_raw(rc)
-    }
-
-    /// Invoke `wirehair_v3_encoder_detach_input` (idempotent on owned/detached encoders).
-    pub fn detach_input(&mut self) -> Result<()> {
-        // SAFETY: self.raw is a valid initialized encoder handle.
-        let rc = unsafe { sys::wirehair_v3_encoder_detach_input(self.raw.as_ptr()) };
-        Error::from_raw(rc)
-    }
-
     /// Emit any systematic (`packet_id < K`) or repair (`packet_id >= K`) packet into a new `Vec<u8>`.
     pub fn emit_packet(&self, packet_id: u32) -> Result<Vec<u8>> {
         let cap = if packet_id == self.req.block_count - 1 {
@@ -1413,306 +1330,59 @@ impl Encoder {
         emit_repair_raw(self.raw.as_ptr(), repair_id, out)
     }
 
-    /// Emit a batch of repair packets (`repair_id >= K`) into separate output slices.
-    pub fn emit_repair_batch(&self, repair_ids: &[u32], outputs: &mut [&mut [u8]]) -> Result<()> {
-        emit_repair_batch_raw(self.raw.as_ptr(), repair_ids, outputs)
+    fn check_dst(&self, count: u32, len: usize, stride: usize) -> Result<()> {
+        let block = self.req.block_bytes as usize;
+        let step = if stride == 0 { block } else { stride };
+        if step < block {
+            return Err(Error::InvalidSize);
+        }
+        let need = step.checked_mul(count as usize).ok_or(Error::InvalidSize)?;
+        if len < need {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(())
     }
 
-    /// Emit a batch of repair packets (`repair_id >= K`) into a contiguous buffer of
-    /// `repair_ids.len() * block_bytes` bytes.
-    pub fn emit_repair_batch_flat(&self, repair_ids: &[u32], flat_out: &mut [u8]) -> Result<()> {
-        emit_repair_batch_flat_raw(self.raw.as_ptr(), self.req.block_bytes, repair_ids, flat_out)
+    /// Write consecutive repairs. A zero stride packs blocks.
+    pub fn emit_range_into(
+        &self,
+        first: u32,
+        count: u32,
+        dst: &mut [u8],
+        stride: usize,
+    ) -> Result<()> {
+        self.check_dst(count, dst.len(), stride)?;
+        // SAFETY: The checked span is writable and disjoint from the encoder.
+        Error::from_raw(unsafe {
+            sys::wirehair_v3_encoder_emit_range(
+                self.raw.as_ptr(),
+                first,
+                count,
+                dst.as_mut_ptr().cast(),
+                stride,
+            )
+        })
+    }
+    /// Write selected IDs in order, without constructing a pointer table.
+    pub fn emit_repairs_into(&self, ids: &[u32], dst: &mut [u8], stride: usize) -> Result<()> {
+        let count = u32::try_from(ids.len()).map_err(|_| Error::InvalidSize)?;
+        self.check_dst(count, dst.len(), stride)?;
+        // SAFETY: Both slices are live, disjoint and large enough for count.
+        Error::from_raw(unsafe {
+            sys::wirehair_v3_encoder_emit_repairs(
+                self.raw.as_ptr(),
+                ids.as_ptr(),
+                count,
+                dst.as_mut_ptr().cast(),
+                stride,
+            )
+        })
     }
 }
 
-/// Lifetime-checked Wirehair V3 encoder borrowing the caller's source message (`BorrowedImmutable`).
-///
-/// Rust's borrow checker ensures the borrowed `message: &'a [u8]` remains live and immutable
-/// until the `BorrowedEncoder` is dropped or detached via [`BorrowedEncoder::into_detached`].
-pub struct BorrowedEncoder<'a> {
-    raw: NonNull<sys::WirehairV3Encoder>,
-    desc: Descriptor,
-    req: Requirements,
-    _arena: AlignedArena,
-    _pool: Option<Arc<ThreadPool>>,
-    _plan: Option<Arc<EncoderPlan>>,
-    uses_borrowed_plan: bool,
-    _borrowed: PhantomData<&'a [u8]>,
-}
-
-// SAFETY: `&'a [u8]` is `Send + Sync`, and the underlying encoder arena/pool follow the same
-// thread-safety invariants as `Encoder`.
-unsafe impl<'a> Send for BorrowedEncoder<'a> {}
-// SAFETY: `&BorrowedEncoder<'a>` only invokes `const WirehairV3Encoder*` C emission routines.
-unsafe impl<'a> Sync for BorrowedEncoder<'a> {}
-
-impl fmt::Debug for BorrowedEncoder<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BorrowedEncoder")
-            .field("desc", &self.desc)
-            .field("req", &self.req)
-            .finish()
-    }
-}
-
-impl<'a> BorrowedEncoder<'a> {
-    /// Create an encoder borrowing `message` under [`SourcePolicy::BorrowedImmutable`].
-    ///
-    /// Note: `options.source_policy` is forced to [`SourcePolicy::BorrowedImmutable`].
-    pub fn new(desc: Descriptor, message: &'a [u8], mut options: EncoderOptions) -> Result<Self> {
-        if message.len() as u64 != desc.message_bytes() {
-            return Err(Error::InvalidSize);
-        }
-        options.source_policy = SourcePolicy::BorrowedImmutable;
-
-        let pool = ThreadPool::new(options.workers)?;
-        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
-
-        let mut raw_req = sys::WirehairV3Requirements::default();
-        // SAFETY: Valid pointers for requirements query.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_requirements(desc.as_raw(), &raw_opts, &mut raw_req)
-        };
-        Error::from_raw(rc)?;
-        let req = Requirements::from_raw(raw_req)?;
-
-        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
-        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
-
-        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
-        // SAFETY: `message` is tied to lifetime `'a` of `Self` and `arena` is 64B-aligned.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_init(
-                desc.as_raw(),
-                message.as_ptr().cast::<c_void>(),
-                &raw_opts,
-                arena.as_mut_ptr(),
-                arena.len(),
-                &mut raw_enc,
-            )
-        };
-        Error::from_raw(rc)?;
-        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
-
-        Ok(Self {
-            raw,
-            desc,
-            req,
-            _arena: arena,
-            _pool: pool,
-            _plan: None,
-            uses_borrowed_plan: false,
-            _borrowed: PhantomData,
-        })
-    }
-
-    /// Zero-copy plan-backed borrowed encoder (`0 B` `D`-table & `0 B` payload copy for `K <= 32`
-    /// when `message_bytes` is a multiple of `block_bytes`; a single padded trailing block is
-    /// copied when `final_block_bytes < block_bytes`).
-    ///
-    /// Both `plan` and `message` are tied at compile time to lifetime `'a`.
-    /// Because this handle borrows `&'a EncoderPlan`, [`Self::into_detached`] will consume the
-    /// handle and return [`Error::InvalidInput`]; use [`Self::with_arc_plan`] if you need to
-    /// promote to an owned `'static` [`Encoder`].
-    pub fn with_plan(
-        plan: &'a EncoderPlan,
-        desc: Descriptor,
-        message: &'a [u8],
-        mut options: EncoderOptions,
-    ) -> Result<Self> {
-        if message.len() as u64 != desc.message_bytes() {
-            return Err(Error::InvalidSize);
-        }
-        options.source_policy = SourcePolicy::BorrowedImmutable;
-
-        let pool = ThreadPool::new(options.workers)?;
-        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
-
-        let mut raw_req = sys::WirehairV3Requirements::default();
-        // SAFETY: Valid pointers for requirements_with_plan query.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_requirements_with_plan(
-                plan.as_raw(),
-                desc.as_raw(),
-                &raw_opts,
-                &mut raw_req,
-            )
-        };
-        Error::from_raw(rc)?;
-        let req = Requirements::from_raw(raw_req)?;
-
-        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
-        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
-
-        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
-        // SAFETY: Both `plan` and `message` are alive for `'a`.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_init_with_plan(
-                plan.as_raw(),
-                desc.as_raw(),
-                message.as_ptr().cast::<c_void>(),
-                &raw_opts,
-                arena.as_mut_ptr(),
-                arena.len(),
-                &mut raw_enc,
-            )
-        };
-        Error::from_raw(rc)?;
-        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
-
-        Ok(Self {
-            raw,
-            desc,
-            req,
-            _arena: arena,
-            _pool: pool,
-            _plan: None,
-            uses_borrowed_plan: true,
-            _borrowed: PhantomData,
-        })
-    }
-
-    /// Zero-copy plan-backed borrowed encoder holding `Arc<EncoderPlan>`, supporting [`Self::into_detached`].
-    pub fn with_arc_plan(
-        plan: Arc<EncoderPlan>,
-        desc: Descriptor,
-        message: &'a [u8],
-        mut options: EncoderOptions,
-    ) -> Result<Self> {
-        if message.len() as u64 != desc.message_bytes() {
-            return Err(Error::InvalidSize);
-        }
-        options.source_policy = SourcePolicy::BorrowedImmutable;
-
-        let pool = ThreadPool::new(options.workers)?;
-        let raw_opts = build_raw_encoder_options(options, pool.as_ref())?;
-
-        let mut raw_req = sys::WirehairV3Requirements::default();
-        // SAFETY: Valid pointers for requirements_with_plan query.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_requirements_with_plan(
-                plan.as_raw(),
-                desc.as_raw(),
-                &raw_opts,
-                &mut raw_req,
-            )
-        };
-        Error::from_raw(rc)?;
-        let req = Requirements::from_raw(raw_req)?;
-
-        let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
-        let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
-
-        let mut raw_enc: *mut sys::WirehairV3Encoder = std::ptr::null_mut();
-        // SAFETY: `plan` is retained in `Self._plan` and `message` is alive for `'a`.
-        let rc = unsafe {
-            sys::wirehair_v3_encoder_init_with_plan(
-                plan.as_raw(),
-                desc.as_raw(),
-                message.as_ptr().cast::<c_void>(),
-                &raw_opts,
-                arena.as_mut_ptr(),
-                arena.len(),
-                &mut raw_enc,
-            )
-        };
-        Error::from_raw(rc)?;
-        let raw = NonNull::new(raw_enc).ok_or(Error::InvalidInput)?;
-
-        Ok(Self {
-            raw,
-            desc,
-            req,
-            _arena: arena,
-            _pool: pool,
-            _plan: Some(plan),
-            uses_borrowed_plan: false,
-            _borrowed: PhantomData,
-        })
-    }
-
-    /// Descriptor associated with this encoder.
-    pub fn descriptor(&self) -> Descriptor {
-        self.desc
-    }
-
-    /// Arena and geometry requirements for this encoder.
-    pub fn info(&self) -> Requirements {
-        self.req
-    }
-
-    /// Re-run Stage E2 encoding against the attached borrowed source buffer (`wirehair_v3_encoder_encode_block`).
-    pub fn encode_block(&mut self) -> Result<()> {
-        // SAFETY: self.raw is valid and borrowed_msg is live for `'a`.
-        let rc = unsafe { sys::wirehair_v3_encoder_encode_block(self.raw.as_ptr()) };
-        Error::from_raw(rc)
-    }
-
-    /// Detach the borrowed source slice (`wirehair_v3_encoder_detach_input`) and promote this
-    /// handle into an owned `'static` [`Encoder`] with zero extra allocation.
-    ///
-    /// Returns [`Error::InvalidInput`] (consuming `self`) if this handle was created with
-    /// [`Self::with_plan`] instead of [`Self::with_arc_plan`], because a borrowed `&'a EncoderPlan`
-    /// cannot be promoted to `'static`.
-    pub fn into_detached(self) -> Result<Encoder> {
-        if self.uses_borrowed_plan {
-            // Cannot promote a `&'a EncoderPlan` reference to `'static`; use `with_arc_plan` instead.
-            return Err(Error::InvalidInput);
-        }
-        // SAFETY: self.raw is valid and uniquely owned by `self`.
-        let rc = unsafe { sys::wirehair_v3_encoder_detach_input(self.raw.as_ptr()) };
-        Error::from_raw(rc)?;
-        Ok(Encoder {
-            raw: self.raw,
-            desc: self.desc,
-            req: self.req,
-            _arena: self._arena,
-            _pool: self._pool,
-            _plan: self._plan,
-        })
-    }
-
-    /// Emit any systematic (`packet_id < K`) or repair (`packet_id >= K`) packet into a new `Vec<u8>`.
-    pub fn emit_packet(&self, packet_id: u32) -> Result<Vec<u8>> {
-        let cap = if packet_id == self.req.block_count - 1 {
-            self.req.final_block_bytes as usize
-        } else {
-            self.req.block_bytes as usize
-        };
-        let mut buf = vec![0u8; cap];
-        let written = self.emit_packet_into(packet_id, &mut buf)?;
-        buf.truncate(written);
-        Ok(buf)
-    }
-
-    /// Emit any systematic or repair packet directly into `out`, returning bytes written.
-    pub fn emit_packet_into(&self, packet_id: u32, out: &mut [u8]) -> Result<usize> {
-        emit_packet_raw(self.raw.as_ptr(), packet_id, out)
-    }
-
-    /// Emit a single repair packet (`repair_id >= K`) into a new `Vec<u8>`.
-    pub fn emit_repair(&self, repair_id: u32) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.req.block_bytes as usize];
-        let written = self.emit_repair_into(repair_id, &mut buf)?;
-        buf.truncate(written);
-        Ok(buf)
-    }
-
-    /// Emit a single repair packet (`repair_id >= K`) directly into `out`, returning bytes written.
-    pub fn emit_repair_into(&self, repair_id: u32, out: &mut [u8]) -> Result<usize> {
-        emit_repair_raw(self.raw.as_ptr(), repair_id, out)
-    }
-
-    /// Emit a batch of repair packets (`repair_id >= K`) into separate output slices.
-    pub fn emit_repair_batch(&self, repair_ids: &[u32], outputs: &mut [&mut [u8]]) -> Result<()> {
-        emit_repair_batch_raw(self.raw.as_ptr(), repair_ids, outputs)
-    }
-
-    /// Emit a batch of repair packets (`repair_id >= K`) into a contiguous buffer of
-    /// `repair_ids.len() * block_bytes` bytes.
-    pub fn emit_repair_batch_flat(&self, repair_ids: &[u32], flat_out: &mut [u8]) -> Result<()> {
-        emit_repair_batch_flat_raw(self.raw.as_ptr(), self.req.block_bytes, repair_ids, flat_out)
-    }
+/// Padded output size, or zero if the requested geometry is invalid.
+pub fn external_output_bytes(message_bytes: u64, block_bytes: u32) -> u64 {
+    unsafe { sys::wirehair_v3_external_output_bytes(message_bytes, block_bytes) }
 }
 
 /// Safe RAII guard for a zero-copy receive slot reserved from [`Decoder::reserve_slot`].
@@ -1758,21 +1428,11 @@ impl ReservedSlot<'_> {
     /// have arrived; call [`Decoder::try_decode`] after committing repair packets once at least
     /// `K` packets have been received.
     pub fn commit(mut self, packet_id: u32, data_bytes: usize) -> Result<DecodeStatus> {
-        self.committed = true;
-        if data_bytes > self.capacity {
-            // Release the reserved slot cleanly before reporting InvalidSize.
-            // SAFETY: Passing data_bytes = 0 (< MIN_BLOCK_BYTES) releases the slot cleanly.
-            unsafe {
-                let _ = sys::wirehair_v3_decoder_commit_slot(
-                    self.decoder.raw.as_ptr(),
-                    self.slot,
-                    0,
-                    0,
-                );
-            }
+        if data_bytes == 0 || data_bytes > self.capacity {
             return Err(Error::InvalidSize);
         }
         let len_u32 = u32::try_from(data_bytes).map_err(|_| Error::InvalidSize)?;
+        self.committed = true;
         // SAFETY: self.decoder.raw is valid and self.slot is currently reserved.
         let rc = unsafe {
             sys::wirehair_v3_decoder_commit_slot(
@@ -1788,25 +1448,24 @@ impl ReservedSlot<'_> {
             other => Err(Error::from_raw(other).unwrap_err()),
         }
     }
-}
 
+    /// Release the reservation without ingesting a packet.
+    pub fn abort(mut self) -> Result<()> {
+        self.committed = true;
+        Error::from_raw(unsafe {
+            sys::wirehair_v3_decoder_abort_slot(self.decoder.raw.as_ptr(), self.slot)
+        })
+    }
+}
 impl Drop for ReservedSlot<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            // SAFETY: Passing data_bytes = 0 (< MIN_BLOCK_BYTES = 7) always triggers
-            // `InvalidSize` and releases the reserved slot back to the decoder pool.
             unsafe {
-                let _ = sys::wirehair_v3_decoder_commit_slot(
-                    self.decoder.raw.as_ptr(),
-                    self.slot,
-                    0,
-                    0,
-                );
+                sys::wirehair_v3_decoder_abort_slot(self.decoder.raw.as_ptr(), self.slot);
             }
         }
     }
 }
-
 /// Safe, arena-backed Wirehair V3 decoder.
 ///
 /// `Decoder` is `Send` (can be moved between threads) and `!Sync` (packet ingestion mutates
@@ -1839,16 +1498,7 @@ impl fmt::Debug for Decoder {
 impl Decoder {
     /// Query the arena size and geometry requirements for a decoder configuration.
     pub fn requirements(desc: Descriptor, options: DecoderOptions) -> Result<Requirements> {
-        let (ext_ptr, ext_bytes) = if options.use_external_output {
-            let k = u64::from(desc.block_count());
-            let bb = u64::from(desc.block_bytes());
-            let total = k.checked_mul(bb).ok_or(Error::InvalidSize)?;
-            // Non-null sentinel aligned address strictly for requirements() sizing (never dereferenced).
-            (ARENA_ALIGNMENT as *mut c_void, total)
-        } else {
-            (std::ptr::null_mut(), 0)
-        };
-        let raw_opts = build_raw_decoder_options(options, None, ext_ptr, ext_bytes)?;
+        let raw_opts = build_raw_decoder_options(options, None, std::ptr::null_mut(), 0)?;
         let mut raw_req = sys::WirehairV3Requirements::default();
         // SAFETY: Valid pointers for requirements query.
         let rc = unsafe {
@@ -1860,7 +1510,7 @@ impl Decoder {
 
     /// Create a Wirehair V3 decoder for `desc`.
     pub fn new(desc: Descriptor, options: DecoderOptions) -> Result<Self> {
-        let pool = ThreadPool::new(options.workers)?;
+        let pool = ThreadPool::bind(options.workers, options.pool.as_ref())?;
 
         let mut external_output = if options.use_external_output {
             let total = (desc.block_count() as usize)
@@ -1979,7 +1629,26 @@ impl Decoder {
         }
     }
 
-    /// Copy out the fully reconstructed message after decoding completes.
+    /// Borrow the exact decoded message until the next mutable decoder operation.
+    pub fn message_view(&self) -> Result<&[u8]> {
+        let mut ptr = std::ptr::null();
+        let mut n = 0;
+        // SAFETY: The decoder owns both its arena and any external backing.
+        // A shared borrow prevents mutation or destruction for the view lifetime.
+        unsafe {
+            Error::from_raw(sys::wirehair_v3_decoder_message_view(
+                self.raw.as_ptr(),
+                &mut ptr,
+                &mut n,
+            ))?;
+            Ok(std::slice::from_raw_parts(
+                ptr.cast(),
+                usize::try_from(n).map_err(|_| Error::InvalidSize)?,
+            ))
+        }
+    }
+
+    /// Copy the exact decoded message.
     pub fn recover(&self) -> Result<Vec<u8>> {
         let len = usize::try_from(self.desc.message_bytes()).map_err(|_| Error::InvalidSize)?;
         let mut out = vec![0u8; len];
@@ -2089,17 +1758,24 @@ mod tests {
         use_external: bool,
     ) {
         let msg_bytes = u64::from(k - 1) * u64::from(block_bytes) + u64::from(final_bytes);
-        let msg = make_payload(msg_bytes as usize, u64::from(k) * 131 + u64::from(block_bytes));
+        let msg = make_payload(
+            msg_bytes as usize,
+            u64::from(k) * 131 + u64::from(block_bytes),
+        );
         let desc = Descriptor::new(msg_bytes, block_bytes, 1).expect("descriptor init");
         assert_eq!(desc.block_count(), k);
         assert_eq!(desc.final_block_bytes(), final_bytes);
 
         let enc_opts = EncoderOptions::default().with_workers(workers);
-        let enc_req = Encoder::requirements(desc, enc_opts).expect("enc req");
+        let enc_req = Encoder::requirements(desc, enc_opts.clone()).expect("enc req");
         assert_eq!(enc_req.arena_alignment, ARENA_ALIGNMENT as u32);
         assert_eq!(
             enc_req.regime,
-            if k <= 58_368 { Regime::Pc16 } else { Regime::Pc32 }
+            if k <= 58_368 {
+                Regime::Pc16
+            } else {
+                Regime::Pc32
+            }
         );
 
         let enc = Encoder::new(desc, &msg, enc_opts).expect("encoder init");
@@ -2129,7 +1805,9 @@ mod tests {
 
         let mut repair_id = k;
         while !decoded {
-            let n = enc.emit_repair_into(repair_id, &mut buf).expect("emit repair");
+            let n = enc
+                .emit_repair_into(repair_id, &mut buf)
+                .expect("emit repair");
             assert_eq!(n, block_bytes as usize);
             let st = dec.push_packet(repair_id, &buf[..n]).expect("push repair");
             received += 1;
@@ -2214,59 +1892,58 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_encoder_reencode_detach_and_batch_emit() {
-        let k = 64u32;
-        let block_bytes = 512u32;
-        let msg = make_payload((k * block_bytes) as usize, 999);
-        let desc = Descriptor::new(msg.len() as u64, block_bytes, 7).expect("desc");
-
-        // Owned Encoder::new rejects BorrowedImmutable.
+    fn binding_edges() {
+        let bad = Descriptor::new(1024, 64, 5451127).unwrap();
         assert_eq!(
-            Encoder::new(
-                desc,
-                &msg,
-                EncoderOptions::default().with_source_policy(SourcePolicy::BorrowedImmutable)
-            )
-            .unwrap_err(),
-            Error::InvalidInput
+            Encoder::new(bad, &[0; 1024], EncoderOptions::default()).unwrap_err(),
+            Error::BadSeed
         );
-
-        let mut borrowed = BorrowedEncoder::new(desc, &msg, EncoderOptions::default()).expect("borrowed");
-        borrowed.encode_block().expect("encode_block on borrowed");
-        let repair_before = borrowed.emit_repair(k + 3).expect("emit_repair");
-
-        // Promote to owned `'static` Encoder via detach_input.
-        let mut owned = borrowed.into_detached().expect("into_detached");
-        assert_eq!(owned.encode_block(), Err(Error::NotReady));
-        owned.detach_input().expect("idempotent detach");
-
-        let repair_after = owned.emit_repair(k + 3).expect("emit_repair after detach");
-        assert_eq!(repair_before, repair_after);
-
-        // Batch repair emission (both slice-of-slices and flat buffer) must match single emission.
-        let ids: Vec<u32> = (k..k + 16).collect();
-        let mut bufs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; block_bytes as usize]).collect();
-        let mut slices: Vec<&mut [u8]> = bufs.iter_mut().map(|v| v.as_mut_slice()).collect();
-        owned.emit_repair_batch(&ids, &mut slices).expect("batch slices");
-
-        let mut flat = vec![0u8; 16 * block_bytes as usize];
-        owned.emit_repair_batch_flat(&ids, &mut flat).expect("batch flat");
-
-        for (i, &rid) in ids.iter().enumerate() {
-            let single = owned.emit_repair(rid).expect("single");
-            assert_eq!(bufs[i], single);
-            let off = i * block_bytes as usize;
-            assert_eq!(&flat[off..off + block_bytes as usize], single.as_slice());
+        assert_eq!(
+            EncoderPlan::new(16, 5451127, PlanOptions::default()).unwrap_err(),
+            Error::BadSeed
+        );
+        let desc = Descriptor::new(1024, 64, 3).unwrap();
+        let mut dec = Decoder::new(desc, DecoderOptions::default()).unwrap();
+        assert_eq!(dec.push_packet(0, &[]), Err(Error::InvalidSize));
+        for n in [0, 63, 65] {
+            assert_eq!(
+                dec.reserve_slot().unwrap().commit(0, n),
+                Err(Error::InvalidSize)
+            );
         }
+        let enc = Encoder::new(desc, &[0; 1024], EncoderOptions::default()).unwrap();
+        assert_eq!(enc.emit_packet_into(0, &mut []), Err(Error::BufferTooSmall));
+        assert_eq!(
+            enc.emit_range_into(16, 2, &mut [], usize::MAX),
+            Err(Error::InvalidSize)
+        );
+    }
 
-        // OwnedCopy policy roundtrip.
-        let owned_copy = Encoder::new(
-            desc,
-            &msg,
-            EncoderOptions::default().with_source_policy(SourcePolicy::OwnedCopy),
+    #[test]
+    fn bound_pool_strides_and_view() {
+        let pool = ThreadPool::new(4).unwrap();
+        let src = make_payload(16 * 64 - 3, 3);
+        let d = Descriptor::new(src.len() as u64, 64, 3).unwrap();
+        let enc = Encoder::new(d, &src, EncoderOptions::default().with_pool(pool.clone())).unwrap();
+        let mut dec = Decoder::new(
+            d,
+            DecoderOptions::default()
+                .with_pool(pool)
+                .with_external_output(true),
         )
-        .expect("owned copy");
-        assert_eq!(owned_copy.emit_repair(k + 3).expect("owned copy emit"), repair_after);
+        .unwrap();
+        assert_eq!(external_output_bytes(src.len() as u64, 64), 1024);
+        let mut x = [0; 204];
+        let mut y = [0; 204];
+        enc.emit_range_into(16, 3, &mut x, 68).unwrap();
+        enc.emit_repairs_into(&[16, 17, 18], &mut y, 68).unwrap();
+        assert_eq!(x, y);
+        assert_eq!(dec.message_view(), Err(Error::NotReady));
+        dec.reserve_slot().unwrap().abort().unwrap();
+        for i in 0..16 {
+            dec.push_packet(i, &enc.emit_packet(i).unwrap()).unwrap();
+        }
+        assert_eq!(dec.message_view().unwrap(), src);
     }
 
     #[test]
@@ -2279,7 +1956,8 @@ mod tests {
         let desc = Descriptor::new(msg_bytes, block_bytes, 3).expect("desc");
 
         let enc = Encoder::new(desc, &msg, EncoderOptions::default()).expect("enc");
-        let mut dec = Decoder::new(desc, DecoderOptions::default().with_max_extra_repairs(8)).expect("dec");
+        let mut dec =
+            Decoder::new(desc, DecoderOptions::default().with_max_extra_repairs(8)).expect("dec");
 
         // Verify dropping an uncommitted slot releases it back to the pool without leaking.
         for _ in 0..24 {
@@ -2335,10 +2013,13 @@ mod tests {
             joins.push(thread::spawn(move || {
                 let ids: Vec<u32> = (k..k + 16).collect();
                 let mut flat = vec![0u8; 16 * block_bytes as usize];
-                enc.emit_repair_batch_flat(&ids, &mut flat).expect("mt batch");
+                enc.emit_repairs_into(&ids, &mut flat, 0).expect("mt batch");
                 for (i, expected_pkt) in exp.iter().enumerate() {
                     let off = i * block_bytes as usize;
-                    assert_eq!(&flat[off..off + block_bytes as usize], expected_pkt.as_slice());
+                    assert_eq!(
+                        &flat[off..off + block_bytes as usize],
+                        expected_pkt.as_slice()
+                    );
                 }
                 let single = enc.emit_packet(t).expect("concurrent sys emit");
                 assert_eq!(single.len(), block_bytes as usize);
@@ -2367,12 +2048,21 @@ mod tests {
 
         // Wrong buffer sizes -> BufferTooSmall / InvalidSize.
         let mut tiny = [0u8; 8];
-        assert_eq!(enc.emit_packet_into(0, &mut tiny), Err(Error::BufferTooSmall));
-        assert_eq!(enc.emit_repair_into(0, &mut [0u8; 128]), Err(Error::InvalidInput));
+        assert_eq!(
+            enc.emit_packet_into(0, &mut tiny),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            enc.emit_repair_into(0, &mut [0u8; 128]),
+            Err(Error::InvalidInput)
+        );
 
         // Conflicting duplicate packet -> DuplicateConflict.
         let mut p0 = enc.emit_packet(0).expect("p0");
-        assert_eq!(dec.push_packet(0, &p0).expect("push 0"), DecodeStatus::NeedMore);
+        assert_eq!(
+            dec.push_packet(0, &p0).expect("push 0"),
+            DecodeStatus::NeedMore
+        );
         p0[0] ^= 0xFF;
         assert_eq!(dec.push_packet(0, &p0), Err(Error::DuplicateConflict));
 
@@ -2390,7 +2080,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_plan_direct_w_cross_mtu_and_detach() {
+    fn encoder_plan_direct_w_cross_mtu_and_snapshot() {
         for &k in &[2u32, 16, 32, 64] {
             let seed = 0x4242 ^ k;
             let plan = Arc::new(EncoderPlan::new(k, seed, PlanOptions::default()).expect("plan"));
@@ -2403,40 +2093,34 @@ mod tests {
                 let desc = Descriptor::new(msg_len as u64, s, seed).expect("desc");
 
                 let ref_enc = Encoder::new(desc, &msg, EncoderOptions::default()).expect("ref");
-                let owned_enc = Encoder::with_plan(
-                    Arc::clone(&plan),
-                    desc,
-                    &msg,
-                    EncoderOptions::default().with_source_policy(SourcePolicy::OwnedCopy),
-                )
-                .expect("owned with_plan");
-                let borrowed_enc =
-                    BorrowedEncoder::with_plan(&plan, desc, &msg, EncoderOptions::default())
-                        .expect("borrowed with_plan");
+                let owned_enc =
+                    Encoder::with_plan(Arc::clone(&plan), desc, &msg, EncoderOptions::default())
+                        .expect("owned with_plan");
 
                 for pid in [0u32, k - 1, k, k + 1, k + 77] {
                     let p_ref = ref_enc.emit_packet(pid).expect("ref pkt");
                     let p_own = owned_enc.emit_packet(pid).expect("own pkt");
-                    let p_bor = borrowed_enc.emit_packet(pid).expect("bor pkt");
+
                     assert_eq!(p_own, p_ref);
-                    assert_eq!(p_bor, p_ref);
                 }
 
-                // Verify `with_arc_plan` -> `into_detached` keeps functioning after dropping `msg`!
-                let detached = {
+                let snapshot = {
                     let mut tmp = msg.clone();
-                    let arc_bor = BorrowedEncoder::with_arc_plan(
+                    let det = Encoder::with_plan(
                         Arc::clone(&plan),
                         desc,
                         &tmp,
                         EncoderOptions::default(),
                     )
                     .expect("arc bor");
-                    let det = arc_bor.into_detached().expect("detach");
+
                     tmp.fill(0xFF);
                     det
                 };
-                assert_eq!(detached.emit_repair(k).expect("det rep"), ref_enc.emit_repair(k).unwrap());
+                assert_eq!(
+                    snapshot.emit_repair(k).expect("det rep"),
+                    ref_enc.emit_repair(k).unwrap()
+                );
 
                 let mut dec = Decoder::new(desc, DecoderOptions::default()).expect("dec");
                 for i in 0..k {
@@ -2453,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn hardening_regime_cutover_shuffled_1025_batch_and_promotion_guards() {
+    fn hardening_regime_cutover_shuffled_1025_batch_and_snapshot() {
         // P1-08: out-of-range discriminants must not cross C++ enum FFI.
         assert_eq!(result_string(-1), "WirehairV3_Unknown");
         assert_eq!(result_string(9999), "WirehairV3_Unknown");
@@ -2469,8 +2153,12 @@ mod tests {
             let desc = Descriptor::new((k as u64) * 64, 64, 1).expect("desc");
             let pr = EncoderPlan::requirements(k, 1, PlanOptions::default()).expect("plan req");
             let er = Encoder::requirements(desc, EncoderOptions::default()).expect("enc req");
-            let dr16 = Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(16)).expect("dec16");
-            let dr1024 = Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(1024)).expect("dec1024");
+            let dr16 =
+                Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(16))
+                    .expect("dec16");
+            let dr1024 =
+                Decoder::requirements(desc, DecoderOptions::default().with_max_extra_repairs(1024))
+                    .expect("dec1024");
             assert_eq!(pr.regime, want, "plan regime K={k}");
             assert_eq!(er.regime, want, "enc regime K={k}");
             assert_eq!(dr16.regime, want, "dec(E=16) regime K={k}");
@@ -2481,7 +2169,9 @@ mod tests {
         let big_req = EncoderPlan::requirements(
             16,
             0,
-            PlanOptions::default().with_workers(16).with_prefix_repair_cache(1u32 << 28),
+            PlanOptions::default()
+                .with_workers(16)
+                .with_prefix_repair_cache(1u32 << 28),
         )
         .expect("large prefix requirements");
         assert!(big_req.arena_bytes > (1u64 << 31));
@@ -2493,44 +2183,52 @@ mod tests {
         let desc = Descriptor::new(msg.len() as u64, s as u32, 0).expect("desc");
         let enc = Encoder::new(desc, &msg, EncoderOptions::default()).expect("enc");
         let count = 1025usize;
-        let ids: Vec<u32> = (0..count as u32).map(|i| k + i).collect();
+        let mut ids: Vec<u32> = (0..count as u32).map(|i| k + i).collect();
         let mut backing = vec![0u8; count * s];
-        let mut slices: Vec<&mut [u8]> = backing.chunks_exact_mut(s).collect();
-        slices.swap(0, 500);
-        slices.swap(1, 1024);
-        slices.swap(257, 777);
-        enc.emit_repair_batch(&ids, &mut slices).expect("shuffled 1025 batch");
+
+        ids.swap(0, 500);
+        ids.swap(1, 1024);
+        ids.swap(257, 777);
+        enc.emit_repairs_into(&ids, &mut backing, 0)
+            .expect("shuffled 1025 batch");
         for (i, &rid) in ids.iter().enumerate() {
-            assert_eq!(slices[i], enc.emit_repair(rid).unwrap().as_slice());
+            assert_eq!(
+                &backing[i * s..(i + 1) * s],
+                enc.emit_repair(rid).unwrap().as_slice()
+            );
         }
 
-        // P2-10 & P2-12: BorrowedEncoder::with_plan rejects into_detached(), and 1-byte final + cross-ISA plan works!
         let plan = Arc::new(
-            EncoderPlan::new(16, 0, PlanOptions::default().with_isa_override(IsaOverride::Scalar))
-                .expect("scalar plan"),
+            EncoderPlan::new(
+                16,
+                0,
+                PlanOptions::default().with_isa_override(IsaOverride::Scalar),
+            )
+            .expect("scalar plan"),
         );
         let msg_1b = make_payload(15 * 63 + 1, 0x1234);
         let desc_1b = Descriptor::new(msg_1b.len() as u64, 63, 0).expect("desc 1b");
         assert_eq!(desc_1b.final_block_bytes(), 1);
-        let bor_ref = BorrowedEncoder::with_plan(&plan, desc_1b, &msg_1b, EncoderOptions::default()).expect("bor");
-        assert_eq!(bor_ref.into_detached().err(), Some(Error::InvalidInput));
 
         let det_cross = {
             let mut tmp = msg_1b.clone();
-            let bor_arc = BorrowedEncoder::with_arc_plan(
+            let det = Encoder::with_plan(
                 Arc::clone(&plan),
                 desc_1b,
                 &tmp,
                 EncoderOptions::default().with_isa_override(IsaOverride::Auto),
             )
             .expect("bor arc");
-            let det = bor_arc.into_detached().expect("detach 1b");
+
             tmp.fill(0xAA);
             det
         };
         let ref_auto = Encoder::new(desc_1b, &msg_1b, EncoderOptions::default()).expect("ref auto");
         for pid in [0u32, 15, 16, 17, 99] {
-            assert_eq!(det_cross.emit_packet(pid).unwrap(), ref_auto.emit_packet(pid).unwrap());
+            assert_eq!(
+                det_cross.emit_packet(pid).unwrap(),
+                ref_auto.emit_packet(pid).unwrap()
+            );
         }
     }
 
@@ -2553,7 +2251,7 @@ mod tests {
         let bad_opts = PlanOptions::default().with_max_threads(MAX_WORKERS + 1);
         assert_eq!(bad_opts.max_threads(), MAX_WORKERS + 1);
         assert_eq!(
-            EncoderPlan::requirements(48, 7, bad_opts).unwrap_err(),
+            EncoderPlan::requirements(48, 7, bad_opts.clone()).unwrap_err(),
             Error::InvalidInput
         );
         assert_eq!(
