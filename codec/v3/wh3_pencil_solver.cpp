@@ -295,6 +295,16 @@ inline size_t group_bucket_bytes(uint32_t group, uint32_t m3_blk) noexcept {
     return group == 4u ? 3u * size_t(m3_blk) * 512u : 0u;
 }
 
+inline size_t encoder_group_four_extra(const Wh3PcParams& pm, uint32_t block_bytes,
+                                       uint32_t num_strips_64, uint32_t nw) noexcept {
+    if (pm.k > 1024u && pm.k <= 4096u && block_bytes >= 16384u && (block_bytes & 63u) == 0u &&
+        num_strips_64 >= 256u && nw > 1u && (num_strips_64 / nw) >= 4u) {
+        const uint32_t m3_blk = ((3u * pm.tag_m) + 7u) / 8u;
+        return group_bucket_bytes(4u, m3_blk);
+    }
+    return 0u;
+}
+
 consteval uint64_t gf64_mul_consteval(uint64_t a, uint64_t b) noexcept {
     uint64_t p = 0ULL;
     for (uint32_t i = 0u; i < 64u; ++i) {
@@ -4896,6 +4906,7 @@ struct EncodeStripWorkerCtx {
     uint8_t*                            worker_ok;
     const uint8_t* const*               staged_ptrs;
     Wh3U128*                            d_tail = nullptr;
+    uint8_t                             group_four = 0u;
 };
 
 template <typename ColIdx>
@@ -4904,7 +4915,8 @@ WH3_NOINLINE void encode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
     uint8_t* w_base   = ctx->worker_scratch + static_cast<size_t>(worker_idx) * ctx->scratch_per_worker;
     uint8_t* w_buf    = w_base;
     uint8_t* shared   = w_buf + ctx->w_buf_bytes;
-    uint8_t* ab_buf   = shared + ctx->shared_bytes;
+    const size_t grp_extra = ctx->group_four ? group_bucket_bytes(4u, ctx->plan->m3_blk) : 0u;
+    uint8_t* ab_buf   = shared + ctx->shared_bytes + grp_extra;
     const size_t d_stride = static_cast<size_t>(ctx->n) * 64u;
     const bool has_tail = ctx->d_tail != nullptr;
     if (has_tail && worker_idx + 1u == ctx->num_workers) {
@@ -4989,7 +5001,22 @@ WH3_NOINLINE void encode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
         return;
     }
 
-    for (uint32_t s = s_beg; s < s_end; s += s_step) {
+    uint32_t s = s_beg;
+    if constexpr (sizeof(ColIdx) == 2u) {
+        if (ctx->group_four && s_step == 1u) {
+            Wh3SparseStripPlanU16 four = *reinterpret_cast<const Wh3SparseStripPlanU16*>(ctx->plan);
+            four.group_four = 2u;
+            for (; s + 3u < s_end; s += 4u) {
+                const size_t off = static_cast<size_t>(s) * 64u;
+                uint8_t* d_base = ctx->d_table_64 + static_cast<size_t>(s) * d_stride;
+                if (!ctx->kt->solve_strip_64_u16(&four, ctx->src_ptrs, off, 64u, d_base, w_buf, shared, ab_buf)) {
+                    ctx->worker_ok[worker_idx] = 0u;
+                    return;
+                }
+            }
+        }
+    }
+    for (; s < s_end; s += s_step) {
         const size_t off = static_cast<size_t>(s) * 64u;
         const size_t rem = static_cast<size_t>(ctx->total_u64_bytes) - off;
         const size_t strip_len = (rem < 64u) ? rem : 64u;
@@ -6257,12 +6284,19 @@ WirehairV3Result pc_encoder_encode_impl(Wh3EncoderBase* enc, const uint8_t* mess
                 staged_ptrs_mt = staged_ptrs_buf;
             }
             uint8_t worker_ok[64]{};
+            const size_t grp_extra = encoder_group_four_extra(pm, enc->block_bytes, enc->num_strips_64, nw);
+            const bool use_grp4 = (sizeof(ColIdx) == 2u) && grp_extra > 0u &&
+                (isa_direct_indices(enc->kernels->isa_id) || isa_is_arm_neon(enc->kernels->isa_id)) &&
+                sp.composed_Z_panels == nullptr && sp.reindexed_d_stripe != 0u &&
+                (sp.piv4_cols != nullptr || sp.piv5_cols != nullptr) &&
+                (w_buf_b + shared_b + grp_extra + wh3_align_up_64(h2_blk * 512u) <= enc->exec_scratch_per_worker);
             EncodeStripWorkerCtx<ColIdx> ctx{
                 enc->kernels, &sp, src_ptrs, enc->d_table_64,
                 enc->exec_scratch, enc->exec_scratch_per_worker,
                 w_buf_b, shared_b, pm.n, enc->num_strips_64,
                 enc->num_u64_lanes * 8u, enc->block_bytes, nw, worker_ok,
-                staged_ptrs_mt, enc->tail_bytes ? enc->d_tail : nullptr
+                staged_ptrs_mt, enc->tail_bytes ? enc->d_tail : nullptr,
+                use_grp4 ? uint8_t{1u} : uint8_t{0u}
             };
             enc->exec.parallel_for(enc->exec.exec_ctx, nw, &encode_strip_worker<ColIdx>, &ctx);
             for (uint32_t w = 0u; w < nw; ++w) {
@@ -8704,13 +8738,15 @@ bool wh3_pc_encoder_layout_with_plan(const Wh3EncoderPlanBase& ext_plan,
 
     uint32_t nw = 1u;
     size_t exec_scr_total = 0u;
+    size_t per_worker_scr = bud.worker_stage_bytes;
     if (use_direct_w) {
         if (tail_bytes > 0u) {
-            exec_scr_total = bud.worker_stage_bytes;
+            exec_scr_total = per_worker_scr;
         }
     } else {
         nw = effective_strip_workers(pm.k, num_strips_64, max_workers, true);
-        if (!wh3_checked_mul_sz(static_cast<size_t>(nw), bud.worker_stage_bytes, &exec_scr_total)) {
+        per_worker_scr += encoder_group_four_extra(pm, block_bytes, num_strips_64, nw);
+        if (!wh3_checked_mul_sz(static_cast<size_t>(nw), per_worker_scr, &exec_scr_total)) {
             return false;
         }
     }
@@ -8728,7 +8764,7 @@ bool wh3_pc_encoder_layout_with_plan(const Wh3EncoderPlanBase& ext_plan,
         enc->use_direct_w            = use_direct_w;
         enc->plan_ws                 = nullptr;
         enc->plan_ws_bytes           = 0u;
-        enc->exec_scratch_per_worker = (exec_scr_total > 0u) ? bud.worker_stage_bytes : 0u;
+        enc->exec_scratch_per_worker = (exec_scr_total > 0u) ? per_worker_scr : 0u;
         enc->max_strip_workers       = nw;
         ::new (&enc->emit_scratch_claim) std::atomic<uint32_t>(0u);
     }
@@ -8792,8 +8828,9 @@ bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
     if (prefix_cache_need > plan_ws_bytes) plan_ws_bytes = prefix_cache_need;
     if (!plan.alloc(enc ? &enc->plan_ws : nullptr, plan_ws_bytes, WH3_PH_ALL)) return false;
 
+    const size_t per_worker_scr = bud.worker_stage_bytes + encoder_group_four_extra(pm, block_bytes, num_strips_64, nw);
     size_t exec_scr_total = 0u;
-    if (!wh3_checked_mul_sz(static_cast<size_t>(nw), bud.worker_stage_bytes, &exec_scr_total)) return false;
+    if (!wh3_checked_mul_sz(static_cast<size_t>(nw), per_worker_scr, &exec_scr_total)) return false;
     if (!plan.alloc(enc ? &enc->exec_scratch : nullptr, exec_scr_total, WH3_PH_ALL)) return false;
 
     if (enc != nullptr) {
@@ -8807,7 +8844,7 @@ bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
         enc->owned_msg               = nullptr;
         enc->src_ptrs                = nullptr;
         enc->plan_ws_bytes           = plan_ws_bytes;
-        enc->exec_scratch_per_worker = bud.worker_stage_bytes;
+        enc->exec_scratch_per_worker = per_worker_scr;
         enc->max_strip_workers       = nw;
         ::new (&enc->emit_scratch_claim) std::atomic<uint32_t>(0u);
     }
