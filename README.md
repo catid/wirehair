@@ -14,7 +14,7 @@ Byte-field ($`\mathbb{F}_{2^8}`$) fountain codes often need an extra repair pack
 
 **Multicast game patches and fleet OTA updates**
 
-Broadcast one repair stream to thousands of endpoints experiencing independent packet loss without NACK storms or per-client retransmission state. Against **RFC 6330 RaptorQ** ([`cberner/raptorq`](https://github.com/cberner/raptorq) and [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq)), Wirehair decoded **2.0×–4.6× as fast** across $`K = 1{,}024\text{–}56{,}403`$ (`1,408 B` UDP MTU payloads, `50%` loss) in under half the decoder RAM.
+Broadcast one repair stream to thousands of endpoints experiencing independent packet loss without NACK storms or per-client retransmission state. Against **RFC 6330 RaptorQ** ([`cberner/raptorq`](https://github.com/cberner/raptorq) and [`ursoid-tech/nanorq`](https://github.com/ursoid-tech/nanorq)), Wirehair decoded **2.1×–4.6× as fast** across $`K = 1{,}024\text{–}56{,}403`$ (`1,408 B` UDP MTU payloads, `50%` loss) in under half the decoder RAM.
 
 **High-RTT satellite links and drone telemetry**
 
@@ -22,11 +22,11 @@ Avoid `600 ms` ARQ round-trip stalls by pacing continuous forward repair packets
 
 **Distributed object storage and AI checkpoint fan-in**
 
-Read stripes in parallel from multiple storage nodes and reconstruct — usually after $`K`$ distinct chunks arrive — cutting tail-latency stragglers. Whereas **RFC 6330 RaptorQ** caps symbol sizes at `65,535 B` ($`\lt 64\text{ KiB}`$), Wirehair supports chunks up to **`64 MiB`** and decoded `65,472 B` blocks **1.54×–4.05× as fast** (`50%` loss).
+Read stripes in parallel from multiple storage nodes and reconstruct — usually after $`K`$ distinct chunks arrive — cutting tail-latency stragglers. Whereas **RFC 6330 RaptorQ** caps symbol sizes at `65,535 B` ($`\lt 64\text{ KiB}`$), Wirehair supports chunks up to **`64 MiB`** and decoded `65,472 B` blocks **1.55×–4.70× as fast** (`50%` loss).
 
 **Multi-path Wi-Fi and cellular UDP bonding**
 
-Stripe distinct fountain packets across Wi-Fi and 5G/LTE simultaneously so the receiver reconstructs — usually after $`K`$ distinct packets arrive across the combined paths — avoiding the `2×` bandwidth waste of full-stream duplication and the stall of active-passive failover. Across the single-thread release grid and RaptorQ shootout (`1,408 B` MTU, `50%` loss), one x86-64 core sustains **3.84–5.47 GB/s** cold encode and **3.12–5.34 GB/s** full decode over $`K = 64\text{–}4{,}096`$, while one ARM64 Neoverse-V2 core sustains **1.64 / 1.62 GB/s** cold encode / full decode (**3.94 GB/s** warm encode on Apple M5 Max) at $`K = 1{,}024`$.
+Stripe distinct fountain packets across Wi-Fi and 5G/LTE simultaneously so the receiver reconstructs — usually after $`K`$ distinct packets arrive across the combined paths — avoiding the `2×` bandwidth waste of full-stream duplication and the stall of active-passive failover. Across the single-thread release grid and RaptorQ shootout (`1,408 B` MTU, `50%` loss), one x86-64 core sustains **3.74–5.76 GB/s** cold encode and **3.08–5.60 GB/s** full decode over $`K = 64\text{–}4{,}096`$, while one ARM64 Neoverse-V2 core (`NEON_SHA3`) sustains **1.64 / 1.61 GB/s** cold encode / full decode (**3.94 GB/s** warm encode on Apple M5 Max) at $`K = 1{,}024`$.
 
 **Unidirectional broadcasts, data diodes, and animated QR streams**
 
@@ -34,11 +34,11 @@ Join an air-gapped optical or radio transmission mid-stream and finish without a
 
 ## Wirehair vs. RFC 6330 RaptorQ
 
-The x86-64 figures and charts here are archived Threadripper 9980X measurements. See the [benchmark methodology](BENCHMARKS.md) for the configurations and source CSVs.
+Measured on an idle AMD Ryzen Threadripper 9980X (`Clang 20`, `PGO=OFF`, `AVX-512+GFNI`). See the [benchmark methodology](BENCHMARKS.md) for full configurations, multi-core scaling, ARM64 results, and source CSVs.
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
-At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO=OFF`), Wirehair reaches **5.47 GB/s** cold encode and **5.34 GB/s** full end-to-end decode in the shootout, outperforming both RFC 6330 RaptorQ engines at every shared block count while holding live decoder RAM at `1.09×–1.13×` for $`K \ge 1{,}024`$. [Full benchmarks →](BENCHMARKS.md)
+At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO=OFF`), Wirehair reaches **5.49 GB/s** cold encode and **5.19 GB/s** full end-to-end decode in the shootout (**5.76 / 5.60 GB/s** on the release grid), outperforming both RFC 6330 RaptorQ engines at every shared block count for $`K \ge 256`$ while holding live decoder RAM at `1.08×–1.14×` for $`K \ge 1{,}024`$. [Full benchmarks →](BENCHMARKS.md)
 
 - **Throughput (`GB/s` = $`10^9`$ `B/s`):** Original message bytes (`K * S`) processed per second on one CPU core, including encoder/decoder setup.
 - **Overhead (`K + 0`):** Extra packets beyond $`K`$ needed to decode (`0` extra packets across all `60` throughput cells and all `1,080` deterministic recovery trials in the shootout for Wirehair).
