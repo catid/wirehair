@@ -5874,7 +5874,11 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
             isa_direct_indices(ctx->kt->isa_id);
         const uint64_t total_out_b = static_cast<uint64_t>(ctx->k) * ctx->block_bytes;
         const uint64_t miss_out_b  = static_cast<uint64_t>(ctx->cached_miss) * ctx->block_bytes;
-        const bool want_nt_grp = isa_is_arm_neon(ctx->kt->isa_id) && allow_nt &&
+        const bool x86_mt_l3_spill = !isa_is_arm_neon(ctx->kt->isa_id) &&
+                                     ctx->num_workers > 1u &&
+                                     ctx->block_bytes >= 32768u &&
+                                     miss_out_b >= (160ULL << 20);
+        const bool want_nt_grp = ((isa_is_arm_neon(ctx->kt->isa_id) && allow_nt) || x86_mt_l3_spill) &&
                                  ((ctx->block_bytes & 63u) == 0u) &&
                                  (total_out_b > (32ULL << 20)) &&
                                  ((ctx->block_bytes >= 32768u && miss_out_b >= (16ULL << 20)) ||
@@ -5980,9 +5984,9 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                     const ColIdx* flat_cols = (sizeof(ColIdx) == 2u)
                         ? reinterpret_cast<const ColIdx*>(ctx->miss_view->u16_hi)
                         : reinterpret_cast<const ColIdx*>(ctx->miss_view->u32_flat);
-                    constexpr uint32_t kPktTile = 32u;
-                    for (uint32_t bm = 0u; bm < ctx->cached_miss; bm += kPktTile) {
-                        const uint32_t cnt = (ctx->cached_miss - bm < kPktTile) ? (ctx->cached_miss - bm) : kPktTile;
+                    const uint32_t pkt_tile = (want_nt_grp && x86_mt_l3_spill) ? 4u : 32u;
+                    for (uint32_t bm = 0u; bm < ctx->cached_miss; bm += pkt_tile) {
+                        const uint32_t cnt = (ctx->cached_miss - bm < pkt_tile) ? (ctx->cached_miss - bm) : pkt_tile;
                         const bool is_last_pkt_tile = (bm + cnt >= ctx->cached_miss) && (s + gc >= s_end);
                         const uint32_t* sub_ids = ctx->miss_view->miss_ids_u32 + bm;
                         const ColIdx*   sub_c   = flat_cols + static_cast<size_t>(bm) * ctx->max_supp_deg;
