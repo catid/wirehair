@@ -621,16 +621,16 @@ void avx2_gfni_siphash24_counter_batch(uint64_t k0, uint64_t k1, uint64_t ctr_st
     __m256i vm = _mm256_add_epi64(_mm256_set1_epi64x(static_cast<long long>(ctr_start)),
                                   _mm256_set_epi64x(3LL, 2LL, 1LL, 0LL));
 
-    size_t i = 0u;
-    for (; i + 4u <= count; i += 4u) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm));
+    for (size_t i = 0u; i < count; i += 4u) {
+        const __m256i values = avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm);
+        if (count - i < 4u) {
+            const __m256i mask = _mm256_cmpgt_epi64(_mm256_set1_epi64x(static_cast<long long>(count - i)),
+                                                    _mm256_set_epi64x(3, 2, 1, 0));
+            _mm256_maskstore_epi64(reinterpret_cast<long long*>(out + i), mask, values);
+            break;
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), values);
         vm = _mm256_add_epi64(vm, vinc);
-    }
-    if (i < count) {
-        const __m256i mask = _mm256_cmpgt_epi64(_mm256_set1_epi64x(static_cast<long long>(count - i)),
-                                                _mm256_set_epi64x(3, 2, 1, 0));
-        _mm256_maskstore_epi64(reinterpret_cast<long long*>(out + i), mask,
-                               avx2_siphash_4(iv0, iv1, iv2, iv3, vb, vff, vm));
     }
 }
 
@@ -710,9 +710,9 @@ void avx2_gfni_sample_pc_support_retry0_impl(uint64_t sup_k0, uint64_t sup_k1,
             if (n_batch == 4u) {
                 mids = _mm256_cvtepu32_epi64(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pkt_ids + i)));
             } else {
-                alignas(16) uint32_t tmp_ids[4] = {};
-                for (size_t j = 0u; j < n_batch; ++j) tmp_ids[j] = pkt_ids[i + j];
-                mids = _mm256_cvtepu32_epi64(_mm_load_si128(reinterpret_cast<const __m128i*>(tmp_ids)));
+                // Avoid a variable-size memcpy call with the batch state live.
+                mids = _mm256_setr_epi64x(pkt_ids[i], n_batch > 1u ? pkt_ids[i + 1u] : 0u,
+                                          n_batch > 2u ? pkt_ids[i + 2u] : 0u, 0);
             }
         } else {
             const __m128i vbase32 = _mm_set1_epi32(static_cast<int>(id_base + static_cast<uint32_t>(i)));
@@ -1153,6 +1153,10 @@ uint32_t avx2_gfni_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_m
         uint32_t cws[8] = {}, css[8] = {};
         const uint32_t nb = blk_cnt;
         if (!contig) {
+#if defined(__clang__)
+            // At most eight columns. Keep the shift mask out of the outer loop.
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
             for (uint32_t b = 0u; b < nb; ++b) { cws[b] = blk_cols[b] >> 6u; css[b] = blk_cols[b] & 63u; }
         }
 

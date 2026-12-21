@@ -18,7 +18,6 @@
 //   - Null-safe `input_ptrs[row] == nullptr`; 0 weak/COMDAT symbols; 0 .init_array / __cxa_guard.
 
 #include "wh3_kernels.hpp"
-#include "wh3_direct_four.hpp"
 #include "wirehair/wirehair_v3.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -50,6 +49,10 @@
 #endif
 #define WH3_NEON_SCALAR_TAIL
 #endif
+
+// GCC must see the dense loop and its NEON operations with identical
+// optimization settings or it outlines the MACs and stacks the accumulators.
+#include "wh3_direct_four.hpp"
 
 namespace wirehair {
 namespace v3 {
@@ -2766,6 +2769,51 @@ bool neon_solve_strip_64_u32(const Wh3SparseStripPlanU32* plan, const uint8_t* c
     return neon_solve_strip_64_impl<uint32_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 
+WH3_NEON_ALWAYS_INLINE Strip64 emit_xor3(Strip64 a, Strip64 b, Strip64 c) noexcept {
+#if defined(WH3_NEON_SHA3_TU)
+    auto fold = [](uint8x16_t x, uint8x16_t y, uint8x16_t z) noexcept {
+        return vreinterpretq_u8_u64(wh3_sha3_fold(
+            vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y), vreinterpretq_u64_u8(z)));
+    };
+    return {fold(a.v0, b.v0, c.v0), fold(a.v1, b.v1, c.v1),
+            fold(a.v2, b.v2, c.v2), fold(a.v3, b.v3, c.v3)};
+#else
+    return strip64_xor(strip64_xor(a, b), c);
+#endif
+}
+
+template <typename ColIdx>
+WH3_NEON_ALWAYS_INLINE Strip64 emit_sparse_row(const uint8_t* stripe, const ColIdx* cols,
+                                              uint32_t deg) noexcept {
+    auto load = [&](unsigned j) noexcept {
+        return strip64_loadu(stripe + static_cast<size_t>(cols[j]) * 64u);
+    };
+    Strip64 acc = emit_xor3(load(0), load(1), load(2));
+    acc = emit_xor3(acc, load(3), load(4));
+    if (deg == 6u && cols[5] != col_sentinel<ColIdx>()) {
+        acc = strip64_xor(acc, load(5));
+    }
+    return acc;
+}
+
+// Specialize the address calculation once per batch. Finish each row
+// before loading the next to bound the number of live vectors.
+template <uint32_t Degree, typename ColIdx, typename Destination>
+WH3_NEON_NOINLINE void emit_sparse_pairs(const uint8_t* stripe, const ColIdx* cols,
+                                          size_t count, bool stream_nt, const Destination& dst) noexcept {
+    auto emit = [&](size_t i) noexcept {
+        const Strip64 v = emit_sparse_row(stripe, cols + i * Degree, Degree);
+        if (stream_nt) strip64_store_nt(dst(i), v);
+        else strip64_storeu(dst(i), v);
+    };
+    size_t i = 0u;
+    for (; i + 1u < count; i += 2u) {
+        emit(i);
+        emit(i + 1u);
+    }
+    if (i < count) emit(i);
+}
+
 template <typename ColIdx>
 void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, const uint32_t* dst_indices,
                               size_t count, uint32_t max_supp_deg, void* const* dst_ptrs,
@@ -2789,104 +2837,24 @@ void neon_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols, 
         (void)need_dmb;
 #endif
     };
-    auto store64 = [&](uint8_t* p, Strip64 v) noexcept {
-        if (stream_nt) {
-            strip64_store_nt(p, v);
+    if (strip_len == 64u && (deg == 5u || deg == 6u)) {
+        auto emit = [&](const auto& destination) noexcept {
+            if (deg == 5u) emit_sparse_pairs<5u>(d_stripe, emit_cols, count, stream_nt, destination);
+            else emit_sparse_pairs<6u>(d_stripe, emit_cols, count, stream_nt, destination);
+        };
+        if (dst_ptrs) {
+            emit([=](size_t i) { return static_cast<uint8_t*>(dst_ptrs[dst_indices ? dst_indices[i] : i]) + off; });
+        } else if (dst_indices) {
+            emit([=](size_t i) { return dst_base + off + static_cast<size_t>(dst_indices[i]) * dst_stride; });
         } else {
-            strip64_storeu(p, v);
-        }
-    };
-
-    if (strip_len == 64u && deg == 5u && dst_ptrs != nullptr && dst_indices == nullptr) {
-        size_t i = 0u;
-        for (; i + 1u < count; i += 2u) {
-            const ColIdx* c0 = emit_cols + i * 5u;
-            const ColIdx* c1 = c0 + 5u;
-            const Strip64 a0 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[0]) * 64u),
-                                                       strip64_loadu(d_stripe + static_cast<size_t>(c0[1]) * 64u)),
-                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[2]) * 64u),
-                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[3]) * 64u),
-                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c0[4]) * 64u))));
-            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, a0);
-            const Strip64 a1 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[0]) * 64u),
-                                                       strip64_loadu(d_stripe + static_cast<size_t>(c1[1]) * 64u)),
-                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[2]) * 64u),
-                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[3]) * 64u),
-                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c1[4]) * 64u))));
-            store64(static_cast<uint8_t*>(dst_ptrs[i + 1u]) + off, a1);
-        }
-        if (i < count) {
-            const ColIdx* cs = emit_cols + i * 5u;
-            const Strip64 a = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
-                                                      strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
-                                          strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
-                                                      strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
-                                                                  strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, a);
-        }
-        finish_nt();
-        return;
-    }
-
-    if (strip_len == 64u && deg == 5u && dst_ptrs == nullptr && dst_indices != nullptr) {
-        uint8_t* const base_off = dst_base + off;
-        size_t i = 0u;
-        for (; i + 1u < count; i += 2u) {
-            const ColIdx* c0 = emit_cols + i * 5u;
-            const ColIdx* c1 = c0 + 5u;
-            const Strip64 a0 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[0]) * 64u),
-                                                       strip64_loadu(d_stripe + static_cast<size_t>(c0[1]) * 64u)),
-                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[2]) * 64u),
-                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c0[3]) * 64u),
-                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c0[4]) * 64u))));
-            store64(base_off + static_cast<size_t>(dst_indices[i]) * dst_stride, a0);
-            const Strip64 a1 = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[0]) * 64u),
-                                                       strip64_loadu(d_stripe + static_cast<size_t>(c1[1]) * 64u)),
-                                           strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[2]) * 64u),
-                                                       strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(c1[3]) * 64u),
-                                                                   strip64_loadu(d_stripe + static_cast<size_t>(c1[4]) * 64u))));
-            store64(base_off + static_cast<size_t>(dst_indices[i + 1u]) * dst_stride, a1);
-        }
-        if (i < count) {
-            const ColIdx* cs = emit_cols + i * 5u;
-            const Strip64 a = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
-                                                      strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
-                                          strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
-                                                      strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
-                                                                  strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-            store64(base_off + static_cast<size_t>(dst_indices[i]) * dst_stride, a);
-        }
-        finish_nt();
-        return;
-    }
-
-    if (strip_len == 64u && deg == 6u && dst_ptrs != nullptr && dst_indices == nullptr) {
-        for (size_t i = 0u; i < count; ++i) {
-            const ColIdx* cs = emit_cols + i * 6u;
-            Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
-                                                  strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
-                                      strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
-                                                  strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
-                                                              strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-            if (cs[5] != col_sentinel<ColIdx>()) {
-                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
-            }
-            store64(static_cast<uint8_t*>(dst_ptrs[i]) + off, acc);
+            emit([=](size_t i) { return dst_base + off + i * dst_stride; });
         }
         finish_nt();
         return;
     }
 
     for (size_t i = 0u; i < count; ++i) {
-        const ColIdx* cs = emit_cols + i * deg;
-        Strip64 acc = strip64_xor(strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[0]) * 64u),
-                                              strip64_loadu(d_stripe + static_cast<size_t>(cs[1]) * 64u)),
-                                  strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[2]) * 64u),
-                                              strip64_xor(strip64_loadu(d_stripe + static_cast<size_t>(cs[3]) * 64u),
-                                                          strip64_loadu(d_stripe + static_cast<size_t>(cs[4]) * 64u))));
-        if (deg == 6u && cs[5] != col_sentinel<ColIdx>()) {
-            acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(cs[5]) * 64u));
-        }
+        const Strip64 acc = emit_sparse_row(d_stripe, emit_cols + i * deg, deg);
         const size_t slot = (dst_indices != nullptr) ? static_cast<size_t>(dst_indices[i]) : i;
         uint8_t* dst = (dst_ptrs != nullptr) ? static_cast<uint8_t*>(dst_ptrs[slot]) : (dst_base + slot * dst_stride);
         if (strip_len == 64u && stream_nt) {
@@ -2973,14 +2941,14 @@ namespace {
 struct PmullFour {
     static constexpr size_t bytes = 16;
     struct Acc { uint64x2_t even, odd; };
-    static Acc zero() noexcept { return {vdupq_n_u64(0), vdupq_n_u64(0)}; }
-    static uint64x2_t load(const uint8_t* p) noexcept { return vreinterpretq_u64_u8(neon_ld1q_u8(p)); }
-    static void mac(Acc& a, uint64x2_t x, uint64_t c) noexcept {
+    static WH3_NEON_ALWAYS_INLINE Acc zero() noexcept { return {vdupq_n_u64(0), vdupq_n_u64(0)}; }
+    static WH3_NEON_ALWAYS_INLINE uint64x2_t load(const uint8_t* p) noexcept { return vreinterpretq_u64_u8(neon_ld1q_u8(p)); }
+    static WH3_NEON_ALWAYS_INLINE void mac(Acc& a, uint64x2_t x, uint64_t c) noexcept {
         const auto y = vdupq_n_u64(c);
         a.even = veorq_u64(a.even, neon_pmull_lo_u64(x, y));
         a.odd = veorq_u64(a.odd, neon_pmull_hi_u64(x, y));
     }
-    static void store(uint8_t* p, Acc a) noexcept {
+    static WH3_NEON_ALWAYS_INLINE void store(uint8_t* p, Acc a) noexcept {
         neon_st1q_u8(p, vreinterpretq_u8_u64(neon_pmull_reduce_pair(a.even, a.odd)));
     }
 };
@@ -3081,19 +3049,19 @@ namespace {
 struct NeonFour {
     static constexpr size_t bytes = 8;
     struct Acc { uint8x16_t even, odd; };
-    static Acc zero() noexcept { return {vdupq_n_u8(0), vdupq_n_u8(0)}; }
-    static poly8x8_t load(const uint8_t* p) noexcept { return vreinterpret_p8_u8(vld1_u8(p)); }
+    static WH3_NEON_ALWAYS_INLINE Acc zero() noexcept { return {vdupq_n_u8(0), vdupq_n_u8(0)}; }
+    static WH3_NEON_ALWAYS_INLINE poly8x8_t load(const uint8_t* p) noexcept { return vreinterpret_p8_u8(vld1_u8(p)); }
     template<int I>
     static WH3_NEON_ALWAYS_INLINE void add(Acc& a, poly8x8_t x, poly8x8_t y) noexcept {
         const auto prod = vreinterpretq_u16_p16(vmull_p8(x, vdup_lane_p8(y, I)));
         const auto lo = vcombine_u8(vmovn_u16(prod), vdup_n_u8(0));
         const auto hi = vcombine_u8(vshrn_n_u16(prod, 8), vdup_n_u8(0));
         if constexpr (I == 0) {
-            a.even = veorq_u8(a.even, lo);
-            a.odd = veorq_u8(a.odd, hi);
+            a.even = neon_xor128(a.even, lo);
+            a.odd = neon_xor128(a.odd, hi);
         } else {
-            a.even = veorq_u8(a.even, vextq_u8(vdupq_n_u8(0), lo, 16-I));
-            a.odd = veorq_u8(a.odd, vextq_u8(vdupq_n_u8(0), hi, 16-I));
+            a.even = neon_xor128(a.even, vextq_u8(vdupq_n_u8(0), lo, 16-I));
+            a.odd = neon_xor128(a.odd, vextq_u8(vdupq_n_u8(0), hi, 16-I));
         }
     }
     static WH3_NEON_ALWAYS_INLINE void mac(Acc& a, poly8x8_t x, uint64_t c) noexcept {
@@ -3101,7 +3069,7 @@ struct NeonFour {
         add<0>(a,x,y); add<1>(a,x,y); add<2>(a,x,y); add<3>(a,x,y);
         add<4>(a,x,y); add<5>(a,x,y); add<6>(a,x,y); add<7>(a,x,y);
     }
-    static void store(uint8_t* p, Acc a) noexcept {
+    static WH3_NEON_ALWAYS_INLINE void store(uint8_t* p, Acc a) noexcept {
         const auto z = vdup_n_u8(0);
         const auto poly = vdup_n_p8(0x1b);
         const auto product = veorq_u8(a.even, vextq_u8(vdupq_n_u8(0), a.odd, 15));
@@ -3116,7 +3084,8 @@ struct NeonFour {
 
 void wh3_emit_four_neon(const uint64_t* w, const uint8_t* const* src, uint32_t k,
                               size_t lanes, uint8_t* dst, size_t stride) noexcept {
-    emit_four_dense<NeonFour>(w, src, k, lanes, dst, stride);
+    emit_two_dense<NeonFour>(w, src, k, lanes, dst, stride);
+    emit_two_dense<NeonFour>(w + 2u * k, src, k, lanes, dst + 2u * stride, stride);
 }
 
 void wh3_emit_direct_w_neon(const uint64_t* w_coeffs,

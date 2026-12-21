@@ -2,7 +2,7 @@
 
 > **Navigation:** [Quick Overview](../../math.md) | [Chapter Index](../../math_details.md) | [Prev: Ch. 3](03-binary-pencil-and-krylov.md)
 
-Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all 8 ISA backends.
+Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all nine ISA backends.
 
 ---
 
@@ -44,7 +44,7 @@ All seven polynomials (plus `0x1B` for $`\mathbb{F}_{2^{64}}`$) pass Rabin's irr
 | $`13`$ | $`104`$ | `0x1B` | $`X^{104} + X^4 + X^3 + X + 1`$ | $`S \bmod 8 = 5`$ ($`S \ge 13`$) |
 | $`14`$ | $`112`$ | `0x39` | $`X^{112} + X^5 + X^4 + X^3 + 1`$ | $`S \bmod 8 = 6`$ ($`S \ge 14`$) |
 
-Because $`\delta \le 112 \lt 128`$, each tail element lives in a portable 128-bit pair `Wh3U128 { uint64_t lo, hi; }` (LSB-first: `lo` holds bits $`0\text{..}63`$, `hi` holds bits $`64\text{..}\delta - 1`$). Tail multiplication uses a 16-entry 4-bit nibble table; chain inversion $`p_i(\theta_\delta)^{-1} = p_i(\theta_\delta)^{2^\delta - 2}`$ runs via binary square-and-multiply at most once per chain per tail execution, with adjacent identical companion-polynomial inverses reused (including during read-only prevalidation when required).
+Because $`\delta \le 112 \lt 128`$, each tail element lives in a portable 128-bit pair `Wh3U128 { uint64_t lo, hi; }` (LSB-first: `lo` holds bits $`0\text{..}63`$, `hi` holds bits $`64\text{..}\delta - 1`$). Tail multiplication uses a 16-entry nibble table. For inversion, `wh3_tail_inv` looks up operands below 16 in a table for the selected field. Larger operands use the extended Euclidean algorithm for binary polynomials. Adjacent identical companion polynomials share the inverse.
 
 ---
 
@@ -54,7 +54,7 @@ For message length $`B_{\mathrm{msg}} \gt 0`$ and nominal block length $`S \in [
 
 - **Exact wire length required:** Systematic packet $`K - 1`$ **must** be emitted, pushed (`push_packet`), and committed (`commit_slot`) with exact length $`S_{\mathrm{final}}`$; passing `data_bytes == S` when $`S_{\mathrm{final}} \lt S`$ returns **`WirehairV3_InvalidSize`**.
 - **Slot reservation & internal zero-extension:** `wirehair_v3_decoder_reserve_slot` exposes a full $`S`$-byte staging buffer capacity, and internal linear-combination storage zero-extends bytes $`[S_{\mathrm{final}}, S)`$ of block $`K - 1`$ so every repair packet ($`i \ge K`$) is exact length $`S`$.
-- **External zero-copy output:** When `external_output_buf` is configured, its capacity must be **$`\ge K S`$ bytes** (so full $`S`$-byte repair blocks can stage in place); `wirehair_v3_decoder_recover` writes exact $`B_{\mathrm{msg}}`$ bytes and `recover_block(K - 1)` writes exact $`S_{\mathrm{final}}`$ bytes.
+- **External zero-copy output:** Use `wirehair_v3_external_output_bytes` to size the output and `use_external_output` to size the arena before allocating the buffer. When `external_output_buf` is configured, its capacity must be **$`\ge K S`$ bytes** (so full $`S`$-byte repair blocks can stage in place); `wirehair_v3_decoder_recover` writes exact $`B_{\mathrm{msg}}`$ bytes and `recover_block(K - 1)` writes exact $`S_{\mathrm{final}}`$ bytes.
 
 ---
 
@@ -63,10 +63,12 @@ For message length $`B_{\mathrm{msg}} \gt 0`$ and nominal block length $`S \in [
 Incremental network decoders retry `try_decode` as packets arrive and may use zero-copy socket reservations (`reserve_slot`/`commit_slot`). Wirehair V3 structures decoding into three phases:
 
 1. **Phase 1 — Preflight, Early Completion & Symbolic Compilation (`WH3_PH_SOLVE_COMP`):**
-   - If all $`K`$ systematic packets are already committed (with zero uncommitted systematic reservations; active systematic reservations return `WirehairV3_NotReady` for in-place recovery until committed/quiesced), the decoder completes immediately without invoking the linear solver.
+   - Once all $`K`$ systematic packets are committed, the decoder completes without invoking the linear solver. It parks any displaced blocks in extra slots while the caller holds their home slots. `message_view` returns `WirehairV3_NotReady` until those reservations are committed or aborted.
    - Otherwise, capacity preflight verifies slot/index bounds and compiles peeling, M4RI, and Krylov schedules strictly in solver scratch. If $`f \gt h`$ or the pencil is singular, `try_decode` returns `WirehairV3_NeedMore` with zero mutation to staged slots or external output memory.
-2. **Phase 2 — Read-Only Prevalidation (`WH3_PH_SOLVE_PREVAL`):** Whenever overdetermined ($`q_{\mathrm{chk}} \gt 0`$ or $`f \lt h`$) or uncommitted systematic reservations exist, a read-only pass sets `checks_only = 1` in existing `Wh3SparseStripPlanT` padding (`+0 B` plan/arena growth) to verify $`Q_{\mathrm{bot}} Y_{\mathrm{res}} = 0`$ (when $`q_{\mathrm{chk}} \gt 0`$) and all $`h`$ heavy pencil residuals when $`f \lt h`$ or $`m_c + \nu \lt h`$ ([Ch. 3, Sec. 3.6](03-binary-pencil-and-krylov.md)) across every strip and tail lane, returning early across all x86-64, ARM64, and scalar kernels before redundant full-payload reconstruction, slot relocation, or output writes. Any algebraic inconsistency returns **`WirehairV3_InvalidInput`** with staged packets intact.
-3. **Phase 3 — Slot Relocation & Lock-Free Strip Execution (`WH3_PH_SOLVE_EXEC`):** Rebuilds metadata and relocates staged packets as needed (restoring reserved-slot descriptors; an unexpected failure after relocation transitions the decoder to an invalidated state), solves independent 64-byte strips in parallel (followed by the tail lane if $`t \gt 0`$), and reconstructs missing systematic blocks directly into `external_output_buf`. Caching missing-source supports keeps `1T` `S = 1,408 B` solve-only `L99/L10` throughput at `0.81x–0.94x` across `K = 64–262,144` (`0.69x` minimum at `S = 65,536 B, K = 64`).
+2. **Phase 2 — Read-Only Prevalidation (`WH3_PH_SOLVE_PREVAL`):** Whenever overdetermined ($`q_{\mathrm{chk}} \gt 0`$ or $`f \lt h`$) or uncommitted systematic reservations exist, a read-only pass sets `checks_only = 1` in existing `Wh3SparseStripPlanT` padding (`+0 B` plan/arena growth) to verify $`Q_{\mathrm{bot}} Y_{\mathrm{res}} = 0`$ (when $`q_{\mathrm{chk}} \gt 0`$) and all $`h`$ heavy pencil residuals when $`f \lt h`$ or $`m_c + \nu \lt h`$ ([Ch. 3, Sec. 3.6](03-binary-pencil-and-krylov.md)) across every strip and tail lane, returning early across all x86-64, ARM64, and scalar kernels before redundant full-payload reconstruction, slot relocation, or output writes. Inconsistent surplus equations return **`WirehairV3_CorruptPayload`** with staged packets intact. The decoder latches this result until reinitialization. Call `abort_slot` to release an outstanding reservation.
+3. **Phase 3 — Relocation and execution.** The decoder relocates staged packets, solves independent strips and any tail, and writes missing systematic blocks to output. It preserves outstanding reservations. An unexpected failure after relocation invalidates the decoder.
+
+After success, `message_view` borrows the exact decoded bytes once all systematic reservations are settled. A conflicting systematic packet or an inconsistent repair, even one with a new ID, returns `WirehairV3_DuplicateConflict` without invalidating the decoded message. The same status reports mismatched duplicates before decoding. The transport still needs its own integrity check.
 
 ---
 
@@ -74,14 +76,51 @@ Incremental network decoders retry `try_decode` as packets arrive and may use ze
 
 ### 1. Strip-Major Encoder Table $`D_{\mathrm{table}}`$
 
-With $`\ell = (S - t) / 8`$ main 8-byte lanes, the number of 64-byte strips is **$`n_{\mathrm{strip}} = \lceil \ell / 8 \rceil`$** (e.g., $`S = 8\text{..}63 \implies n_{\mathrm{strip}} = 1`$; $`S = 72 \implies n_{\mathrm{strip}} = 2`$; $`S = 1{,}408 \implies n_{\mathrm{strip}} = 22`$). The encoder stores intermediate symbols in strip-major order plus an optional tail array `d_tail[N]` of `Wh3U128`:
+Write $`\ell=(S-t)/8`$ and $`L=\lceil\ell/8\rceil`$ (`num_strips_64`). Each stripe of the encoder table stores a 64-byte cell for every intermediate symbol. The last strip may contain fewer than 64 useful bytes. The separate `d_tail` stores one 128-bit element per symbol when $`t\gt0`$.
 
 ```math
-\mathrm{Bytes}(D_{\mathrm{table}}) = 64 \cdot N \cdot \lceil \ell / 8 \rceil + 16 \cdot N \cdot \mathbf{1}_{t \gt 0}.
+\mathrm{Bytes}(D_{\mathrm{table}}) = 64 N L + 16 N \mathbf{1}_{t \gt 0}.
 ```
 
-- **Parallel execution contract:** Wirehair creates no internal thread pool; callers supply a synchronous `parallel_for` callback with $`1 \le \mathrm{max\_workers} \le 63`$ (`max_workers == 0` with a non-null callback returns `WirehairV3_InvalidInput`). Active strip workers are capped by $`n_{\mathrm{strip}}`$ and per-regime decoder limits (e.g., at $`S = 1{,}408`$ B with `22` strips, encoder uses up to `22` strip workers, decoder caps at `8`/`22`/`11` workers depending on $`K`$, and the tail lane runs after main strips). Each strip writes directly into `D_table[strip_idx]` (`+0 B` extra per-worker `d_stripe` table, while per-worker `w_buf`/`ab_buf`/stage scratch is bounded inside the arena; audited worker stack frames stay **$`\le 12\,\text{KiB}`$ (`12,288 B`)**).
-- **Plan reuse & batch emission:** `wirehair_v3_encoder_init` compiles and encodes the initial message; calling `encode_block` again reuses the compiled plan (`0` re-peeling/M4RI) strictly while attached to a `BorrowedImmutable` source (`Detached`, `OwnedCopy`, and `PreparedFast` return `WirehairV3_NotReady`). `detach_input()` allocates `+0 B` RAM (copying $`O(B_{\mathrm{msg}})`$ into pre-reserved arena storage on first detach for Direct-Form $`W`$ at $`K \le 32`$, scrubbing the $`K`$-pointer table in $`O(K)`$ with `+0 B` payload copy on first detach for $`K \gt 32`$, and returning in $`O(1)`$ on repeat or already-detached calls). `emit_repair_batch` takes a `const` handle while atomically coordinating transient scratch (`emit_scratch_claim`) and the shared repair-support prefix cache — callers must pass disjoint output buffers and a compatible synchronous executor. For repeated small/mid-$`K`$ messages, `wirehair_v3_plan_init` precompiles a bitwise-immutable in-process `WirehairV3EncoderPlan` shareable across threads and reusable across arbitrary $`S \ge 7`$ (not cross-process/ASLR-relocatable); for $`K \le 32`$, `plan_init` also extracts the exact Direct-Form generator matrix $`W \in \mathbb{F}_{2^{64}}^{N \times K}`$ via $`\lceil K / 8 \rceil`$ identity strips so `BorrowedImmutable` and `OwnedCopy` encoders allocate $`0\,\text{B}`$ of `D_table` and emit repair packets directly via lazy-reduction carry-less products ($`\bigoplus_{j=0}^{K-1} (W_{r,j} \otimes M_j)`$ reduced once modulo $`X^{64} + \mathtt{0x1B}`$). For `PreparedFast` and reusable-plan encoders at $`K \le 1{,}024`$, single-packet systematic emission (`emit_packet` for $`i \lt K`$) reconstructs an $`O(K)`$ systematic row-support cache directly from the compacted pivot/residual tapes inside existing post-compile plan workspace slack (`+0 B` arena growth), avoiding per-packet SipHash recomputation. On large aligned single-thread batch emissions (`>= 4 MiB` total output, `block_bytes <= 4,096`), L3-resident `512`-packet tiling with software prefetching and non-temporal stores (`WH3_EMIT_FLAG_STREAM_NT_NOFENCE` on intermediate tiles followed by a single trailing `WH3_EMIT_FLAG_STREAM_NT` fence) prevents output writes from evicting `D_table` from L3 cache (and `>= 32 MiB` large-`Pc32` reconstructions similarly stream decoded blocks non-temporally).
+For example, $`S=9`$ gives only a tail, $`S=63`$ gives a 56-byte main strip and a 7-byte tail, and $`S=1{,}408`$ gives 22 complete strips.
+
+#### Worker selection and the unaligned tail
+
+The caller supplies a synchronous `parallel_for` with 1–63 workers. A null callback with `max_workers` set to zero or one selects serial execution. `effective_strip_workers` returns one for at most one main strip or one available worker. Otherwise it starts with $`w=\min(L,\mathrm{max\_workers})`$ and applies these limits.
+
+- For $`K\le1{,}024`$ on encode or $`K\le4{,}096`$ on decode, cap $`w`$ at 8 when $`L\le32`$, and at $`\lceil L/4\rceil`$ otherwise.
+- For decode with $`K\gt65{,}536`$ and $`L\le32`$, cap $`w`$ at $`\lceil L/2\rceil`$ to bound concurrent stripe storage.
+- Compute $`v=\lceil L/w\rceil`$ and use $`\lceil L/v\rceil`$ workers. This removes workers without increasing the number of rounds. At 22 strips the three possible limits with a large enough pool give 8, 22 or 11 workers.
+
+A short final main strip stays in its worker partition. With multiple workers and a separate tail, the last worker solves the tail first while the others process main strips. Boundary $`i`$ is $`\min(L,\lfloor (L+4)i/w\rfloor)`$ with the final worker count $`w`$, giving the tail the weight of four strips. A packet shorter than 64 bytes has at most one main strip and uses the serial path. During wide encoding with at least eight workers, $`K\gt4{,}096`$, $`S\ge32{,}768`$ and $`4096\mid S`$, worker $`i`$ solves strips $`i,i+w,\ldots`$ to avoid simultaneous accesses at the same page offset.
+
+Worker frames stay below 12 KiB and the decoder’s phase-4 dispatch frame stays below 2 KiB. The executor and nested calls need additional stack.
+
+#### Plans and strided repairs
+
+`wirehair_v3_plan_init` compiles an immutable in-process plan for a profile, $`K`$ and seed. `wirehair_v3_encoder_init_with_plan` reuses it across packet sizes with that block count. Both encoder initializers consume the source synchronously. The plan must outlive its encoders. At $`K\le32`$ the plan can also store the direct generator $`W`$. A direct encoder retains its own source snapshot. A single worker uses the sparse table instead when $`K\ge12`$, $`S\ge1024`$ and the plan caches at least $`K`$ supports.
+
+`emit_range` accepts consecutive repair IDs and `emit_repairs` accepts explicit IDs. Concurrent calls require disjoint destinations and a concurrency-safe executor. In the multithreaded sparse path with $`K\ge1024`$ and at least one main strip per task, workers own disjoint strips of the output. If the immutable prefix does not cover a batch, a caller can claim free encoder scratch for the supports. For a contiguous range of at least 128 packets the workers sample in parallel. Explicit lists use the span sampler. The caller releases scratch after the workers join. If scratch is busy or too small the workers divide packets instead.
+
+#### Single-thread emission from precomputed supports
+
+Both `Pc16` and `Pc32` use the same tiling tests. `wh3_use_u32_indices` selects `Pc32` if $`K\gt58{,}368`$, $`N\gt65{,}533`$ or $`K+S_{\mathrm{LDPC}}+E_{\mathrm{extra}}\gt65{,}533`$. The extra count is zero for encoders. Otherwise the indices are 16 bits.
+
+The four-stripe `AVX512_GFNI` emitter runs first for 16-bit indices, degree 6, $`K\le128`$, at least eight packets, $`S\ge8192`$ and $`256\mid S`$. It processes four adjacent full strips together.
+
+For the other batches, `stream_nt_1t` requires **all four** conditions.
+
+```math
+S\le4096,\qquad 64\mid S,\qquad L\gt1,\qquad
+\mathrm{count}\cdot S\ge 4\cdot 2^{20}.
+```
+
+The smallest eligible packet is 128 bytes. A 72-byte packet spans two strips but fails alignment. With stripe size $`D=64N`$ bytes, `kL3Tile = 512` puts strips outside the packet loop when `count >= 512` and either of the following holds.
+
+- $`D\le1\,\mathrm{MiB}`$, `stream_nt_1t` is true, and the kernel is `AVX512` or `AVX512_GFNI`.
+- $`1\,\mathrm{MiB}\lt D\le24\,\mathrm{MiB}`$ and $`LD\gt32\,\mathrm{MiB}`$. This test is independent of the streaming flag.
+
+Each stripe then serves tiles of up to 512 packets. Full strips request non-temporal stores when `stream_nt_1t` holds or when $`64\mid S`$ and $`S\ge32{,}768`$. Intermediate tiles defer the fence until the final tile of the last strip. Otherwise the ordinary packet-outer loop requests streaming only for `stream_nt_1t`. Kernels check destination alignment before streaming. Linux ARM64 NEON recovery uses cached stores with a single worker, including indexed destinations.
 
 ### 2. Runtime 5-Phase Arena Planner (`Wh3LayoutPlanner`)
 
@@ -91,9 +130,9 @@ For zero-copy decoding of message size $`B_{\mathrm{msg}}`$ (requiring external 
 
 ---
 
-## 4.5 Per-TU ISA Kernel Isolation (8 Source Backends)
+## 4.5 Per-TU ISA kernel isolation
 
-Eight isolated kernel translation units (`codec/v3/kernels/wh3_kernels_*.cpp`, compiled per target availability with `-fno-exceptions -fno-rtti -fno-lto` and zero cross-TU instruction leaks) dispatch through one runtime function table (with `WirehairV3Isa_*` override, falling back gracefully to `Scalar` if unsupported):
+The nine backends compile separately with `-fno-exceptions -fno-rtti -fno-lto`. `WirehairV3Isa_Auto` selects a supported kernel, or inherits the plan kernel during plan-backed initialization. An unavailable explicit override returns `WirehairV3_UnsupportedIsa`. The diagnostic `wirehair_v3_active_isa_name` returns `NULL` for an unknown or unavailable override.
 
 | Backend | Vector Width | `8x8` Bit-Panel Primitive | $`\mathbb{F}_{2^{64}}`$ Strip Multiply Primitive |
 | :--- | :---: | :--- | :--- |
@@ -102,7 +141,8 @@ Eight isolated kernel translation units (`codec/v3/kernels/wh3_kernels_*.cpp`, c
 | `AVX2_GFNI` | 256-bit (32 B) | `VGF2P8AFFINEQB` (`16` insns / `8 x 64 B` block) | `8` 128-bit `PCLMULQDQ` (zero `-mvpclmulqdq`) |
 | `AVX2` | 256-bit (32 B) | 4-bit nibble LUT (`VPSHUFB` 256-bit) | `8` 128-bit `PCLMULQDQ` |
 | `SSSE3` | 128-bit (16 B) | 4-bit nibble LUT (`PSHUFB`, requires SSE4.1) | `8` 128-bit `PCLMULQDQ` (requires `-mpclmul`) |
-| `NEON_PMULL` (`ARMv8+Crypto`) | 128-bit (16 B) | `2x` tiled `VQTBL1Q_U8` (16/32 V-regs, 0 spills) | `8` 64-bit `PMULL.1Q` (`vmull_p64`, runtime-gated via `HWCAP_PMULL` / `FEAT_PMULL`) + lazy `0x1B` reduction; isolated `+sha3` leaf (`wh3_kernels_neon_sha3.cpp`, gated on `PMULL` + `SHA3`) adds `EOR3` |
+| `NEON_SHA3` | 128-bit (16 B) | `VQTBL1Q_U8` with three-input XOR | `PMULL.1Q` and `EOR3`, gated on both PMULL and SHA3 |
+| `NEON_PMULL` | 128-bit (16 B) | `VQTBL1Q_U8` | `PMULL.1Q` with lazy `0x1B` reduction, no `EOR3` |
 | `NEON` (`ARMv8.0-A`) | 128-bit (16 B) | `2x` tiled `VQTBL1Q_U8` (16/32 V-regs, 0 spills) | Byte-sliced Karatsuba `VMULL.P8` (`57` `PMULL.8H` / 8 lanes, 22/32 V-regs, 0 spills; strictly `+nocrypto`, zero `pmull.1q`/SVE/`eor3`) |
 | `Scalar` | 64-bit (8 B) | Portable 64-bit transpose + bit-table | Portable 4-bit windowed carry-less multiply |
 

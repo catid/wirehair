@@ -1300,6 +1300,10 @@ inline void avx512_symbolic_f_and_h_fast(const Wh3SparseStripPlanT<ColIdx>* plan
             if (beg < end) {
                 acc = Ops::ld(F_slab + static_cast<size_t>(pre_cols[beg]) * kW);
                 uint32_t idx = beg + 1u;
+#if defined(__clang__)
+                // Avoid spilling gather offsets for the one-word slab.
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                 for (; idx + 1u < end; idx += 2u) {
                     acc = Ops::xor3(acc,
                                     Ops::ld(F_slab + static_cast<size_t>(pre_cols[idx]) * kW),

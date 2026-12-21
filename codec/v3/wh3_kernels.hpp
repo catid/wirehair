@@ -134,7 +134,7 @@ template <typename ColIdx>
 struct Wh3SparseStripPlanT {
     uint32_t n;
     uint32_t s;
-    uint32_t h;              // 24, 32, or 48 (always a multiple of 8)
+    uint32_t h;              // 32 or 48 pencil rows, independent of tag_m
     uint32_t p0;             // n - u
     uint32_t u;
     uint32_t q;              // M - p0
@@ -149,7 +149,7 @@ struct Wh3SparseStripPlanT {
     uint32_t f_blk;          // (free_f + 7) / 8
     uint32_t chk_blk;        // (q_chk + 7) / 8
     uint32_t m3_blk;         // (3 * m + 7) / 8
-    uint32_t h2_blk;         // (2 * h) / 8 (6, 8, or 12)
+    uint32_t h2_blk;         // (2 * h) / 8 (8 or 12)
     uint32_t num_piv_runs;
     uint8_t  reindexed_d_stripe;
     uint8_t  checks_only;

@@ -79,7 +79,7 @@ For any packet identifier $`i \in [0, 2^{32})`$, Wirehair V3 draws a sparse supp
 
 Each of the $`N`$ columns enters $`c_0`$ or $`c_0 + 1`$ distinct rows of $`H_{\mathrm{LDPC}} \in \mathbb{F}_2^{S_{\mathrm{LDPC}} \times N}`$, generated deterministically from one SipHash-2-4 counter stream (`chk_k0, chk_k1`) in two linear CSR passes (degree histogram + scatter; parallelized bit-identically across up to `8` workers when $`N \ge 16{,}384`$):
 
-- **Tiny blocks ($`K \le 63`$):** Column weight $`c_0`$ or $`c_0 + 1`$ with $`c_0 = 9`$ ($`K \le 32`$), $`c_0 = 7`$ ($`33 \le K \le 48`$), or $`c_0 = 6`$ ($`49 \le K \le 63`$), drawn via branchless 2-word Lehmer unranking (bit 63 of word 1 — `w1 >> 63` — selecting weight $`c_0`$ vs $`c_0 + 1`$). Raising $`S_{\mathrm{LDPC}}`$ to $`26\text{..}38`$ and $`c_0`$ to $`6\text{..}9`$ keeps both LDPC empty-row and 3D bucket-scatter rank loss strictly sub-millionth down to $`K = 2`$.
+- **Tiny blocks ($`K \le 63`$):** Column weight $`c_0`$ or $`c_0 + 1`$ with $`c_0 = 9`$ ($`K \le 32`$), $`c_0 = 7`$ ($`33 \le K \le 48`$), or $`c_0 = 6`$ ($`49 \le K \le 63`$), drawn via branchless 2-word Lehmer unranking (bit 63 of word 1 — `w1 >> 63` — selecting weight $`c_0`$ vs $`c_0 + 1`$).
 - **Small blocks ($`64 \le K \le 128`$):** Column weight $`5`$ or $`6`$ (mean $`5.5`$), drawn via branchless 1-word Lehmer unranking (`6x10b + 1b`, bit 63 selecting weight `5` vs `6`).
 - **Small-mid blocks ($`129 \le K \le 256`$):** Column weight $`4`$ or $`5`$ (mean $`4.5`$), drawn via branchless 1-word Lehmer unranking (`5x12b + 1b`).
 - **Medium and large blocks ($`K \ge 257`$):** Column weight $`2`$ or $`3`$:
@@ -89,6 +89,8 @@ Each of the $`N`$ columns enters $`c_0`$ or $`c_0 + 1`$ distinct rows of $`H_{\m
 ---
 
 ## 1.5 Three-Bucket Heavy Matrix-Pencil Construction
+
+The parameter `tag_m` counts buckets per axis. The independent pencil height `h` sets `h2_blk = 2*h/8` to 8 or 12.
 
 To keep the $`h \in \{32, 48\}`$ heavy check rows $`(A_{\mathrm{heavy}} \oplus \theta B_{\mathrm{heavy}}) D = 0`$ linear-time in $`N`$, Wirehair V3 picks per-axis bucket count $`m \in [21, 87]`$ satisfying **$`N \lt m^3`$** across every band (`3m <= 261` buckets) and draws $`2h`$-bit bucket tag pairs $`(a_b, b_b) \in \mathbb{F}_2^h \times \mathbb{F}_2^h`$ from the `tag_k0, tag_k1` stream (packed into one 64-bit word `a = w0 & h_mask`, `b = (w0 >> h) & h_mask` for $`h = 32`$, or two 64-bit words holding `48b` of $`a_b`$ + `16b|32b` of $`b_b`$ for $`h = 48`$):
 
@@ -113,7 +115,7 @@ For $`N \gt 8{,}192`$, these **3 rounds** output $`(x_j, y_j, z_j) = (u_1, v_1, 
 
 ## 1.6 Verified 11-Band Parameter Schedule (`K = 2 .. 262,144`)
 
-Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 58{,}368`$, max $`N = 64{,}368`$, guaranteeing $`K + \mathrm{max\_extra\_repairs} + S_{\mathrm{LDPC}} \le 65{,}344 \le 65{,}533`$ across the entire admitted extra-repair range $`0 \le \mathrm{max\_extra\_repairs} \le 1{,}024`$ (`0` selects default `16`; values above `1,024` return `WirehairV3_InvalidSize`)) and **`Pc32`** (32-bit internal indices, $`58{,}369 \le K \le 262{,}144`$, max $`N = 288{,}816`$). Below is the exact executable schedule across all $`262{,}143`$ values of $`K`$ ($`A_b(x)`$ rounds $`x`$ up to a multiple of $`b`$):
+Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 58{,}368`$, max $`N = 64{,}368`$, guaranteeing $`K + \mathrm{max\_extra\_repairs} + S_{\mathrm{LDPC}} \le 65{,}344 \le 65{,}533`$ across the entire admitted extra-repair range $`0 \le \mathrm{max\_extra\_repairs} \le 1{,}024`$ (`0` selects default `16`; values above `1,024` return `WirehairV3_InvalidSize`)) and **`Pc32`** (32-bit internal indices, $`58{,}369 \le K \le 262{,}144`$, max $`N = 288{,}816`$). The index selector also checks `n > 65533` and `K + extra + s > 65533` before using 16-bit indices. Below is the exact executable schedule across all $`262{,}143`$ values of $`K`$ ($`A_b(x)`$ rounds $`x`$ up to a multiple of $`b`$):
 
 | $`K`$ Range | $`h`$ | $`S_{\mathrm{LDPC}}`$ (Exact Formula) | Hub $`p`$ (Exact Formula) | $`m`$ | Wt / Bits | Classes ($`0 / 1 / 2`$) | $`t_0, t_1`$ (`/32`) |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -131,7 +133,23 @@ Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 58{,}368`$, 
 
 ### Exact-$`K`$ Rank Conditions
 
-When $`M_{\mathrm{rx}} = K`$ distinct packets arrive, the binary block $`[G_{\mathrm{rx}};\; H_{\mathrm{LDPC}}]`$ has $`K + S_{\mathrm{LDPC}} = N - h`$ rows and $`N`$ columns, so its nullity satisfies $`f \ge h`$. If binary rank drops by $`\Delta \ge 1`$, then $`f = h + \Delta \gt h`$ triggers the rank guard (`WirehairV3_NeedMore`) and recovery requires at least $`\Delta`$ additional independent packets. (At tiny $`K`$, birthday collisions over the finite support universe can occur for specific deterministic ID pairs; e.g., at $`K = 2`$ with $`a = 40, p = 20`$, exactly $`\binom{40}{4}\binom{20}{2} + \binom{40}{5}\binom{20}{1} + \binom{40}{6} = 34{,}362{,}640`$ distinct weight-6 supports exist across $`2^{32}`$ IDs.) Conversely, whenever $`f \le h`$, the rectangular $`h \times f`$ binary pencil $`A_f \oplus \theta B_f`$ has full column rank over $`\mathbb{F}_{2^{64}}`$ if and only if it has a nonzero $`f \times f`$ maximal minor in $`\mathbb{F}_2[X]`$, because any nonzero minor has degree $`\le f \le 48 \lt 64`$ and therefore cannot vanish at $`\theta`$ (Theorem 3.2 in [Ch. 3](03-binary-pencil-and-krylov.md)). Across all $`262{,}143`$ values of $`K`$, the 4-term leading-order analytical failure estimate in `Wh3Test.cpp` — summing expected pairwise repair-repair duplicate packet-support collisions $`\binom{n_{\mathrm{rep}}}{2} \sum_{c=0}^{2} w_c^2 / \Omega_c`$, expected empty LDPC rows $`S_{\mathrm{LDPC}} (1 - \bar{c}/S_{\mathrm{LDPC}})^N`$, asymptotic random $`h \times h`$ binary pencil singularity $`(h - 1.61) \cdot 2^{-h}`$ ($`7.08 \times 10^{-9}`$ at $`h = 32`$, $`1.65 \times 10^{-13}`$ at $`h = 48`$), and 3D bucket-scatter rank deficiency $`2^{h - (3m - 2)}`$ — satisfies $`P_{\mathrm{est}}(K) \le 7.81 \times 10^{-7} \lt 8.5 \times 10^{-7}`$ everywhere (`max L100 = 7.809e-7`, `max L99 = 7.728e-7` at $`K = 192`$); this 4-term model is an analytical estimate rather than a proved total-failure upper bound, while higher-order multi-row sparse binary dependencies and peel-core cap exhaustion ($`u \gt u_{\mathrm{cap}}`$, returning `NeedMore` on decode or `BadSeed` on encode) are evaluated empirically across $`1.5 \times 10^8`$ Monte Carlo trials ($`2.20 \times 10^{-7}`$ observed exact-$`K`$ failure rate), and `seed = 0` succeeds systematically across all `262,143 / 262,143` values of $`K`$.
+When $`M_{\mathrm{rx}} = K`$ distinct packets arrive, the binary block $`[G_{\mathrm{rx}};\; H_{\mathrm{LDPC}}]`$ has $`K + S_{\mathrm{LDPC}} = N - h`$ rows and $`N`$ columns, so its nullity satisfies $`f \ge h`$. If binary rank drops by $`\Delta \ge 1`$, then $`f = h + \Delta \gt h`$ triggers the rank guard (`WirehairV3_NeedMore`) and recovery requires at least $`\Delta`$ additional independent packets. (At tiny $`K`$, birthday collisions over the finite support universe can occur for specific deterministic ID pairs; e.g., at $`K = 2`$ with $`a = 40, p = 20`$, exactly $`\binom{40}{4}\binom{20}{2} + \binom{40}{5}\binom{20}{1} + \binom{40}{6} = 34{,}362{,}640`$ distinct weight-6 supports exist across $`2^{32}`$ IDs.) Conversely, whenever $`f \le h`$, the rectangular $`h \times f`$ binary pencil $`A_f \oplus \theta B_f`$ has full column rank over $`\mathbb{F}_{2^{64}}`$ if and only if it has a nonzero $`f \times f`$ maximal minor in $`\mathbb{F}_2[X]`$, because any nonzero minor has degree $`\le f \le 48 \lt 64`$ and therefore cannot vanish at $`\theta`$ (Theorem 3.2 in [Ch. 3](03-binary-pencil-and-krylov.md)).
+
+### What the four-term estimate counts
+
+Suppose $`n_{\mathrm{rep}}`$ of the $`K`$ received packets are repairs. For class $`c`$, let $`w_c`$ be its initial selection probability and $`\Omega_c = \binom{a}{d_{a,c}}\binom{p}{d_{p,c}}`$ its support count. The collision term in [`compute_exact_p_lb`](../../test/Wh3Test.cpp) counts both repair–repair and systematic–repair pairs.
+
+```math
+P_{\mathrm{pair}} =
+\left[\binom{n_{\mathrm{rep}}}{2} + n_{\mathrm{rep}}(K-n_{\mathrm{rep}})\right]
+\sum_{c=0}^{2} \frac{w_c^2}{\Omega_c}.
+```
+
+At $`K=2`$, one repair alongside one systematic packet gives the same single pair as two repairs. The model also adds the expected number of empty LDPC rows $`S_{\mathrm{LDPC}}(1-\bar c/S_{\mathrm{LDPC}})^N`$, the random-pencil estimate $`(h-1.61)2^{-h}`$, and a scatter term $`\min(1,2^{h-r_{\mathrm{model}}})`$.
+
+The three axis sums of $`S_{\mathrm{bkt}}`$ all equal the all-ones vector. This gives two row dependencies, so the raw rank is at most $`\min(N,3m-2)`$. Distinct triples do not guarantee equality. The test uses the more conservative model ceiling $`r_{\mathrm{model}}=\min(N-1,3m-2)`$. At $`K=2`$, $`N=60`$, $`m=21`$ and $`h=32`$, the model uses **rank $`\le 59`$**, giving $`2^{-27}`$. The actual scatter rank depends on the seed.
+
+Across all $`262{,}143`$ block counts the estimate peaks at $`7.809\times10^{-7}`$ at $`K=192`$ for both the 99% and 100% loss sweeps (rounded). This heuristic omits higher-order sparse dependencies and peel-core exhaustion. The separate Monte Carlo campaign observed 33 exact-$`K`$ misses in 150 million trials. Encoder initialization with `seed = 0` succeeded for all block counts.
 
 ---
 

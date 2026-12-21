@@ -1918,6 +1918,10 @@ inline void avx512_symbolic_f_and_h_fast(const Wh3SparseStripPlanT<ColIdx>* plan
             if (beg < end) {
                 acc = Ops::ld(F_slab + static_cast<size_t>(pre_cols[beg]) * kW);
                 uint32_t idx = beg + 1u;
+#if defined(__clang__)
+                // Avoid spilling gather offsets for the one-word slab.
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                 for (; idx + 1u < end; idx += 2u) {
                     acc = Ops::xor3(acc,
                                     Ops::ld(F_slab + static_cast<size_t>(pre_cols[idx]) * kW),
@@ -2543,7 +2547,14 @@ WH3_AVX512_ALWAYS_INLINE void avx512_gfni_krylov_finish_chain(uint8_t* y_buf,
 WH3_AVX512_NOINLINE void avx512_gfni_solve_extra_chains(const Wh3PencilSchedule* sched,
                                                         const Wh3PencilGfniPanels* panels,
                                                         uint8_t* y_buf) noexcept {
-    const __m512i vpoly = _mm512_set1_epi64(0x1B);
+    const auto reduction = []() noexcept {
+        int64_t poly = 0x1B;
+#if defined(__clang__)
+        // Rematerialize the broadcast on each side of the multiply call.
+        __asm__ volatile("" : "+r"(poly));
+#endif
+        return _mm512_set1_epi64(poly);
+    };
     const __m512i vlut2 = _mm512_broadcast_i32x4(
         _mm_setr_epi8(0x00, 0x1B, 0x36, 0x2D, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     for (uint32_t ci = sched->num_chains - 1u; ci >= 1u; --ci) {
@@ -2551,14 +2562,14 @@ WH3_AVX512_NOINLINE void avx512_gfni_solve_extra_chains(const Wh3PencilSchedule*
         const uint64_t dep_mask = ch.desc & kMask48;
         const uint32_t start = static_cast<uint32_t>((ch.desc >> 48u) & 0x3Fu);
         const uint32_t len   = static_cast<uint32_t>((ch.desc >> 54u) & 0x3Fu);
-        const __m512i acc = avx512_gfni_krylov_horner_forward(y_buf, start, len, vpoly, vlut2);
+        const __m512i acc = avx512_gfni_krylov_horner_forward(y_buf, start, len, reduction(), vlut2);
         __m512i u_last;
         if (panels != nullptr && ci <= panels->num_chain_maps) {
             u_last = avx512_gfni_gf64_mul_map_vec(acc, panels->chain_mul_gfni[ci - 1u]);
         } else {
             u_last = avx512_gfni_gf64_mul_uncached_vec(acc, ch.p_theta_inv);
         }
-        avx512_gfni_krylov_finish_chain(y_buf, start, len, dep_mask, u_last, vpoly);
+        avx512_gfni_krylov_finish_chain(y_buf, start, len, dep_mask, u_last, reduction());
     }
 }
 

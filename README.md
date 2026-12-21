@@ -34,6 +34,8 @@ Join an air-gapped optical or radio transmission mid-stream and finish without a
 
 ## Wirehair vs. RFC 6330 RaptorQ
 
+The x86-64 figures and charts here are archived Threadripper 9980X measurements. See the [benchmark methodology](BENCHMARKS.md) for the configurations and source CSVs.
+
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
 At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO=OFF`), Wirehair reaches **5.47 GB/s** cold encode and **5.34 GB/s** full end-to-end decode in the shootout, outperforming both RFC 6330 RaptorQ engines at every shared block count while holding live decoder RAM at `1.09×–1.13×` for $`K \ge 1{,}024`$. [Full benchmarks →](BENCHMARKS.md)
@@ -42,16 +44,17 @@ At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO
 - **Overhead (`K + 0`):** Extra packets beyond $`K`$ needed to decode (`0` extra packets across all `60` throughput cells and all `1,080` deterministic recovery trials in the shootout for Wirehair).
 - **Decoder RAM (`×` message size):** Live decoder workspace divided by `K * S` (`1.09×` = `+9%` arena overhead beyond the output buffer).
 
-## Engineering Highlights
+## API and platform support
 
-- **Wide block & symbol range, zero wire padding:** $`K = 2\text{–}262{,}144`$ packets per block and `7 B`–`64 MiB` per packet with exact unpadded tail blocks.
-- **Zero hot-path allocations & zero-copy receive:** Operates strictly inside caller-owned `64`-byte-aligned arenas (`hot_alloc = 0`), with `reserve_slot` / `commit_slot` socket/DMA staging (`1.004×–1.095×` live decoder RAM for $`K \ge 4{,}096`$ across the single-thread release grid, and `1.002×` at `64 KiB`, $`K = 262{,}144`$ in the shootout) and reusable `WirehairV3EncoderPlan` instances.
-- **Runtime SIMD dispatch & strip parallelism:** Single binary dispatches `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON` (baseline `ARMv8.0-A` and `ARMv8+Crypto`), and `Scalar` with bit-identical wire packets, plus caller-driven multi-thread strip execution (`1`–`63` threads, up to **27.09 GB/s** cold encode / **19.36 GB/s** full decode at `8T`, and **177.57 GB/s** batch repair emission).
-- **24-function C99 ABI & first-party bindings:** Strict `-fno-exceptions -fno-rtti -fno-lto` C++20 core behind `<wirehair/wirehair_v3.h>`, with **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** packages under the **BSD 3-Clause License**.
+- **C99** · [`wirehair_v3.h`](include/wirehair/wirehair_v3.h) exposes 26 functions under `WIREHAIR_3.0`. Zero-initialize the options or pass `NULL`. The codec uses caller-owned, 64-byte-aligned arenas and makes no hot-path heap allocations.
+- **C++20** · The header-only [`wirehair.hpp`](include/wirehair/wirehair.hpp) wrapper manages aligned arenas, accepts `std::span` and returns status codes without exceptions. Its `ReservedSlot` automatically aborts an uncommitted reservation. The core builds with `-fno-exceptions -fno-rtti -fno-lto`.
+- **Bindings** · [Rust](bindings/rust/), [Go](bindings/go/) and [Python](bindings/python/) share the same packet format and reusable plans.
+- **SIMD** · Auto dispatch selects among AVX-512 and AVX2 with or without GFNI, SSSE3, ARM64 `NEON`, `NEON_PMULL`, `NEON_SHA3` and portable scalar code. Only `WirehairV3Isa_NEON_SHA3` uses `EOR3` and requires both PMULL and SHA3. A valid explicit override that the build or host cannot run returns `WirehairV3_UnsupportedIsa`.
+- **Parallelism** · Bind a synchronous executor at initialization for up to 63 workers. Release builds keep individual worker frames below 12 KiB and the decoder’s phase-4 dispatch frame below 2 KiB. Allow stack space for nested calls and your executor.
 
 ## Quick Start
 
-Build and test (CMake 3.15+ and C++20; add `-DBUILD_SHARED_LIBS=ON` for a shared library):
+Build with CMake 3.15+ and a C++20 compiler. Add `-DBUILD_SHARED_LIBS=ON` for a shared library.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -59,7 +62,7 @@ cmake --build build -j
 (cd build && ctest --output-on-failure)
 ```
 
-Recover a `1 MB` message after dropping every other original packet:
+This C99 example drops every other original packet, then reads the recovered 1 MB message directly from the decoder arena.
 
 ```c
 #include <wirehair/wirehair_v3.h>
@@ -75,18 +78,19 @@ static void* align64(size_t n, void** raw) {
 
 int main(void) {
   const uint64_t len = 1000000u; /* 711 packets (last = 320 B, unpadded) */
-  uint8_t *msg = (uint8_t*)malloc((size_t)len), *out = (uint8_t*)malloc((size_t)len), pkt[1408];
+  uint8_t *msg = (uint8_t*)malloc((size_t)len), pkt[1408];
+  const void* out = NULL;
   void *eraw = NULL, *draw = NULL, *ea = NULL, *da = NULL;
   WirehairV3Descriptor d;
   WirehairV3Requirements er, dr;
   WirehairV3Encoder* enc = NULL;
   WirehairV3Decoder* dec = NULL;
-  WirehairV3Result r = WirehairV3_InvalidInput;
+  WirehairV3Result r = WirehairV3_Success;
   uint32_t nb = 0u, id = 0u;
   uint64_t got = 0u;
   int rc = 1;
 
-  if (!msg || !out) goto done;
+  if (!msg) goto done;
   for (size_t i = 0; i < (size_t)len; ++i) msg[i] = (uint8_t)(i * 131u + 17u);
   if ((r = wirehair_v3_descriptor_init(&d, WIREHAIR_V3_PROFILE_DEFAULT, len, 1408u, 1u)) != WirehairV3_Success ||
       (r = wirehair_v3_encoder_requirements(&d, NULL, &er)) != WirehairV3_Success ||
@@ -101,19 +105,44 @@ int main(void) {
     if ((r = wirehair_v3_decoder_push_packet(dec, id, pkt, nb)) == WirehairV3_Success) break;
     if (r != WirehairV3_NeedMore) goto done;
   }
-  if (r == WirehairV3_Success && (r = wirehair_v3_decoder_recover(dec, out, len, &got)) == WirehairV3_Success &&
+  if (r == WirehairV3_Success && (r = wirehair_v3_decoder_message_view(dec, &out, &got)) == WirehairV3_Success &&
       got == len && memcmp(msg, out, (size_t)len) == 0) {
     printf("Recovered %llu bytes via %s\n", (unsigned long long)got, wirehair_v3_active_isa_name(WirehairV3Isa_Auto));
     rc = 0;
   }
 done:
-  if (rc != 0) fprintf(stderr, "Wirehair V3 error: %s\n", wirehair_v3_result_string(r));
-  free(eraw); free(draw); free(msg); free(out);
+  if (rc != 0) {
+    if (r != WirehairV3_Success) fprintf(stderr, "%s\n", wirehair_v3_result_string(r));
+    else fputs(!msg || !ea || !da ? "Allocation failed\n" : "Recovery mismatch\n", stderr);
+  }
+  free(eraw); free(draw); free(msg);
   return rc;
 }
 ```
 
-> **For production:** Wirehair supports zero-copy receive, reusable encoding plans, and multi-core strip execution. Use an integrity-checked transport (AEAD / CRC / UDP checksum + MAC) to reject corrupted packets before pushing them to the decoder. See the [C99 API header](include/wirehair/wirehair_v3.h).
+### Sending repairs in batches
+
+Both encoder initializers consume the message before returning. For repeated messages with the same profile, block count and seed, compile a `WirehairV3EncoderPlan` once and call `wirehair_v3_encoder_init_with_plan` for each message. Keep the plan alive while its encoders are in use.
+
+Use `wirehair_v3_encoder_emit_range` for consecutive IDs or `wirehair_v3_encoder_emit_repairs` for a list of IDs in transmission order. Each ID must be at least `K`. A stride of zero packs packets together. A larger stride leaves space for framing and preserves the padding. Reserve `count * stride` bytes using the effective stride.
+
+```cpp
+#include <wirehair/wirehair.hpp>
+
+// Write 16 repairs into 1,440-byte slots for a 1,408-byte payload.
+wirehair::Result send_batch(const wirehair::Encoder& encoder, uint32_t first_id,
+                            std::span<uint8_t> slots) noexcept {
+    return encoder.emit_range(first_id, 16, slots, 1440);
+}
+```
+
+### Receiving without a copy
+
+Use `reserve_slot` to receive directly into decoder storage. Call `commit_slot` on a valid packet or `abort_slot` to cancel. After staging a batch, call `try_decode`. For caller-owned output, size the buffer with `wirehair_v3_external_output_bytes` and set `use_external_output` when sizing the arena. Supply the buffer and its capacity at initialization. After success, `message_view` borrows the exact message until the arena or output is reused. Settle outstanding systematic reservations before taking the view.
+
+Check packet integrity in the transport. `WirehairV3_NeedMore` asks for additional independent packets. Inconsistent surplus equations latch `WirehairV3_CorruptPayload` until you reinitialize the decoder. A conflicting duplicate or a packet that disagrees with the decoded message returns `WirehairV3_DuplicateConflict` and leaves the recovered data intact.
+
+## Further reading
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — x86-64, ARM64 (Apple M5 Max & Linux Neoverse-V2), multi-core scaling, zero-copy memory, and RFC 6330 RaptorQ shootout tables.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/wirehair_v3_bounds/README.md)** — 5-minute overview, full derivations (`docs/math/`), and `18` machine-checked Lean 4 theorems.

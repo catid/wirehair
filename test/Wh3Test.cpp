@@ -4884,6 +4884,47 @@ void test_reusable_plan_direct_w_and_1t_mt_parity() {
         ex63.exec_ctx     = &pool63;
         ex63.max_workers  = 63u;
 
+        // Cross the plan prefix mid-range, then reuse scratch for a shuffled
+        // batch. Exercise both degrees, odd counts, a tail and stride padding.
+        for (uint32_t K : {1024u, 1025u}) {
+            constexpr uint32_t S = 327u, stride = S + 7u, count = 129u;
+            WirehairV3Descriptor desc{};
+            AlignedBuf msg(K * S), batch(count * stride), single(S);
+            fill_pattern(msg.ptr, msg.len, K);
+            WH3_REQUIRE(wirehair_v3_descriptor_init(&desc, 0, msg.len, S, K) == WirehairV3_Success);
+            WirehairV3PlanRequirements pr{};
+            WH3_REQUIRE(wirehair_v3_plan_requirements(0, K, K, nullptr, &pr) == WirehairV3_Success);
+            WirehairV3EncoderPlan* plan = nullptr;
+            AlignedBuf pa(pr.arena_bytes);
+            WH3_REQUIRE(wirehair_v3_plan_init(0, K, K, nullptr, pa.ptr, pa.len, &plan) == WirehairV3_Success);
+            WirehairV3EncoderOptions eo{};
+            eo.exec = ex2;
+            WirehairV3Requirements er{};
+            WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &eo, &er) == WirehairV3_Success);
+            AlignedBuf ea(er.arena_bytes);
+            WirehairV3Encoder* enc = nullptr;
+            WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan, &desc, msg.ptr, &eo, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+            const uint32_t first = 2u * K - 1u;
+            std::vector<uint32_t> ids(count);
+            for (uint32_t i = 0; i < count; ++i) ids[i] = first + (i * 17u) % count;
+            for (bool range : {true, false, true}) {
+                std::memset(batch.ptr, 0xa5, batch.len);
+                const auto before = pool2.epoch;
+                const auto rc = range
+                    ? wirehair_v3_encoder_emit_range(enc, first, count, batch.ptr, stride)
+                    : wirehair_v3_encoder_emit_repairs(enc, ids.data(), count, batch.ptr, stride);
+                WH3_REQUIRE(rc == WirehairV3_Success);
+                // The range samples supports in parallel before strip emission.
+                WH3_REQUIRE(pool2.epoch - before == (range ? 2u : 1u));
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t id = range ? first + i : ids[i];
+                    WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, id, single.ptr, S, nullptr) == WirehairV3_Success);
+                    WH3_REQUIRE(std::memcmp(batch.ptr + i * stride, single.ptr, S) == 0);
+                    for (uint32_t j = S; j < stride; ++j) WH3_REQUIRE(batch.ptr[i * stride + j] == 0xa5);
+                }
+            }
+        }
+
         // Cross-ISA plan + 1-byte final block with S in {63, 65} (P2-12) + 63T prefix_repair_cache (P0-02)
         for (uint32_t S_odd : {63u, 65u}) {
             constexpr uint32_t K_odd = 32u;
