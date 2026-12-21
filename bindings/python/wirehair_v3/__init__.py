@@ -1083,7 +1083,7 @@ class Encoder(_NonCopyableNativeMixin):
             if ids is None:
                 _check(_LIB.wirehair_v3_encoder_emit_range(raw, first, count, dst, stride))
             else:
-                ptr, _, keep_ids = _as_writable_buffer(ids)
+                ptr, _, keep_ids = _as_readable_buffer(ids)
                 if ptr.value and ptr.value % ctypes.alignment(ctypes.c_uint32):
                     raise WirehairError(Result.INVALID_INPUT)
                 _check(_LIB.wirehair_v3_encoder_emit_repairs(raw, ptr, count, dst, stride))
@@ -1099,9 +1099,14 @@ class Encoder(_NonCopyableNativeMixin):
 
         Keep the ID and destination buffers exclusively accessible until return.
         """
+        native_u32_fmts = (
+            ("I", "@I", "=I", "<I", "L", "@L", "=L", "<L")
+            if sys.byteorder == "little"
+            else ("I", "@I", "=I", ">I", "L", "@L", "=L", ">L")
+        )
         with memoryview(repair_ids) as ids:
             if (ids.ndim != 1 or not ids.c_contiguous or ids.itemsize != 4
-                    or ids.format not in ("I", "@I", "=I", "L")):
+                    or ids.format not in native_u32_fmts):
                 raise TypeError("repair_ids must be a contiguous native uint32 buffer")
             self._emit_strided(0, ids, _check_u32(len(ids)), out_buf, stride_bytes)
 
@@ -1516,7 +1521,8 @@ class Decoder(_NonCopyableNativeMixin):
             _free_decoder_native(arena, ext_buf, pool)
 
     def _release_lease_only(self) -> None:
-        _check_owner_pid(self._owner_pid, "Decoder")
+        if os.getpid() != self._owner_pid:
+            return
         do_free = False
         arena = ext_buf = pool = None
         with self._cond:

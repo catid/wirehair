@@ -123,13 +123,16 @@ uint64_t wh3_pmull_probe_fn(uint64_t a, uint64_t b) noexcept {
     }
     apply_opt_pgo(&mut b, is_msvc, false);
     let comp = b.get_compiler();
-    let ok = match comp
-        .to_command()
-        .arg("-c")
-        .arg(&src_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
+    let mut cmd = comp.to_command();
+    if is_msvc {
+        cmd.arg("/nologo")
+            .arg("/c")
+            .arg(&src_path)
+            .arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-c").arg(&src_path).arg("-o").arg(&obj_path);
+    }
+    let ok = match cmd.output()
     {
         Ok(o) => {
             if !o.status.success() {
@@ -193,13 +196,16 @@ int wh3_rust_arm64_base_ok = 0;
     }
     apply_opt_pgo(&mut b, is_msvc, is_core_tu);
     let comp = b.get_compiler();
-    let ok = match comp
-        .to_command()
-        .arg("-c")
-        .arg(&src_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
+    let mut cmd = comp.to_command();
+    if is_msvc {
+        cmd.arg("/nologo")
+            .arg("/c")
+            .arg(&src_path)
+            .arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-c").arg(&src_path).arg("-o").arg(&obj_path);
+    }
+    let ok = match cmd.output()
     {
         Ok(o) => {
             if !o.status.success() {
@@ -615,6 +621,26 @@ fn main() {
             file: "kernels/wh3_kernels_neon.cpp",
             flags: &[],
         });
+        if probe_pmull_intrinsic(&root, is_msvc, &[]) {
+            active_leaves.push(SimdLeaf {
+                lib_name: "wirehair_v3_isa_neon_pmull",
+                macro_name: "WH3_COMPILED_NEON_PMULL",
+                file: "kernels/wh3_kernels_neon_pmull.cpp",
+                flags: &[],
+            });
+            if probe_compiler.is_like_clang() {
+                let sha3_flag = ["/clang:-march=armv8-a+simd+aes+sha3+nosve+nolse"];
+                let probe_flags = [sha3_flag[0], "/DWH3_PROBE_SHA3"];
+                if probe_pmull_intrinsic(&root, is_msvc, &probe_flags) {
+                    active_leaves.push(SimdLeaf {
+                        lib_name: "wirehair_v3_isa_neon_sha3",
+                        macro_name: "WH3_COMPILED_NEON_SHA3",
+                        file: "kernels/wh3_kernels_neon_sha3.cpp",
+                        flags: &["/clang:-march=armv8-a+simd+aes+sha3+nosve+nolse"],
+                    });
+                }
+            }
+        }
     } else if target_arch == "aarch64" {
         if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
             arm64_pmull_base_flags.push("-mcpu=generic");
@@ -735,12 +761,17 @@ fn main() {
                     lb.flag(format!("/clang:{f}"));
                 }
             } else {
-                lb.flag(match leaf.flags[0] {
-                    "-mssse3" => "/arch:AVX",
-                    "-mavx2" => "/arch:AVX2",
-                    "-mavx512f" => "/arch:AVX512",
+                match leaf.flags[0] {
+                    // Native x64 cl.exe exposes SSSE3/SSE4.1/PCLMULQDQ intrinsics without /arch:AVX.
+                    "-mssse3" => {}
+                    "-mavx2" => {
+                        lb.flag("/arch:AVX2");
+                    }
+                    "-mavx512f" => {
+                        lb.flag("/arch:AVX512");
+                    }
                     _ => unreachable!(),
-                });
+                }
             }
         } else {
             for &f in leaf.flags {

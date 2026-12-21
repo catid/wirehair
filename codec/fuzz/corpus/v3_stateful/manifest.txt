@@ -1,4 +1,4 @@
-# Seeded from test/vectors/wirehair_v3_reference_vectors.json covering all 24 WIREHAIR_3.0 exports
+# Seeded from test/vectors/wirehair_v3_reference_vectors.json covering all 26 WIREHAIR_3.0 exports
 direct_w_k16.seed
 witness_k63_pencil.seed
 witness_k3_dup.seed

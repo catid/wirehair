@@ -61,6 +61,17 @@ int main() {
     }
     CHECK(dec.message_view(view) == WirehairV3_Success);
     CHECK(view.size() == expected.size() && !std::memcmp(view.data(), expected.data(), view.size()));
+    std::array<uint8_t, 64> rep{};
+    uint32_t rep_n = 0;
+    CHECK(enc.emit_repair(16, rep, &rep_n) == WirehairV3_Success && rep_n == 64);
+    CHECK(std::memcmp(rep.data(), a.data(), 64) == 0);
+    std::array<uint8_t, 16 * 64 - 3> recovered{};
+    uint64_t rec_n = 0;
+    CHECK(dec.recover(recovered, &rec_n) == WirehairV3_Success && rec_n == expected.size() && recovered == expected);
+    std::array<uint8_t, 64> blk{};
+    uint32_t blk_n = 0;
+    CHECK(dec.recover_block(15, blk, &blk_n) == WirehairV3_Success && blk_n == 61);
+    CHECK(std::memcmp(blk.data(), expected.data() + 15 * 64, 61) == 0);
     CHECK(dec.push_packet(16, View(a).first(64)) == WirehairV3_Success);
     a[1] ^= 1;
     CHECK(dec.push_packet(16, View(a).first(64)) == WirehairV3_DuplicateConflict);

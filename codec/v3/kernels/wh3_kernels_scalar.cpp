@@ -1831,9 +1831,7 @@ uint32_t detect_x86_caps_bits() noexcept {
     uint32_t r1[4] = {};
     cpuid_ex(1u, 0u, r1);
     if ((r1[2] >> 1u) & 1u)  bits |= kCapPclmul;
-#if !defined(_MSC_VER) || defined(__clang__)
     if ((r1[2] >> 9u) & 1u)  bits |= kCapSsse3;
-#endif
     if ((r1[2] >> 19u) & 1u) bits |= kCapSse41;
     if ((r1[2] >> 23u) & 1u) bits |= kCapPopcnt;
     const bool osxsave = ((r1[2] >> 27u) & 1u) != 0u;
@@ -1845,10 +1843,6 @@ uint32_t detect_x86_caps_bits() noexcept {
     const bool os_avx    = (xcr0 & 0x6ULL) == 0x6ULL;
     const bool os_avx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;
     if (!os_avx) return bits;
-#if defined(_MSC_VER) && !defined(__clang__)
-    // Native cl builds the SSSE3 leaf with /arch:AVX.
-    if ((r1[2] >> 9u) & 1u)  bits |= kCapSsse3;
-#endif
 
     uint32_t r7[4] = {};
     cpuid_ex(7u, 0u, r7);

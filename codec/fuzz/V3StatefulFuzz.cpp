@@ -322,7 +322,7 @@ bool FuzzV3StatefulCase(
             }
             break;
         } else {
-            // Also exercise plan_requirements even on non-plan path so every run covers all 24 symbols
+            // Also exercise plan_requirements even on non-plan path so every run covers all 26 symbols
             WirehairV3PlanRequirements preq_probe{};
             if (wirehair_v3_plan_requirements(0ULL, K, seed, &popts, &preq_probe) != WirehairV3_Success) {
                 return Fail(failure, "plan_requirements probe failed");
