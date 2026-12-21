@@ -4917,16 +4917,9 @@ WH3_NOINLINE void encode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
             return;
         }
     }
-    // For wide page-multiple packets, contiguous partitions repeatedly
-    // hit the same page offset on every core. Assign adjacent cache lines
-    // to different workers to spread these loads over page offsets.
-    const bool cyclic = ctx->num_workers >= 8u && ctx->plan->pkt_count > 4096u &&
-                        ctx->block_bytes >= 32768u && (ctx->block_bytes & 4095u) == 0u;
-    const uint32_t s_beg = cyclic ? worker_idx
-        : strip_boundary(ctx->num_strips_64, worker_idx, ctx->num_workers, has_tail);
-    const uint32_t s_end = cyclic ? ctx->num_strips_64
-        : strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, has_tail);
-    const uint32_t s_step = cyclic ? ctx->num_workers : 1u;
+    const uint32_t s_beg = strip_boundary(ctx->num_strips_64, worker_idx, ctx->num_workers, has_tail);
+    const uint32_t s_end = strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, has_tail);
+    const uint32_t s_step = 1u;
 
     // Per-worker L1D/L2 G-strip staging for MT wide-S (`K <= 1,024, S >= 8192, 64B-aligned`):
     // Stages G <= 8 (K <= 256) or G <= 4 (K <= 1,024) strips into `[s_end - G .. s_end)` of THIS worker's
@@ -6208,12 +6201,20 @@ WirehairV3Result pc_encoder_encode_impl(Wh3EncoderBase* enc, const uint8_t* mess
         if (!use_staged_1t) {
             if (sys->pkt_row_perm != nullptr) {
                 const ColIdx* perm = sys->pkt_row_perm;
-                const uint32_t km1 = enc->K - 1u;
-                for (uint32_t i = 0u; i < enc->K; ++i) {
-                    const uint32_t orig_r = static_cast<uint32_t>(perm[i]);
-                    src_ptrs[i] = (orig_r == km1)
-                        ? last_blk_ptr
-                        : (message + static_cast<size_t>(orig_r) * enc->block_bytes);
+                const size_t blk_b = enc->block_bytes;
+                const uint32_t k_cnt = enc->K;
+                if (enc->final_block_bytes == enc->block_bytes) {
+                    for (uint32_t i = 0u; i < k_cnt; ++i) {
+                        src_ptrs[i] = message + static_cast<size_t>(perm[i]) * blk_b;
+                    }
+                } else {
+                    const uint32_t km1 = k_cnt - 1u;
+                    for (uint32_t i = 0u; i < k_cnt; ++i) {
+                        const uint32_t orig_r = static_cast<uint32_t>(perm[i]);
+                        src_ptrs[i] = (orig_r == km1)
+                            ? last_blk_ptr
+                            : (message + static_cast<size_t>(orig_r) * blk_b);
+                    }
                 }
             } else {
                 for (uint32_t i = 0u; i + 1u < enc->K; ++i) {
