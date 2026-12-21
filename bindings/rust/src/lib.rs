@@ -1121,7 +1121,6 @@ impl EncoderPlan {
 
 /// Owned, self-contained Wirehair V3 encoder (`'static`).
 ///
-
 /// `Encoder` is both `Send` and `Sync`: emitting systematic/repair packets concurrently
 /// through `&Encoder` is synchronized and safe across threads.
 pub struct Encoder {
@@ -1165,7 +1164,6 @@ impl Encoder {
     }
 
     /// Create an owned Wirehair V3 encoder for `message`.
-
     pub fn new(desc: Descriptor, message: &[u8], options: EncoderOptions) -> Result<Self> {
         if message.len() as u64 != desc.message_bytes() {
             return Err(Error::InvalidSize);
@@ -1233,7 +1231,6 @@ impl Encoder {
     }
 
     /// Create an owned `'static` Wirehair V3 encoder backed by a shared [`EncoderPlan`].
-
     pub fn with_plan(
         plan: Arc<EncoderPlan>,
         desc: Descriptor,

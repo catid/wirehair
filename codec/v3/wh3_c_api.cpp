@@ -658,7 +658,7 @@ WirehairV3Result check_decoded_repair(const Wh3DecoderBase* dec, uint32_t id,
     size_t used = 0;
     bool required = false;
     const auto rc = wh3_pc_decoder_compile(&check, &compiled, &used, &required);
-    if (rc != WirehairV3_Success) return rc;
+    if (rc != WirehairV3_Success) return (rc == WirehairV3_NeedMore) ? WirehairV3_BadSeed : rc;
     const auto result = wh3_pc_decoder_prevalidate(&check, compiled, used);
     return result == WirehairV3_CorruptPayload ? WirehairV3_DuplicateConflict : result;
 }

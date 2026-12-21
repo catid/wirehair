@@ -50,7 +50,7 @@ At `50%` original-packet loss (`1,408 B` UDP MTU payloads, single CPU core, `PGO
 - **C++20** · The header-only [`wirehair.hpp`](include/wirehair/wirehair.hpp) wrapper manages aligned arenas, accepts `std::span` and returns status codes without exceptions. Its `ReservedSlot` automatically aborts an uncommitted reservation. The core builds with `-fno-exceptions -fno-rtti -fno-lto`.
 - **Bindings** · [Rust](bindings/rust/), [Go](bindings/go/) and [Python](bindings/python/) share the same packet format and reusable plans.
 - **SIMD** · Auto dispatch selects among AVX-512 and AVX2 with or without GFNI, SSSE3, ARM64 `NEON`, `NEON_PMULL`, `NEON_SHA3` and portable scalar code. Only `WirehairV3Isa_NEON_SHA3` uses `EOR3` and requires both PMULL and SHA3. A valid explicit override that the build or host cannot run returns `WirehairV3_UnsupportedIsa`.
-- **Parallelism** · Bind a synchronous executor at initialization for up to 63 workers. Release builds keep individual worker frames below 12 KiB and the decoder’s phase-4 dispatch frame below 2 KiB. Allow stack space for nested calls and your executor.
+- **Parallelism** · Bind a synchronous executor at initialization for up to 63 workers. Release builds keep individual worker frames below 12 KiB and the decoder’s phase-4 dispatch frame below 5 KiB. Allow stack space for nested calls and your executor.
 
 ## Quick Start
 

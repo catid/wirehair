@@ -1093,6 +1093,73 @@ class TestWirehairV3(unittest.TestCase):
                     self.assertTrue(done)
             self.assertEqual(dec.recover(), msg)
 
+    def test_emit_repairs_readonly_ctypes_and_message_view_fork(self) -> None:
+        import array
+        import sys
+
+        k, s = 16, 64
+        msg = bytes((i * 37 + 11) & 0xFF for i in range(k * s))
+        desc = wh3.Descriptor(len(msg), s, seed=7)
+        with wh3.Encoder(desc, msg) as enc:
+            expected = bytearray(3 * s)
+            enc.emit_range_into(k, 3, expected)
+
+            # (a) Read-only memoryview over array("I")
+            ro_ids = memoryview(array.array("I", [k, k + 1, k + 2])).toreadonly()
+            out_ro = bytearray(3 * s)
+            enc.emit_repairs_into(ro_ids, out_ro)
+            self.assertEqual(out_ro, expected)
+            ro_ids.release()
+
+            # (b) Native-endian ctypes uint32 array (exports PEP-3118 "<I" on little-endian)
+            c_ids = (ctypes.c_uint32 * 3)(k, k + 1, k + 2)
+            out_ct = bytearray(3 * s)
+            enc.emit_repairs_into(c_ids, out_ct)
+            self.assertEqual(out_ct, expected)
+
+            # Reject signed / non-native-endian / wrong-width buffers
+            with self.assertRaises(TypeError):
+                enc.emit_repairs_into(array.array("i", [k, k + 1, k + 2]), bytearray(3 * s))
+            other_endian = (ctypes.c_uint32.__ctype_be__ if sys.byteorder == "little" else ctypes.c_uint32.__ctype_le__) * 3
+            with self.assertRaises(TypeError):
+                enc.emit_repairs_into(other_endian(k, k + 1, k + 2), bytearray(3 * s))
+
+            # (c) Decoder.message_view() weakref finalizer must stay quiet across os.fork()
+            if hasattr(os, "fork"):
+                dec = wh3.Decoder(desc)
+                try:
+                    for pid in range(k):
+                        dec.push_packet(pid, enc.emit_packet(pid))
+                    mv = dec.message_view()
+                    self.assertEqual(bytes(mv), msg)
+                    r_fd, w_fd = os.pipe()
+                    pid = os.fork()
+                    if pid == 0:
+                        os.close(r_fd)
+                        os.dup2(w_fd, 2)
+                        os.close(w_fd)
+                        try:
+                            del mv
+                            gc.collect()
+                            sys.stderr.flush()
+                            os._exit(0)
+                        except BaseException:
+                            os._exit(2)
+                    os.close(w_fd)
+                    chunks = []
+                    while True:
+                        chunk = os.read(r_fd, 4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    os.close(r_fd)
+                    _, status = os.waitpid(pid, 0)
+                    self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
+                    self.assertEqual(b"".join(chunks), b"")
+                    mv.release()
+                finally:
+                    dec.close()
+
 
 if __name__ == "__main__":
     unittest.main()

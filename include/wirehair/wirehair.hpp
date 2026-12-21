@@ -117,6 +117,10 @@ public:
         return wirehair_v3_encoder_emit_packet(arena_.get(), id, dst.data(),
                                                detail::capacity(dst.size()), written);
     }
+    [[nodiscard]] Result emit_repair(uint32_t id, Bytes dst, uint32_t* written = nullptr) const noexcept {
+        return wirehair_v3_encoder_emit_repair(arena_.get(), id, dst.data(),
+                                               detail::capacity(dst.size()), written);
+    }
     [[nodiscard]] Result emit_range(uint32_t first, uint32_t count, Bytes dst,
                                     size_t stride = 0) const noexcept {
         auto rc = check(count, dst, stride);
@@ -221,6 +225,14 @@ public:
         out = rc == WirehairV3_Success ? View(static_cast<const uint8_t*>(p), static_cast<size_t>(n))
                                        : View{};
         return rc;
+    }
+    [[nodiscard]] Result recover(Bytes dst, uint64_t* written = nullptr) const noexcept {
+        return wirehair_v3_decoder_recover(arena_.get(), dst.data(),
+                                           static_cast<uint64_t>(dst.size()), written);
+    }
+    [[nodiscard]] Result recover_block(uint32_t id, Bytes dst, uint32_t* written = nullptr) const noexcept {
+        return wirehair_v3_decoder_recover_block(arena_.get(), id, dst.data(),
+                                                 detail::capacity(dst.size()), written);
     }
 };
 } // namespace wirehair

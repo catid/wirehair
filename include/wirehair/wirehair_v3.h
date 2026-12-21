@@ -220,7 +220,8 @@ typedef struct WirehairV3Descriptor_t
 typedef struct WirehairV3EncoderOptions_t
 {
     WirehairV3Exec exec;
-    size_t         isa_override; /* WirehairV3IsaOverride */
+    /* Pointer-sized strictly to eliminate tail padding under -Wpadded; accepts WirehairV3IsaOverride values. */
+    size_t         isa_override;
 } WirehairV3EncoderOptions;
 
 typedef struct WirehairV3DecoderOptions_t

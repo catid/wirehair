@@ -94,7 +94,7 @@ The caller supplies a synchronous `parallel_for` with 1–63 workers. A null cal
 
 A short final main strip stays in its worker partition. With multiple workers and a separate tail, the last worker solves the tail first while the others process main strips. Boundary $`i`$ is $`\min(L,\lfloor (L+4)i/w\rfloor)`$ with the final worker count $`w`$, giving the tail the weight of four strips. A packet shorter than 64 bytes has at most one main strip and uses the serial path. During wide encoding with at least eight workers, $`K\gt4{,}096`$, $`S\ge32{,}768`$ and $`4096\mid S`$, worker $`i`$ solves strips $`i,i+w,\ldots`$ to avoid simultaneous accesses at the same page offset.
 
-Worker frames stay below 12 KiB and the decoder’s phase-4 dispatch frame stays below 2 KiB. The executor and nested calls need additional stack.
+Worker frames stay below 12 KiB and the decoder’s phase-4 dispatch frame stays below 5 KiB. The executor and nested calls need additional stack.
 
 #### Plans and strided repairs
 
