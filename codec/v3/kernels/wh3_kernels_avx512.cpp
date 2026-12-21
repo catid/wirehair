@@ -2826,7 +2826,9 @@ bool avx512_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 }
 
 #define WH3_PIVOT_ZMM
+#define WH3_SOLVE_FOUR_NOINLINE
 #include "wh3_pivot_four.hpp"
+#undef WH3_SOLVE_FOUR_NOINLINE
 #undef WH3_PIVOT_ZMM
 
 bool avx512_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,

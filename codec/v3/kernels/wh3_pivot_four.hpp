@@ -85,10 +85,12 @@ void pivot_four(const Wh3SparseStripPlanU16& plan, const uint8_t* const* inputs,
 }
 
 template<class Solve>
+#if defined(WH3_SOLVE_FOUR_NOINLINE)
 #if defined(_MSC_VER)
 __declspec(noinline)
 #else
 __attribute__((noinline))
+#endif
 #endif
 bool solve_four_strips(const Wh3SparseStripPlanU16& plan, const uint8_t* const* inputs,
                        size_t off, uint8_t* base, uint8_t* w_buf, uint8_t* shared, uint8_t* ab, Solve solve) noexcept {
