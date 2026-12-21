@@ -16,7 +16,6 @@
 
 #include <cstring>
 #include <immintrin.h>
-#include "wh3_emit_prefetch.hpp"
 #include "wh3_direct_four_x86.hpp"
 
 #if defined(_MSC_VER)
@@ -2867,8 +2866,6 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
 
     if (strip_len == 64u && deg == 5u) {
         auto emit_one_5 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
-            if (lookahead && cs < emit_cols + (count - 6u) * 5u)
-                prefetch_support(d_stripe, cs + 30u, 5u);
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
@@ -2926,26 +2923,60 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
             ((reinterpret_cast<uintptr_t>(dst_base + off) & 63u) == 0u) &&
             ((dst_stride & 63u) == 0u);
         if (dst_indices == nullptr) {
+            uint8_t* dst = dst_base + off;
+            const ColIdx* cs = emit_cols;
             if (aligned_nt) {
                 size_t i = 0u;
-                for (; i + 1u < count; i += 2u) {
-                    const __m512i a0 = emit_one_5(emit_cols + i * 5u);
-                    const __m512i a1 = emit_one_5(emit_cols + (i + 1u) * 5u);
-                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst_base + i * dst_stride + off), a0);
-                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst_base + (i + 1u) * dst_stride + off), a1);
+                if (lookahead) {
+                    for (; i + 13u < count; i += 2u) {
+                        const ColIdx* next = cs + 60u;
+                        _mm_prefetch(reinterpret_cast<const char*>(d_stripe + static_cast<size_t>(next[0]) * 64u), _MM_HINT_T0);
+                        const __m512i a0 = emit_one_5(cs);
+                        const __m512i a1 = emit_one_5(cs + 5u);
+                        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), a0);
+                        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + dst_stride), a1);
+                        dst += dst_stride * 2u;
+                        cs += 10u;
+                    }
                 }
-                if (i < count) _mm512_stream_si512(reinterpret_cast<__m512i*>(dst_base + i * dst_stride + off), emit_one_5(emit_cols + i * 5u));
+                for (; i + 1u < count; i += 2u) {
+                    const __m512i a0 = emit_one_5(cs);
+                    const __m512i a1 = emit_one_5(cs + 5u);
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), a0);
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + dst_stride), a1);
+                    dst += dst_stride * 2u;
+                    cs += 10u;
+                }
+                if (i < count) {
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), emit_one_5(cs));
+                }
                 if (need_sfence) _mm_sfence();
                 return;
             }
             size_t i = 0u;
-            for (; i + 1u < count; i += 2u) {
-                const __m512i a0 = emit_one_5(emit_cols + i * 5u);
-                const __m512i a1 = emit_one_5(emit_cols + (i + 1u) * 5u);
-                _mm512_storeu_si512(dst_base + i * dst_stride + off, a0);
-                _mm512_storeu_si512(dst_base + (i + 1u) * dst_stride + off, a1);
+            if (lookahead) {
+                for (; i + 13u < count; i += 2u) {
+                    const ColIdx* next = cs + 60u;
+                    _mm_prefetch(reinterpret_cast<const char*>(d_stripe + static_cast<size_t>(next[0]) * 64u), _MM_HINT_T0);
+                    const __m512i a0 = emit_one_5(cs);
+                    const __m512i a1 = emit_one_5(cs + 5u);
+                    _mm512_storeu_si512(dst, a0);
+                    _mm512_storeu_si512(dst + dst_stride, a1);
+                    dst += dst_stride * 2u;
+                    cs += 10u;
+                }
             }
-            if (i < count) _mm512_storeu_si512(dst_base + i * dst_stride + off, emit_one_5(emit_cols + i * 5u));
+            for (; i + 1u < count; i += 2u) {
+                const __m512i a0 = emit_one_5(cs);
+                const __m512i a1 = emit_one_5(cs + 5u);
+                _mm512_storeu_si512(dst, a0);
+                _mm512_storeu_si512(dst + dst_stride, a1);
+                dst += dst_stride * 2u;
+                cs += 10u;
+            }
+            if (i < count) {
+                _mm512_storeu_si512(dst, emit_one_5(cs));
+            }
             return;
         }
         if (aligned_nt) {
@@ -2976,8 +3007,6 @@ void avx512_emit_sparse_64_impl(const uint8_t* d_stripe, const ColIdx* emit_cols
 
     if (strip_len == 64u && deg == 6u) {
         auto emit_one_6 = WH3_ZMM_CAP(const ColIdx* cs) noexcept -> __m512i {
-            if (lookahead && cs < emit_cols + (count - 6u) * 6u)
-                prefetch_support(d_stripe, cs + 36u, 6u);
             const __m512i t0 = _mm512_ternarylogic_epi64(
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[0]) * 64u),
                 _mm512_loadu_si512(d_stripe + static_cast<size_t>(cs[1]) * 64u),
