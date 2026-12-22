@@ -2,7 +2,7 @@
 
 This guide covers caller-owned zero-allocation C99 workspaces (`<wirehair/wirehair_v3.h>`), reusable encoder plans, batch repair emission, zero-copy socket receive (`reserve_slot` / `commit_slot`), multi-threading, and `SIMD` dispatch for `WIREHAIR_3.0`.
 
-For Rust, Go, and Python packages, see **[bindings/](../bindings/)**.
+For Rust, Go, Python, and freestanding WebAssembly (`SIMD128`) packages, see **[bindings/](../bindings/)**.
 
 ---
 
@@ -10,7 +10,8 @@ For Rust, Go, and Python packages, see **[bindings/](../bindings/)**.
 
 - **C99 (`<wirehair/wirehair_v3.h>`):** Exposes `26` functions under the `WIREHAIR_3.0` symbol version. Zero-initialize option structs or pass `NULL` for defaults. Both encoder and decoder operate strictly inside caller-owned, `64`-byte-aligned arenas with zero hot-path heap allocations.
 - **C++20 (`<wirehair/wirehair.hpp>`):** Header-only wrapper (`-fno-exceptions -fno-rtti -fno-lto` clean) managing aligned arenas, accepting `std::span`, returning status codes without exceptions, and providing an RAII `ReservedSlot` that automatically aborts uncommitted packet slots.
-- **Runtime `SIMD` Dispatch:** Automatically selects the fastest supported backend among `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, ARM64 `NEON_SHA3` (`PMULL` + `EOR3`), `NEON_PMULL`, baseline `ARMv8.0-A` `NEON`, and portable `Scalar`. Passing an explicit ISA override unsupported by the build or host CPU returns `WirehairV3_UnsupportedIsa`.
+- **Runtime `SIMD` Dispatch:** Automatically selects the fastest supported backend among `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, ARM64 `NEON_SHA3` (`PMULL` + `EOR3`), `NEON_PMULL`, baseline `ARMv8.0-A` `NEON`, WebAssembly `WASM_SIMD128`, and portable `Scalar`. Passing an explicit ISA override unsupported by the build or host CPU returns `WirehairV3_UnsupportedIsa`.
+- **Edge ARM64 & WebAssembly Targets:** Integrate on iOS/macOS via SwiftPM (`Package.swift`) or `scripts/build_ios_xcframework.sh`, on Android (`16 KiB` ELF page alignment) via `scripts/build_android.sh`, on Raspberry Pi (`armhf` and `aarch64`) via CMake, or in browsers/Node via `scripts/build_wasm.sh` and [`bindings/wasm/`](../bindings/wasm/) (zero-import freestanding `SIMD128` + `Scalar` fallback, `ESM`/TypeScript).
 - **Parallel Execution:** Bind a synchronous worker-pool callback (`options.exec`) at initialization for up to `63` workers. Release builds bound individual worker frames below `12 KiB` (`12,288 B`) and the decoder Phase-4 dispatch frame below `5 KiB`.
 
 ---
