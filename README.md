@@ -2,7 +2,7 @@
 
 When packets drop over Wi-Fi, cellular, multicast, or long-delay satellite links, waiting on retransmissions stalls delivery — while fixed-rate Reed–Solomon codes force you to pick a loss budget up front and cap block counts at `255` packets.
 
-**Wirehair** turns any message of `K` packets (`2`–`262,144` packets, `7 B`–`64 MiB` each) into an on-demand fountain of interchangeable repair packets. Receivers reconstruct the exact original message as soon as *any* `K` independent packets arrive in any order — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
+**Wirehair** turns any message of `K` packets (`2`–`262,144` packets, `7 B`–`64 MiB` each) into an on-demand fountain of interchangeable repair packets. Receivers reconstruct the exact original message as soon as *any* `K` independent packets arrive in any order — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, ARM64 for servers/iOS/Android/Raspberry Pi, and freestanding WebAssembly `SIMD128`) with Rust, Go, Python, and WebAssembly bindings.
 
 ![Wirehair fountain code animation: data blocks streaming across a lossy network with repair symbols filling in missing blocks](docs/charts/wirehair_fountain_demo.gif)
 
@@ -91,12 +91,12 @@ int main() {
 }
 ```
 
-For caller-owned zero-allocation C99 arenas (`<wirehair/wirehair_v3.h>`), reusable encoder `Plan`s, batch repair emission, zero-copy `reserve_slot` / `commit_slot` socket receive, and **Rust / Go / Python** bindings, see **[docs/USAGE.md](docs/USAGE.md)** and **[bindings/](bindings/)**.
+For caller-owned zero-allocation C99 arenas (`<wirehair/wirehair_v3.h>`), reusable encoder `Plan`s, batch repair emission, zero-copy `reserve_slot` / `commit_slot` socket receive, iOS/Android/Raspberry Pi builds, and **Rust / Go / Python / WebAssembly** bindings, see **[docs/USAGE.md](docs/USAGE.md)** and **[bindings/](bindings/)**.
 
 ## Documentation & Formal Proofs
 
 - **[docs/USAGE.md](docs/USAGE.md)** — C99 caller-owned arena quick start, reusable encoder plans, batch repair emission, zero-copy receive slots, multi-threading, and `SIMD` dispatch.
-- **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** packages, plus CMake (`wirehair::wirehair`) and `pkg-config`.
+- **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and freestanding **[WebAssembly `SIMD128`](bindings/wasm/)** (`ESM`/TypeScript) packages, plus SwiftPM (`Package.swift`), Android/iOS build scripts, CMake (`wirehair::wirehair`), and `pkg-config`.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — x86-64, ARM64 (`Apple M5 Max` & `Neoverse-V2`), multi-core scaling, memory footprints, and RFC 6330 RaptorQ shootout tables.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/wirehair_v3_bounds/README.md)** — 5-minute overview, full [`docs/math/`](docs/math/01-fountain-model-and-precode.md) derivations, and `18` machine-checked Lean 4 theorems.
 - **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and storage erasure-coding paper.
