@@ -63,7 +63,7 @@ static inline uint32_t wh3_ctz64(uint64_t x) noexcept {
     uint64_t r = 0u;
     __asm__("{bsfq %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r);
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#elif (defined(__aarch64__) || defined(__wasm__)) && (defined(__GNUC__) || defined(__clang__))
     return static_cast<uint32_t>(__builtin_ctzll(x));
 #else
     static constexpr uint8_t kDeBruijn64[64] = {
@@ -88,7 +88,7 @@ static inline uint32_t wh3_bit_length64(uint64_t x) noexcept {
     uint64_t r = 0u;
     __asm__("{bsrq %1, %0|bsr %0, %1}" : "=r"(r) : "rm"(x));
     return static_cast<uint32_t>(r) + 1u;
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#elif (defined(__aarch64__) || defined(__wasm__)) && (defined(__GNUC__) || defined(__clang__))
     return static_cast<uint32_t>(64u - __builtin_clzll(x));
 #else
     uint32_t n = 1u;
@@ -378,7 +378,7 @@ struct Wh3ShortInverses {
             values[i] = wh3_tail_inverse_euclid(Wh3U128::from_u64(i), bytes);
     }
 };
-inline constexpr Wh3ShortInverses kShortInverses[] = {
+static constexpr Wh3ShortInverses kShortInverses[] = {
     Wh3ShortInverses(7), Wh3ShortInverses(8), Wh3ShortInverses(9), Wh3ShortInverses(10),
     Wh3ShortInverses(11), Wh3ShortInverses(12), Wh3ShortInverses(13), Wh3ShortInverses(14)
 };

@@ -496,9 +496,9 @@ struct Wh3IsaTestHooks {
 
 // Runtime ISA selector:
 //   - `isa_override == 0` -> Auto best compiled & host-supported ISA.
-//   - `isa_override in 1..9` -> Explicit `WirehairV3IsaOverride`; returns `nullptr` when that
-//     ISA is not compiled in or not supported on this CPU (only Auto falls back).
-//   - `isa_override > 9` -> Invalid enum value; returns `nullptr`.
+//   - Explicit `WirehairV3IsaOverride` -> that table, or `nullptr` when it is not compiled in
+//     or not supported on the current CPU (no silent fallback).
+//   - Unknown enum value -> `nullptr`.
 const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept;
 const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept;
 
@@ -511,6 +511,7 @@ const Wh3KernelTable* get_wh3_kernels_avx512_gfni() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon_pmull() noexcept;
 const Wh3KernelTable* get_wh3_kernels_neon_sha3() noexcept;
+const Wh3KernelTable* get_wh3_kernels_wasm_simd128() noexcept;
 
 const Wh3IsaTestHooks* get_wh3_test_hooks_scalar() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept;
@@ -521,6 +522,7 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_pmull() noexcept;
 const Wh3IsaTestHooks* get_wh3_test_hooks_neon_sha3() noexcept;
+const Wh3IsaTestHooks* get_wh3_test_hooks_wasm_simd128() noexcept;
 
 // Per-ISA Direct-Form GF(2^64) (0x1B) lazy-reduction emitter for tiny-K reusable plans (P-02):
 // Computes `dst[8*l .. 8*l+7] = sum_{j=0}^{k-1} (w_coeffs[j] * src_ptrs[j][8*l .. 8*l+7])`
@@ -552,6 +554,8 @@ void wh3_emit_four_neon_pmull(const uint64_t* w, const uint8_t* const* src, uint
                               size_t lanes, uint8_t* dst, size_t stride) noexcept;
 void wh3_emit_four_neon_sha3(const uint64_t* w, const uint8_t* const* src, uint32_t k,
                               size_t lanes, uint8_t* dst, size_t stride) noexcept;
+void wh3_emit_four_wasm_simd128(const uint64_t* w, const uint8_t* const* src, uint32_t k,
+                                size_t lanes, uint8_t* dst, size_t stride) noexcept;
 
 // Sparse degree-six bulk emission, four full 64-byte stripes per step.
 void wh3_emit_four_stripes_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
@@ -566,6 +570,7 @@ void wh3_emit_direct_w_avx512_gfni(const uint64_t* w_coeffs, const uint8_t* cons
 void wh3_emit_direct_w_neon(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_neon_sha3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
+void wh3_emit_direct_w_wasm_simd128(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 
 }  // namespace v3
 }  // namespace wirehair

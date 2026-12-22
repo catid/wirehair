@@ -139,7 +139,8 @@ typedef enum WirehairV3Regime_t WIREHAIR_V3_ENUM_U32
    unavailable explicit override with WirehairV3_UnsupportedIsa and an unknown
    value with WirehairV3_InvalidInput. Auto inherits the plan ISA when using
    a plan. WirehairV3Isa_NEON_SHA3 requires both PMULL and SHA3 (EOR3) and
-   a build containing that separate kernel. */
+   a build containing that separate kernel. WirehairV3Isa_WASM_SIMD128 exists
+   only in wasm32 builds compiled with SIMD128. */
 typedef enum WirehairV3IsaOverride_t WIREHAIR_V3_ENUM_U32
 {
     WirehairV3Isa_Auto        = 0,
@@ -150,9 +151,10 @@ typedef enum WirehairV3IsaOverride_t WIREHAIR_V3_ENUM_U32
     WirehairV3Isa_AVX512      = 5,
     WirehairV3Isa_AVX512_GFNI = 6,
     WirehairV3Isa_NEON        = 7,
-    WirehairV3Isa_NEON_PMULL  = 8,
-    WirehairV3Isa_NEON_SHA3   = 9,
-    WirehairV3Isa_Padding     = 0x7fffffff
+    WirehairV3Isa_NEON_PMULL   = 8,
+    WirehairV3Isa_NEON_SHA3    = 9,
+    WirehairV3Isa_WASM_SIMD128 = 10,
+    WirehairV3Isa_Padding      = 0x7fffffff
 } WirehairV3IsaOverride;
 
 /*----------------------------------------------------------------------------*/
