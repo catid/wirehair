@@ -385,6 +385,7 @@ const char* expected_isa_override_name(WirehairV3IsaOverride ov) noexcept {
         case WirehairV3Isa_NEON:        return "NEON";
         case WirehairV3Isa_NEON_PMULL:  return "NEON_PMULL";
         case WirehairV3Isa_NEON_SHA3:   return "NEON_SHA3";
+        case WirehairV3Isa_WASM_SIMD128: return "WASM_SIMD128";
         default:                        return nullptr;
     }
 }
@@ -402,6 +403,7 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
         WirehairV3Isa_NEON,
         WirehairV3Isa_NEON_PMULL,
         WirehairV3Isa_NEON_SHA3,
+        WirehairV3Isa_WASM_SIMD128,
     };
     for (WirehairV3IsaOverride ov : candidates) {
         const Wh3KernelTable*  kt = select_wh3_kernels(static_cast<uint32_t>(ov));

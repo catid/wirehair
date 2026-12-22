@@ -409,7 +409,7 @@ WirehairV3Result validate_encoder_options(const WirehairV3EncoderOptions* option
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    if (options->isa_override > WirehairV3Isa_NEON_SHA3) {
+    if (options->isa_override > WirehairV3Isa_WASM_SIMD128) {
         return WirehairV3_InvalidInput;
     }
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
@@ -434,7 +434,7 @@ WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* option
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    if (options->isa_override > WirehairV3Isa_NEON_SHA3) {
+    if (options->isa_override > WirehairV3Isa_WASM_SIMD128) {
         return WirehairV3_InvalidInput;
     }
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
@@ -476,7 +476,7 @@ WirehairV3Result validate_plan_options(const WirehairV3PlanOptions* options,
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    if (options->isa_override > WirehairV3Isa_NEON_SHA3) {
+    if (options->isa_override > WirehairV3Isa_WASM_SIMD128) {
         return WirehairV3_InvalidInput;
     }
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {

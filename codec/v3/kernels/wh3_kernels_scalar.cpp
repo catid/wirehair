@@ -2158,12 +2158,7 @@ inline uint32_t arm64_caps() noexcept {
 #endif
 
 inline uint32_t preferred_wh3_isa_id(uint32_t isa_override) noexcept {
-#if defined(WH3_COMPILED_NEON_SHA3)
-    constexpr auto last_isa = WirehairV3Isa_NEON_SHA3;
-#else
-    constexpr auto last_isa = WirehairV3Isa_NEON_PMULL;
-#endif
-    if (isa_override > static_cast<uint32_t>(last_isa)) {
+    if (isa_override > static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128)) {
         return 0u;
     }
     if (isa_override == static_cast<uint32_t>(WirehairV3Isa_Scalar)) {
@@ -2267,7 +2262,14 @@ inline uint32_t preferred_wh3_isa_id(uint32_t isa_override) noexcept {
     if ((automatic || isa_override == WirehairV3Isa_NEON) && (caps & kArmNeon))
         return WirehairV3Isa_NEON;
     return WirehairV3Isa_Scalar;
+#elif defined(__wasm__) && defined(WH3_COMPILED_WASM_SIMD128)
+    if (isa_override == static_cast<uint32_t>(WirehairV3Isa_Auto) ||
+        isa_override == static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128)) {
+        return static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128);
+    }
+    return static_cast<uint32_t>(WirehairV3Isa_Scalar);
 #else
+    (void)isa_override;
     return static_cast<uint32_t>(WirehairV3Isa_Scalar);
 #endif
 }
@@ -2292,6 +2294,9 @@ const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept {
 #if defined(WH3_COMPILED_NEON_SHA3)
         case WirehairV3Isa_NEON_SHA3: return get_wh3_kernels_neon_sha3();
 #endif
+#if defined(WH3_COMPILED_WASM_SIMD128)
+        case WirehairV3Isa_WASM_SIMD128: return get_wh3_kernels_wasm_simd128();
+#endif
         default:                                               return nullptr;
     }
 }
@@ -2309,6 +2314,9 @@ const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept {
         case WirehairV3Isa_NEON_PMULL: return get_wh3_test_hooks_neon_pmull();
 #if defined(WH3_COMPILED_NEON_SHA3)
         case WirehairV3Isa_NEON_SHA3: return get_wh3_test_hooks_neon_sha3();
+#endif
+#if defined(WH3_COMPILED_WASM_SIMD128)
+        case WirehairV3Isa_WASM_SIMD128: return get_wh3_test_hooks_wasm_simd128();
 #endif
         default:                                               return nullptr;
     }
@@ -2338,6 +2346,9 @@ Wh3EmitFourFn select_wh3_four_emitter(uint32_t isa_id) noexcept {
 #if defined(WH3_COMPILED_NEON_SHA3)
         case WirehairV3Isa_NEON_SHA3: return &wh3_emit_four_neon_sha3;
 #endif
+#if defined(WH3_COMPILED_WASM_SIMD128)
+        case WirehairV3Isa_WASM_SIMD128: return &wh3_emit_four_wasm_simd128;
+#endif
         default: return nullptr;
     }
 }
@@ -2352,6 +2363,9 @@ Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
         case static_cast<uint32_t>(WirehairV3Isa_NEON):        return &wh3_emit_direct_w_neon;
 #if defined(WH3_COMPILED_NEON_SHA3)
         case WirehairV3Isa_NEON_SHA3: return &wh3_emit_direct_w_neon_sha3;
+#endif
+#if defined(WH3_COMPILED_WASM_SIMD128)
+        case WirehairV3Isa_WASM_SIMD128: return &wh3_emit_direct_w_wasm_simd128;
 #endif
         case static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL):  return &wh3_emit_direct_w_neon_pmull;
         case static_cast<uint32_t>(WirehairV3Isa_Scalar):

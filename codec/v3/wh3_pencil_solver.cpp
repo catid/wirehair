@@ -262,7 +262,7 @@ inline void pack_gfni_panel_to_lut32(const uint64_t* gfni_blocks, size_t block_c
 
 inline bool isa_wants_panel_lut32(uint32_t isa_id) noexcept {
     // Non-GFNI SIMD ISAs: SSSE3 (2), AVX2 (3), AVX512 without GFNI (5), ARM64 NEON (7), ARM64 NEON_PMULL (8)
-    return (isa_id == 2u || isa_id == 3u || isa_id == 5u || isa_id == 7u || isa_id == 8u || isa_id == 9u);
+    return (isa_id == 2u || isa_id == 3u || isa_id == 5u || isa_id == 7u || isa_id == 8u || isa_id == 9u || isa_id == 10u);
 }
 
 inline constexpr bool isa_is_arm_neon(uint32_t isa_id) noexcept {
@@ -272,6 +272,9 @@ inline constexpr bool isa_is_arm_neon(uint32_t isa_id) noexcept {
 }
 
 inline constexpr bool isa_direct_indices(uint32_t isa) noexcept {
+#if defined(WH3_COMPILED_WASM_SIMD128)
+    if (isa == WirehairV3Isa_WASM_SIMD128) return true;
+#endif
     return (isa >= WirehairV3Isa_AVX2 && isa <= WirehairV3Isa_AVX512_GFNI);
 }
 
@@ -3801,6 +3804,12 @@ WirehairV3Result compile_pc_system(const Wh3PcParams& pm,
         }
     }
 
+#if defined(WH3_COMPILED_WASM_SIMD128)
+    if (kt.isa_id == WirehairV3Isa_WASM_SIMD128) {
+        const uint32_t wasm_lim = is_encoder ? 256u : 128u;
+        if (comp_k_lim > wasm_lim) comp_k_lim = wasm_lim;
+    }
+#endif
     // OPT-02: Whenever `K <= comp_k_lim` (encoder: up to 1,024 on cached plans or wide S; decoder: 256 or 64 by strip/ISA),
     // precompute 64b/256b SWAR composed RHS GFNI panels `(composed_W_panels, composed_Z_panels)` before `panels_end_off`!
     // P2A-P1-09: Require `(sys->piv5_cols != nullptr || sys->piv4_cols != nullptr)` so packet pivots are always folded!

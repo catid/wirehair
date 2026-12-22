@@ -37,6 +37,7 @@ let package = Package(
                 "cmake",
                 "codec/fuzz",
                 "codec/v3/CMakeLists.txt",
+                "codec/v3/kernels/wh3_kernels_wasm_simd128.cpp",
                 "docs",
                 "math.md",
                 "math_details.md",
