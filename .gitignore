@@ -88,6 +88,7 @@ tables/results/
 
 # Beads / Dolt files (added by bd init)
 .dolt/
+.beads/
 .beads-credential-key
 experiments/precode/precode_sim
 experiments/precode/precode_sim.ic
