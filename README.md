@@ -114,4 +114,4 @@ Wirehair builds on foundational work in fountain coding, binary linear algebra, 
 
 ## License
 
-BSD-3-Clause — see **[LICENSE](LICENSE)**.
+BSD-3-Clause — see **[LICENSE](LICENSE)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
