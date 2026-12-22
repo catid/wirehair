@@ -189,6 +189,12 @@ bd close <id>         # Complete work
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/SYNC_CONCEPTS.md for details and anti-patterns.
 
+## README Editorial Standard (Chris's Policy)
+- **95% of visitors only read `README.md`:** Keep it welcoming, fun, educational, and immediately clear to an engineer discovering the project for the first time, showcasing the full breadth of what the library does and *why* the core idea works.
+- **Short paragraphs & clean tables:** Use 2–3 sentence paragraphs, generous whitespace, compact scannable tables, and a working Quick Start — never walls of text, number-blasts, or nested parentheticals (move exhaustive benchmarks and API knobs to `BENCHMARKS.md` / `docs/USAGE.md` / `math.md`).
+- **Zero math-decorator `$` tokens in `README.md` and `docs/USAGE.md`:** Never use LaTeX math delimiters or `math` code blocks in `README.md` or `docs/USAGE.md`; use plain Unicode and inline code (`k`, `K`, `→`, `GF(2⁶⁴)`, `2⁻¹²⁶`, `A △ B`, `O(N·d)`) so GitHub Mobile, editors, package registries, and terminals render cleanly (reserve MathJax for `math.md`, `docs/math/*.md`, and `BENCHMARKS.md`).
+- **Zero internal workflow jargon:** Never leak internal wave/phase/cycle labels, ticket IDs, or invariant tags (`Wave 4`, `Phase 3`, `Cycle 1`, `INV-*`) into `README.md` or `docs/USAGE.md`.
+
 ## Session Completion
 
 **When ending a work session**, complete ALL steps below — **SUBJECT TO Anti-Regression Rule 5 above: NEVER push to `master` if any quality, math, or performance gate is red; stopping unpushed and reporting the exact before/after table IS required completion.**

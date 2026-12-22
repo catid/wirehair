@@ -2,7 +2,7 @@
 
 When packets drop over Wi-Fi, cellular, multicast, or long-delay satellite links, waiting on retransmissions stalls delivery — while fixed-rate Reed–Solomon codes force you to pick a loss budget up front and cap block counts at `255` packets.
 
-**Wirehair** turns any message of $`K`$ packets (`2`–`262,144` packets, `7 B`–`64 MiB` each) into an on-demand fountain of interchangeable repair packets. Receivers reconstruct the exact original message as soon as *any* $`K`$ independent packets arrive in any order — written in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
+**Wirehair** turns any message of `K` packets (`2`–`262,144` packets, `7 B`–`64 MiB` each) into an on-demand fountain of interchangeable repair packets. Receivers reconstruct the exact original message as soon as *any* `K` independent packets arrive in any order — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
 
 ![Wirehair fountain code animation: data blocks streaming across a lossy network with repair symbols filling in missing blocks](docs/charts/wirehair_fountain_demo.gif)
 
@@ -10,21 +10,21 @@ When packets drop over Wi-Fi, cellular, multicast, or long-delay satellite links
 
 From a shared session seed and each packet's `32`-bit ID, every repair packet XORs just `5` or `6` intermediate blocks alongside compact check rows — no out-of-band generator matrices or coordination handshakes required. On the receiver, linear-time sparse XOR peeling resolves almost the entire system on the fly.
 
-**Why $`\mathbb{F}_{2^{64}}`$ instead of byte tables?** Standard byte-field ($`\mathbb{F}_{2^8}`$) fountain codes hit a rank deficit in roughly `1 in 256` (`~0.4%`) exact-$`K`$ decodes, forcing the receiver to wait for extra packets. Wirehair confines dense linear algebra to a tiny `32`- or `48`-row core (even at $`K = 262{,}144`$) and solves it as a binary matrix pencil over $`\mathbb{F}_{2^{64}}`$ alongside Method-of-Four-Russians (`M4RI`) bit-slicing — dropping exact-$`K`$ rank misses to roughly **1 in 4.5 million** (`~2.2 × 10⁻⁷`) while sustaining multi-GB/s throughput on a single CPU core.
+**Why `GF(2⁶⁴)` instead of byte tables?** Standard byte-field (`GF(256)`) fountain codes hit a rank deficit in roughly `1 in 256` (`~0.4%`) exact-`K` decodes, forcing the receiver to wait for extra packets. Wirehair confines dense linear algebra to a tiny `32`- or `48`-row core (even at `K = 262,144`) and solves it as a binary matrix pencil over `GF(2⁶⁴)` with Method-of-Four-Russians (`M4RI`) bit-slicing — dropping exact-`K` rank misses to roughly **1 in 4.5 million** while sustaining multi-GB/s throughput on a single core.
 
 ## Wirehair vs. Classical Erasure Codes
 
 | Capability | Wirehair (`WIREHAIR_3.0`) | RFC 6330 RaptorQ | `GF(256)` Reed–Solomon |
 | :--- | :--- | :--- | :--- |
-| **Packets per Block ($`K`$)** | **`2` – `262,144`** | Up to `56,403` | Up to `255` (data + parity) |
+| **Packets per Block (`K`)** | **`2` – `262,144`** | Up to `56,403` | Up to `255` (data + parity) |
 | **Packet / Chunk Size** | **`7 B` – `64 MiB`** | Up to `65,535 B` | Arbitrary |
 | **Repair Packet Supply** | Rateless (on demand) | Rateless (on demand) | Fixed parity count |
-| **Exact-$`K`$ Rank Miss Rate** | **`~1 in 4.5M`** ($`\mathbb{F}_{2^{64}}`$ pencil) | `~1 in 300` ($`\mathbb{F}_{2^8}`$ core) | `0` (fixed Cauchy/Vandermonde) |
+| **Exact-`K` Rank Miss Rate** | **`~1 in 4.5M`** (`GF(2⁶⁴)` pencil) | `~1 in 300` (`GF(256)` core) | `0` (fixed Cauchy/Vandermonde) |
 | **1-Core Speed (`1,408 B`, `50%` loss)** | **`~5.2–5.5 GB/s`** | `~1.1–2.4 GB/s` | `N/A` above `255` packets |
 
 ## Performance at a Glance
 
-At `50%` packet loss with `1,408 B` UDP payloads on a single core (`AMD Ryzen Threadripper 9980X`, `PGO=OFF`), Wirehair sustains **`5.49 GB/s`** encode and **`5.19 GB/s`** full decode while holding decoder arena overhead to ~`9%–14%` above the message buffer:
+At `50%` packet loss with `1,408 B` UDP payloads on a single core (`AMD Ryzen Threadripper 9980X`), Wirehair sustains **`5.49 GB/s`** encode and **`5.19 GB/s`** full decode while keeping decoder arena overhead to ~`9%–14%` above the message buffer:
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
@@ -34,9 +34,9 @@ Full methodology, multi-core scaling, ARM64 (`Apple M5 Max` and `Neoverse-V2`) t
 
 - **Multicast OTA updates & game patches:** Broadcast one repair stream to thousands of endpoints suffering independent packet loss without NACK storms or per-client state.
 - **High-RTT satellite, radio & drone links:** Pace continuous forward repair packets alongside telemetry or media instead of stalling hundreds of milliseconds on ARQ retransmissions.
-- **Multi-path Wi-Fi + 5G UDP bonding:** Stripe distinct fountain packets across multiple radios at once; the receiver finishes as soon as $`K`$ total packets arrive across all paths combined.
-- **Distributed storage & AI checkpoint fan-in:** Read chunks in parallel across storage nodes and reconstruct as soon as the fastest $`K`$ chunks arrive, cutting straggler tail latency even on multi-megabyte chunks.
-- **Unidirectional broadcasts & optical streams:** Join a data diode or animated QR stream mid-transmission and finish once $`K`$ distinct frames are captured.
+- **Multi-path Wi-Fi + 5G UDP bonding:** Stripe distinct fountain packets across multiple radios at once; the receiver finishes as soon as `K` total packets arrive across all paths combined.
+- **Distributed storage & AI checkpoint fan-in:** Read chunks in parallel across storage nodes and reconstruct as soon as the fastest `K` chunks arrive, cutting straggler tail latency even on multi-megabyte chunks.
+- **Unidirectional broadcasts & optical streams:** Join a data diode or animated QR stream mid-transmission and finish once `K` distinct frames are captured.
 
 ## Quick Start
 
