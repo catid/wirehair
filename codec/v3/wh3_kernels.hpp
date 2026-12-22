@@ -496,10 +496,9 @@ struct Wh3IsaTestHooks {
 
 // Runtime ISA selector:
 //   - `isa_override == 0` -> Auto best compiled & host-supported ISA.
-//   - `isa_override in 1..8` -> Explicit `WirehairV3IsaOverride`; falls back gracefully
-//     to `&kScalarTable` / `&kScalarTestHooks` when the requested ISA is not compiled in
-//     or not supported on the current CPU (`selected->isa_id` reflects the actual table).
-//   - `isa_override > 8` -> Invalid enum value; returns `nullptr`.
+//   - `isa_override in 1..9` -> Explicit `WirehairV3IsaOverride`; returns `nullptr` when that
+//     ISA is not compiled in or not supported on this CPU (only Auto falls back).
+//   - `isa_override > 9` -> Invalid enum value; returns `nullptr`.
 const Wh3KernelTable* select_wh3_kernels(uint32_t isa_override) noexcept;
 const Wh3IsaTestHooks* select_wh3_test_hooks(uint32_t isa_override) noexcept;
 

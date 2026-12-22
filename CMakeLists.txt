@@ -8,13 +8,26 @@ include(CheckCXXCompilerFlag)
 find_package(Threads REQUIRED)
 
 option(BUILD_SHARED_LIBS "Build Wirehair as a shared library" OFF)
-option(BUILD_TESTS "Build and register the Wirehair V3 correctness tests" ON)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_wirehair_tests_default ON)
+else()
+    set(_wirehair_tests_default OFF)
+endif()
+option(BUILD_TESTS "Build and register the Wirehair V3 correctness tests" ${_wirehair_tests_default})
 option(MARCH_NATIVE "Tune test/benchmark drivers for the build host (codec/v3 stays ISA-isolated)" OFF)
 option(WIREHAIR_BUILD_BOTH "Build both static and shared library variants" OFF)
 option(WIREHAIR_STATIC_PIC "Build static Wirehair objects as position-independent code" ON)
 option(WIREHAIR_BUILD_BENCHMARKS "Include benchmark executables in the default build" OFF)
 option(WIREHAIR_ENABLE_LIBFUZZER "Build V3 fuzz entry point with Clang libFuzzer main/coverage" OFF)
 option(WIREHAIR_STRICT_WARNINGS "Treat compiler warnings as errors for Wirehair targets" OFF)
+if(ANDROID)
+    set(_wirehair_default_android_16k ON)
+else()
+    set(_wirehair_default_android_16k OFF)
+endif()
+option(WIREHAIR_ANDROID_16K_PAGES
+    "Align ELF LOAD segments to >= 16 KiB for Android 15+ Play Store compatibility"
+    ${_wirehair_default_android_16k})
 
 set(WH_LTO "OFF" CACHE STRING "Link-time optimization mode for non-kernel drivers: OFF, ON, AUTO, or THIN")
 set_property(CACHE WH_LTO PROPERTY STRINGS OFF ON AUTO THIN)
@@ -22,19 +35,65 @@ set(WH_PGO_MODE "OFF" CACHE STRING "Profile-guided optimization mode: OFF, GENER
 set_property(CACHE WH_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
 set(WH_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH "Profile data directory for WH_PGO_MODE")
 
+# Detect the actual compiler target architecture (not host/kernel uname -m):
+#   - Plain -DCMAKE_SYSTEM_NAME=iOS can leave CMAKE_SYSTEM_PROCESSOR empty
+#   - 32-bit armhf Raspberry Pi OS on a 64-bit kernel reports aarch64
+#   - CMAKE_OSX_ARCHITECTURES cross-builds can differ from the build host
+set(WIREHAIR_PROCESSOR "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE OR CMAKE_CROSSCOMPILING OR CMAKE_SIZEOF_VOID_P EQUAL 4 OR
+   NOT WIREHAIR_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    include(CheckCXXSourceCompiles)
+    set(_wh3_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles(
+        "#if !defined(__aarch64__) && !defined(_M_ARM64)\n#error Not AArch64\n#endif\nint wh3_arch_probe;\n"
+        _wh3_target_is_arm64)
+    check_cxx_source_compiles(
+        "#if (!defined(__x86_64__) && !defined(_M_X64)) || defined(__arm64ec__) || defined(_M_ARM64EC)\n#error Not x86_64\n#endif\nint wh3_arch_probe;\n"
+        _wh3_target_is_x86_64)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_wh3_saved_try_compile_type}")
+    if(_wh3_target_is_arm64)
+        set(WIREHAIR_PROCESSOR "arm64")
+    elseif(_wh3_target_is_x86_64)
+        set(WIREHAIR_PROCESSOR "x86_64")
+    elseif(APPLE)
+        message(WARNING "Wirehair V3: multi-architecture Apple builds get scalar kernels only; "
+            "build each architecture separately and merge with lipo")
+        set(WIREHAIR_PROCESSOR "unknown")
+    elseif(WIREHAIR_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64|x86_64|AMD64|amd64)$")
+        set(WIREHAIR_PROCESSOR "arm")
+    endif()
+endif()
+set(WIREHAIR_ARM64 OFF)
+if(WIREHAIR_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(WIREHAIR_ARM64 ON)
+endif()
+
+# Set ELF PT_LOAD max-page-size explicitly (never common-page-size):
+#   - Non-Android Linux AArch64 uses 65536 (0x10000), valid on 4K (Pi 3/4), 16K (Pi 5), and 64K (Grace/Neoverse-V2) kernels.
+#   - Android (every ABI) and non-ARM64 Linux use 16384 (0x4000) for Android 15+ 16 KiB page compatibility.
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIREHAIR_ARM64 AND NOT ANDROID)
+        add_link_options("LINKER:-z,max-page-size=65536")
+    else()
+        add_link_options("LINKER:-z,max-page-size=16384")
+    endif()
+endif()
+
 set(WIREHAIR_ELF_EXPORT_MAP "${PROJECT_SOURCE_DIR}/abi/wirehair.map")
 set(WIREHAIR_MACHO_EXPORT_LIST "")
 if(APPLE)
     file(STRINGS "${WIREHAIR_ELF_EXPORT_MAP}"
         _wirehair_export_lines REGEX "^[ \t]*wirehair_[A-Za-z0-9_]+;")
-    if(NOT _wirehair_export_lines)
-        message(FATAL_ERROR "No public symbols found in ${WIREHAIR_ELF_EXPORT_MAP}")
+    list(LENGTH _wirehair_export_lines _wirehair_export_count)
+    if(NOT _wirehair_export_count EQUAL 26)
+        message(FATAL_ERROR "Expected 26 public symbols in ${WIREHAIR_ELF_EXPORT_MAP}")
     endif()
     set(WIREHAIR_MACHO_EXPORT_LIST "${CMAKE_CURRENT_BINARY_DIR}/wirehair-macho.exports")
     file(WRITE "${WIREHAIR_MACHO_EXPORT_LIST}" "")
     foreach(_wirehair_export_line IN LISTS _wirehair_export_lines)
         string(STRIP "${_wirehair_export_line}" _wirehair_export_line)
-        if(NOT _wirehair_export_line MATCHES "^wirehair_[A-Za-z0-9_]+;$")
+        if(NOT _wirehair_export_line MATCHES "^wirehair_v3_[A-Za-z0-9_]+;$")
             message(FATAL_ERROR "Malformed public export: '${_wirehair_export_line}'")
         endif()
         string(REGEX REPLACE ";$" "" _wirehair_export_symbol "${_wirehair_export_line}")
@@ -231,7 +290,7 @@ function(wirehair_configure_library target variant)
         target_compile_definitions(${target}
             PRIVATE WIREHAIR_BUILDING=1 WIREHAIR_DLL=1
             INTERFACE WIREHAIR_DLL=1)
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_options(${target} PRIVATE
                 "LINKER:--version-script=${WIREHAIR_ELF_EXPORT_MAP}")
             set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${WIREHAIR_ELF_EXPORT_MAP}")
@@ -355,6 +414,8 @@ elseif(NOT WIREHAIR_PC_LIBCXX_INDEX EQUAL -1)
     set(WIREHAIR_PC_RUNTIME_LIBS "-lc++ -pthread -lm")
 elseif(APPLE)
     set(WIREHAIR_PC_RUNTIME_LIBS "-lc++ -pthread -lm")
+elseif(ANDROID)
+    set(WIREHAIR_PC_RUNTIME_LIBS "-lm")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|Intel")
     set(WIREHAIR_PC_RUNTIME_LIBS "-lstdc++ -pthread -lm")
 elseif(UNIX OR MINGW)
@@ -423,10 +484,21 @@ if(BUILD_TESTS)
         LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     wirehair_apply_driver_options(wh3_c_consumer)
     target_compile_definitions(wh3_c_consumer PRIVATE
+        "WH3_TEST_COMPILED_NEON_SHA3=$<BOOL:${WIREHAIR_V3_HAS_COMPILED_NEON_SHA3}>"
         "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}")
+    set(_wh3_c_enum_link_opts "")
+    if(NOT MSVC AND NOT APPLE AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        check_cxx_compiler_flag("-Wl,--no-enum-size-warning" _wh3_has_no_enum_size_warn)
+        if(_wh3_has_no_enum_size_warn)
+            set(_wh3_c_enum_link_opts "LINKER:--no-enum-size-warning")
+        endif()
+    endif()
     if(NOT MSVC)
         target_compile_options(wh3_c_consumer PRIVATE
             -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
+        if(_wh3_c_enum_link_opts)
+            target_link_options(wh3_c_consumer PRIVATE ${_wh3_c_enum_link_opts})
+        endif()
     endif()
     target_link_libraries(wh3_c_consumer PRIVATE wirehair)
     add_test(NAME wh3_c_consumer COMMAND wh3_c_consumer)
@@ -438,10 +510,14 @@ if(BUILD_TESTS)
             LINKER_LANGUAGE CXX C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
         wirehair_apply_driver_options(wh3_c_consumer_shared)
         target_compile_definitions(wh3_c_consumer_shared PRIVATE
+            "WH3_TEST_COMPILED_NEON_SHA3=$<BOOL:${WIREHAIR_V3_HAS_COMPILED_NEON_SHA3}>"
             "WH3_TEST_COMPILED_NEON_PMULL=${WIREHAIR_V3_HAS_COMPILED_NEON_PMULL}")
         if(NOT MSVC)
             target_compile_options(wh3_c_consumer_shared PRIVATE
                 -Wall -Wextra -Wpedantic -Wpadded -fshort-enums -Werror)
+            if(_wh3_c_enum_link_opts)
+                target_link_options(wh3_c_consumer_shared PRIVATE ${_wh3_c_enum_link_opts})
+            endif()
         endif()
         target_link_libraries(wh3_c_consumer_shared PRIVATE wirehair_shared)
         add_test(NAME wh3_c_consumer_shared COMMAND wh3_c_consumer_shared)
@@ -513,7 +589,7 @@ if(BUILD_TESTS)
             PROCESSORS 1)
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(WIREHAIR_ELF_SHARED_TARGET "")
         if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")
             set(WIREHAIR_ELF_SHARED_TARGET wirehair)

@@ -1896,6 +1896,17 @@ def audit_objects(
             errors.extend(audit_arm64_neon_obj(obj, check_q_spills=True))
             continue
 
+        is_arm32_obj = any(k in hdr_low for k in ("elf32-littlearm", "elf32-arm"))
+        if is_arm32_obj:
+            errors.extend(audit_obj_hygiene(obj, use_llvm=True))
+            mnemonics, _, _ = disassemble_obj(obj, use_llvm=True)
+            if not mnemonics:
+                errors.append(f"{obj}: 32-bit ARM disassembly produced 0 instructions")
+            bad_undef = next((m for m in mnemonics if m.lower() in ("(bad)", "<unknown>")), None)
+            if bad_undef:
+                errors.append(f"{obj}: invalid/undefined 32-bit ARM instruction '{bad_undef}'")
+            continue
+
         is_x86_64 = any(k in hdr_low for k in ("x86-64", "x86_64", "amd64"))
         errors.extend(audit_obj_hygiene(obj))
         mnemonics, asm, fn_mnemonics = disassemble_obj(obj)

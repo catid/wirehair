@@ -13,6 +13,36 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#if defined(WH3_SWIFTPM_BUILD)
+# if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+#  ifndef WH3_COMPILED_SSSE3
+#   define WH3_COMPILED_SSSE3 1
+#  endif
+#  ifndef WH3_COMPILED_AVX2
+#   define WH3_COMPILED_AVX2 1
+#  endif
+#  ifndef WH3_COMPILED_AVX2_GFNI
+#   define WH3_COMPILED_AVX2_GFNI 1
+#  endif
+#  ifndef WH3_COMPILED_AVX512
+#   define WH3_COMPILED_AVX512 1
+#  endif
+#  ifndef WH3_COMPILED_AVX512_GFNI
+#   define WH3_COMPILED_AVX512_GFNI 1
+#  endif
+# elif defined(__aarch64__) || defined(_M_ARM64)
+#  ifndef WH3_COMPILED_NEON
+#   define WH3_COMPILED_NEON 1
+#  endif
+#  ifndef WH3_COMPILED_NEON_PMULL
+#   define WH3_COMPILED_NEON_PMULL 1
+#  endif
+#  ifndef WH3_COMPILED_NEON_SHA3
+#   define WH3_COMPILED_NEON_SHA3 1
+#  endif
+# endif
+#endif
+
 #include <cstring>
 
 #if !defined(_M_ARM64EC) && !defined(__arm64ec__) && (defined(__x86_64__) || defined(_M_X64))
@@ -27,11 +57,38 @@
 #endif
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1))
 #if defined(__APPLE__)
+#include <cerrno>
 #include <sys/sysctl.h>
+#define WH3_HAS_APPLE_SYSCTL 1
 #elif (defined(__linux__) || defined(__ANDROID__)) && defined(__has_include)
 #if __has_include(<sys/auxv.h>)
 #include <sys/auxv.h>
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
 #define WH3_HAS_SYS_AUXV 1
+// AArch64 Linux UAPI bits for older libc and NDK headers.
+#ifndef HWCAP_ASIMD
+#define HWCAP_ASIMD (1UL << 1)
+#endif
+#ifndef HWCAP_AES
+#define HWCAP_AES (1UL << 3)
+#endif
+#ifndef HWCAP_PMULL
+#define HWCAP_PMULL (1UL << 4)
+#endif
+#ifndef HWCAP_SHA3
+#define HWCAP_SHA3 (1UL << 17)
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
+#ifndef HWCAP2_SVE2
+#define HWCAP2_SVE2 (1UL << 1)
+#endif
 #endif
 #elif (defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(__has_include)
 #if __has_include(<sys/auxv.h>)
@@ -1990,101 +2047,123 @@ void wh3_emit_direct_w_neon_pmull(const uint64_t* w, const uint8_t* const* s, ui
 
 namespace {
 
-// Resolves `isa_override` (0=Auto, 1..7=explicit, >7=invalid) to an effective
-// `WirehairV3IsaOverride` value in 1..7, or 0 for invalid (`isa_override > 7`).
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(WH3_COMPILED_NEON_PMULL)
-uint32_t g_arm64_caps = 0u;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(WH3_COMPILED_NEON) && !WH3_IS_BIG_ENDIAN
+enum Arm64Cap : uint32_t {
+    kArmReady   = 1u << 0,
+    kArmNeon    = 1u << 1,
+    kArmPmull   = 1u << 2,
+    kArmSha3    = 1u << 3,
+    kArmAes     = 1u << 4,
+    kArmDotProd = 1u << 5,
+    kArmI8mm    = 1u << 6,
+    kArmSve2    = 1u << 7,
+};
 
-#if defined(__APPLE__) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
-bool apple_arm_feature(const char* key) noexcept {
+#if defined(WH3_HAS_APPLE_SYSCTL)
+// `if_missing` applies only when the OS release does not publish `key` (or `legacy`) (`ENOENT`).
+// An existing key with value 0 is always honored as unsupported.
+bool apple_arm_feature(const char* key, const char* legacy = nullptr, bool if_missing = false) noexcept {
     int value = 0;
     size_t len = sizeof(value);
-    return sysctlbyname(key, &value, &len, nullptr, 0) == 0 &&
-           len == sizeof(value) && value != 0;
+    if (sysctlbyname(key, &value, &len, nullptr, 0) == 0) {
+        return len == sizeof(value) && value != 0;
+    }
+    if (errno != ENOENT) {
+        return false;
+    }
+    if (legacy != nullptr) {
+        value = 0;
+        len = sizeof(value);
+        if (sysctlbyname(legacy, &value, &len, nullptr, 0) == 0) {
+            return len == sizeof(value) && value != 0;
+        }
+        if (errno != ENOENT) {
+            return false;
+        }
+    }
+    return if_missing;
 }
 #endif
 
-bool detect_arm64_pmull_uncached() noexcept {
-#if !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 1))
-#if defined(__APPLE__)
-    // CRC32 is independent of PMULL. Never use it to authorize this leaf.
-    return apple_arm_feature("hw.optional.arm.FEAT_PMULL") ||
-           apple_arm_feature("hw.optional.armv8_pmull");
+uint32_t detect_arm64_caps_uncached() noexcept {
+    uint32_t caps = kArmReady | kArmNeon;
+#if defined(WH3_HAS_APPLE_SYSCTL)
+    // Every 64-bit Apple ARM CPU implements FEAT_PMULL + FEAT_AES, while FEAT_* sysctl keys
+    // first appeared in iOS 15 / macOS 12; treat ENOENT as present and honor explicit 0.
+    if (apple_arm_feature("hw.optional.arm.FEAT_PMULL", "hw.optional.armv8_pmull", true)) caps |= kArmPmull;
+    if (apple_arm_feature("hw.optional.arm.FEAT_AES", "hw.optional.armv8_aes", true)) caps |= kArmAes;
+    if ((caps & kArmPmull) &&
+        apple_arm_feature("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3", false)) caps |= kArmSha3;
+    if (apple_arm_feature("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp", false)) caps |= kArmDotProd;
+    if (apple_arm_feature("hw.optional.arm.FEAT_I8MM", nullptr, false)) caps |= kArmI8mm;
 #elif defined(WH3_HAS_SYS_AUXV)
+#ifdef AT_HWCAP
+    constexpr unsigned long kAtHwcap = AT_HWCAP;
+#else
     constexpr unsigned long kAtHwcap = 16UL;
-    constexpr unsigned long kHwcapPmull = (1UL << 4u);
-    return (getauxval(kAtHwcap) & kHwcapPmull) != 0UL;
+#endif
+#ifdef AT_HWCAP2
+    constexpr unsigned long kAtHwcap2 = AT_HWCAP2;
+#else
+    constexpr unsigned long kAtHwcap2 = 26UL;
+#endif
+    const unsigned long hwcap = getauxval(kAtHwcap);
+    const unsigned long hwcap2 = getauxval(kAtHwcap2);
+    if (!(hwcap & HWCAP_ASIMD)) return kArmReady;
+    if (hwcap & HWCAP_PMULL) caps |= kArmPmull;
+    if ((caps & kArmPmull) && (hwcap & HWCAP_SHA3)) caps |= kArmSha3;
+    if (hwcap & HWCAP_AES) caps |= kArmAes;
+    if (hwcap & HWCAP_ASIMDDP) caps |= kArmDotProd;
+    if (hwcap2 & HWCAP2_I8MM) caps |= kArmI8mm;
+    if (hwcap2 & HWCAP2_SVE2) caps |= kArmSve2;
 #elif defined(WH3_HAS_BSD_AUXV)
-    unsigned long hwcap = 0UL;
-#if defined(AT_HWCAP)
+#ifdef AT_HWCAP
     constexpr int kAtHwcap = AT_HWCAP;
 #else
     constexpr int kAtHwcap = 25;
 #endif
-    constexpr unsigned long kHwcapPmull = (1UL << 4u);
+    unsigned long hwcap = 0;
     if (elf_aux_info(kAtHwcap, &hwcap, sizeof(hwcap)) == 0) {
-        return (hwcap & kHwcapPmull) != 0UL;
+        if (hwcap & (1UL << 4)) caps |= kArmPmull;
+#ifdef HWCAP_SHA3
+        if ((caps & kArmPmull) && (hwcap & HWCAP_SHA3)) caps |= kArmSha3;
+#endif
     }
-    return false;
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
     constexpr DWORD kPfArmV8Crypto = 30u;
-    return IsProcessorFeaturePresent(kPfArmV8Crypto) != 0;
-#else
-    return false;
+    if (IsProcessorFeaturePresent(kPfArmV8Crypto)) {
+        caps |= kArmPmull | kArmAes;
+#ifdef PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
+        if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)) caps |= kArmSha3;
 #endif
-#else
-    return false;
+    }
 #endif
+    return caps;
 }
 
-#if defined(WH3_COMPILED_NEON_SHA3)
-bool detect_arm64_sha3_uncached() noexcept {
-#if defined(WH3_HAS_SYS_AUXV)
-    constexpr unsigned long kHwcapSha3 = 1UL << 17u;
-    return (getauxval(AT_HWCAP) & kHwcapSha3) != 0UL;
-#elif defined(__APPLE__) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
-    return apple_arm_feature("hw.optional.arm.FEAT_SHA3") ||
-           apple_arm_feature("hw.optional.armv8_2_sha3");
-#elif defined(WH3_HAS_BSD_AUXV) && defined(AT_HWCAP) && defined(HWCAP_SHA3)
-    unsigned long hwcap = 0UL;
-    return elf_aux_info(AT_HWCAP, &hwcap, sizeof(hwcap)) == 0 &&
-           (hwcap & HWCAP_SHA3) != 0UL;
-#elif defined(_WIN32) && defined(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)
-    return IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0;
-#else
-    return false;
-#endif
-}
-#endif
-
-// A single, self-contained capability word publishes no dependent data.
+// The word publishes no dependent data. Concurrent first probes are harmless.
 inline uint32_t arm64_caps() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    uint32_t b = __atomic_load_n(&g_arm64_caps, __ATOMIC_RELAXED);
-    if ((b & 1u) == 0u) {
-        b = 1u | (detect_arm64_pmull_uncached() ? 2u : 0u);
-#if defined(WH3_COMPILED_NEON_SHA3)
-        if ((b & 2u) && detect_arm64_sha3_uncached()) b |= 4u;
-#endif
-        __atomic_store_n(&g_arm64_caps, b, __ATOMIC_RELAXED);
+    static uint32_t cached = 0u;
+    uint32_t caps = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (caps == 0u) {
+        caps = detect_arm64_caps_uncached();
+        __atomic_store_n(&cached, caps, __ATOMIC_RELAXED);
     }
-    return b;
+    return caps;
 #else
-    return detect_arm64_pmull_uncached() ? 3u : 1u;
+    return detect_arm64_caps_uncached();
 #endif
-}
-
-inline bool host_has_arm64_pmull() noexcept {
-    return (arm64_caps() & 2u) != 0u;
 }
 #endif
 
 inline uint32_t preferred_wh3_isa_id(uint32_t isa_override) noexcept {
-#if defined(WH3_COMPILED_NEON_SHA3) && !WH3_IS_BIG_ENDIAN
-    if ((isa_override == WirehairV3Isa_Auto || isa_override == WirehairV3Isa_NEON_SHA3) &&
-        (arm64_caps() & 6u) == 6u) return WirehairV3Isa_NEON_SHA3;
+#if defined(WH3_COMPILED_NEON_SHA3)
+    constexpr auto last_isa = WirehairV3Isa_NEON_SHA3;
+#else
+    constexpr auto last_isa = WirehairV3Isa_NEON_PMULL;
 #endif
-    if (isa_override > static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL)) {
+    if (isa_override > static_cast<uint32_t>(last_isa)) {
         return 0u;
     }
     if (isa_override == static_cast<uint32_t>(WirehairV3Isa_Scalar)) {
@@ -2170,36 +2249,24 @@ inline uint32_t preferred_wh3_isa_id(uint32_t isa_override) noexcept {
         default:
             return static_cast<uint32_t>(WirehairV3Isa_Scalar);
     }
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    if (isa_override == static_cast<uint32_t>(WirehairV3Isa_Auto)) {
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(WH3_COMPILED_NEON)
+    const uint32_t caps = arm64_caps();
+    const bool automatic = isa_override == WirehairV3Isa_Auto;
+    // Only PMULL authorizes 64-bit polynomial multiplies. AES, DotProd,
+    // I8MM and SVE2 are independent capabilities and never promote a leaf.
 #if defined(WH3_COMPILED_NEON_PMULL)
-        if (host_has_arm64_pmull()) {
-            return static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL);
-        }
+    if (caps & kArmPmull) {
+#if defined(WH3_COMPILED_NEON_SHA3)
+        if ((automatic || isa_override == WirehairV3Isa_NEON_SHA3) && (caps & kArmSha3))
+            return WirehairV3Isa_NEON_SHA3;
 #endif
-#if defined(WH3_COMPILED_NEON)
-        return static_cast<uint32_t>(WirehairV3Isa_NEON);
-#else
-        return static_cast<uint32_t>(WirehairV3Isa_Scalar);
-#endif
+        if (automatic || isa_override == WirehairV3Isa_NEON_PMULL)
+            return WirehairV3Isa_NEON_PMULL;
     }
-    if (isa_override == static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL)) {
-#if defined(WH3_COMPILED_NEON_PMULL)
-        return host_has_arm64_pmull()
-            ? static_cast<uint32_t>(WirehairV3Isa_NEON_PMULL)
-            : static_cast<uint32_t>(WirehairV3Isa_Scalar);
-#else
-        return static_cast<uint32_t>(WirehairV3Isa_Scalar);
 #endif
-    }
-    if (isa_override == static_cast<uint32_t>(WirehairV3Isa_NEON)) {
-#if defined(WH3_COMPILED_NEON)
-        return static_cast<uint32_t>(WirehairV3Isa_NEON);
-#else
-        return static_cast<uint32_t>(WirehairV3Isa_Scalar);
-#endif
-    }
-    return static_cast<uint32_t>(WirehairV3Isa_Scalar);
+    if ((automatic || isa_override == WirehairV3Isa_NEON) && (caps & kArmNeon))
+        return WirehairV3Isa_NEON;
+    return WirehairV3Isa_Scalar;
 #else
     return static_cast<uint32_t>(WirehairV3Isa_Scalar);
 #endif

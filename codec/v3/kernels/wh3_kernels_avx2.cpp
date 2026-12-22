@@ -14,8 +14,16 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+
 #include <cstring>
 #include <immintrin.h>
+
+#if defined(__clang__) && (!defined(__AVX2__) || !defined(__PCLMUL__))
+#define WH3_AVX2_CLANG_ATTR_PUSHED 1
+#pragma clang attribute push(__attribute__((target("avx2,pclmul"))), apply_to=function)
+#endif
+
 #include "wh3_emit_prefetch.hpp"
 #include "wh3_direct_four_x86.hpp"
 
@@ -2567,3 +2575,10 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx2() noexcept {
 
 }  // namespace v3
 }  // namespace wirehair
+
+#if defined(WH3_AVX2_CLANG_ATTR_PUSHED)
+#pragma clang attribute pop
+#undef WH3_AVX2_CLANG_ATTR_PUSHED
+#endif
+
+#endif  // x86_64

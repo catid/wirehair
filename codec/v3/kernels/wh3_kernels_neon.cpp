@@ -1009,12 +1009,15 @@ WH3_NEON_ALWAYS_INLINE uint64x2_t neon_pmull_reduce_pair(uint64x2_t pe, uint64x2
     const uint64x2_t m1o   = neon_pmull_hi_u64(hi, v1b);
     const uint64x2_t m1_lo = vuzp1q_u64(m1e, m1o);
     const uint64x2_t m1_hi = vuzp2q_u64(m1e, m1o);
-    const uint64x2_t m2e   = neon_pmull_lo_u64(m1_hi, v1b);
-    const uint64x2_t m2o   = neon_pmull_hi_u64(m1_hi, v1b);
+    // Multiplication by the degree-4 polynomial leaves at most four
+    // overflow bits per lane. Their product with 0x1B fits in one byte,
+    // so one PMUL completes both lanes without another PMULL/PMULL2 pair.
+    const uint64x2_t m2 = vreinterpretq_u64_p8(vmulq_p8(
+        vreinterpretq_p8_u64(m1_hi), vreinterpretq_p8_u64(v1b)));
 #if defined(WH3_NEON_SHA3_TU)
-    return wh3_sha3_fold(lo, m1_lo, vuzp1q_u64(m2e, m2o));
+    return wh3_sha3_fold(lo, m1_lo, m2);
 #else
-    return veorq_u64(veorq_u64(lo, m1_lo), vuzp1q_u64(m2e, m2o));
+    return veorq_u64(veorq_u64(lo, m1_lo), m2);
 #endif
 }
 
@@ -1642,8 +1645,14 @@ uint32_t neon_m4ri_rref(uint64_t* H_aug, uint64_t* m4ri_tbl, uint32_t tbl_max_en
     if (is_piv != nullptr && u > 0u) std::memset(is_piv, 0, u);
     if (q == 0u || u == 0u || tbl_max_entries < 2u || m4ri_tbl == nullptr) return 0u;
     uint32_t max_k = 1u;
+#if defined(WH3_NEON_SHA3_TU)
+    // Apple Silicon (128 KiB L1d) & Neoverse-V2 (64 KiB L1d) comfortably fit 256 x 64B = 16 KiB M4RI tables.
+    // On Cortex-A53 / Cortex-A72 (Pi 3 / Zero 2 W / Pi 4, 32 KiB L1d) and Cortex-A76 (Pi 5), cap at 128 x 64B = 8 KiB!
     if (tbl_max_entries >= 256u && q >= 512u) max_k = 8u;
     else if (tbl_max_entries >= 128u && q >= 192u) max_k = 7u;
+#else
+    if (tbl_max_entries >= 128u && q >= 192u) max_k = 7u;
+#endif
     else if (tbl_max_entries >= 64u && q >= 48u) max_k = 6u;
     else if (tbl_max_entries >= 32u && q >= 32u) max_k = 5u;
     else if (tbl_max_entries >= 16u) max_k = 4u;
@@ -3178,12 +3187,14 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_neon() noexcept {
 }  // namespace v3
 }  // namespace wirehair
 
-#else
+#elif !defined(WH3_SWIFTPM_BUILD)
 
 namespace wirehair {
 namespace v3 {
 
-#if defined(WH3_NEON_PMULL_TU)
+#if defined(WH3_NEON_SHA3_TU)
+// Scalar TU provides fallback stubs when WH3_COMPILED_NEON_SHA3 is absent.
+#elif defined(WH3_NEON_PMULL_TU)
 void wh3_emit_direct_w_neon_pmull(const uint64_t* w, const uint8_t* const* s, uint32_t k, size_t l, uint8_t* d) noexcept {
     wh3_emit_direct_w_scalar(w, s, k, l, d);
 }

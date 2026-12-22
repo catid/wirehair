@@ -14,8 +14,16 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+
 #include <cstring>
 #include <immintrin.h>
+
+#if defined(__clang__) && (!defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512DQ__) || !defined(__AVX512VL__) || !defined(__AVX2__) || !defined(__POPCNT__) || !defined(__GFNI__) || !defined(__PCLMUL__) || !defined(__VPCLMULQDQ__))
+#define WH3_AVX512G_CLANG_ATTR_PUSHED 1
+#pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,popcnt,gfni,pclmul,vpclmulqdq"))), apply_to=function)
+#endif
+
 #include "wh3_direct_four.hpp"
 
 #if defined(_MSC_VER)
@@ -3763,7 +3771,9 @@ bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 }
 
 #define WH3_PIVOT_ZMM
+#define WH3_SOLVE_FOUR_NOINLINE
 #include "wh3_pivot_four.hpp"
+#undef WH3_SOLVE_FOUR_NOINLINE
 #undef WH3_PIVOT_ZMM
 
 bool avx512_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
@@ -4331,3 +4341,10 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx512_gfni() noexcept {
 
 }  // namespace v3
 }  // namespace wirehair
+
+#if defined(WH3_AVX512G_CLANG_ATTR_PUSHED)
+#pragma clang attribute pop
+#undef WH3_AVX512G_CLANG_ATTR_PUSHED
+#endif
+
+#endif  // x86_64
