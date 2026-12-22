@@ -109,3 +109,8 @@ bindings/python/wirehair_v3/_libwirehair_v3*.pyd
 bindings/python/build/
 bindings/python/dist/
 bindings/python/*.egg-info/
+
+# SwiftPM / iOS / Android local build outputs
+.build/
+.swiftpm/
+*.xcframework/

@@ -88,7 +88,7 @@ extern "C" {
 #define WIREHAIR_V3_DESCRIPTOR_BYTES   32u
 #define WIREHAIR_V3_ARENA_ALIGNMENT    64u
 #define WIREHAIR_V3_MIN_BLOCK_BYTES    7u
-#define WIREHAIR_V3_MAX_BLOCK_BYTES    (64u * 1024u * 1024u)
+#define WIREHAIR_V3_MAX_BLOCK_BYTES    67108864u /* 64 MiB; plain literal so Swift imports it */
 #define WIREHAIR_V3_MIN_BLOCKS         2u
 #define WIREHAIR_V3_MAX_BLOCKS         262144u
 #define WIREHAIR_V3_MAX_WORKERS        63u

@@ -39,9 +39,13 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <sys/auxv.h>
+#ifndef AT_HWCAP
+#define AT_HWCAP 16UL
+#endif
 #elif defined(__aarch64__) && defined(__APPLE__)
+#include <cerrno>
 #include <sys/sysctl.h>
 #endif
 
@@ -190,7 +194,12 @@ struct AlignedBuf {
 
     explicit AlignedBuf(size_t bytes) : len(bytes) {
         if (bytes > 0) {
-            raw = std::malloc(bytes + 64u);
+#if defined(__ANDROID__) || defined(__APPLE__)
+            // Works before Android API 28 and accepts arbitrary payload lengths.
+            if (posix_memalign(&raw, 64u, bytes) != 0) raw = nullptr;
+#else
+            if (bytes <= SIZE_MAX - 64u) raw = std::malloc(bytes + 64u);
+#endif
             if (!raw) {
                 std::fprintf(stderr, "OOM allocating %zu bytes\n", bytes);
                 std::abort();
@@ -438,25 +447,43 @@ std::vector<LiveIsaEntry> collect_live_isa_pairs() {
     {
         const Wh3KernelTable* neon_kt  = select_wh3_kernels(static_cast<uint32_t>(WirehairV3Isa_NEON));
         const Wh3IsaTestHooks* neon_th = select_wh3_test_hooks(static_cast<uint32_t>(WirehairV3Isa_NEON));
+#if defined(__linux__) || defined(__ANDROID__)
+        const unsigned long hwcap = getauxval(16UL); // AT_HWCAP on Linux and Android
+        if (!(hwcap & (1UL << 1u))) {
+            WH3_REQUIRE(!neon_kt && !neon_th && out.size() == 1u && auto_kt == out.front().kt);
+            return out;
+        }
+#endif
         WH3_REQUIRE(neon_kt != nullptr && neon_kt->isa_id == static_cast<uint32_t>(WirehairV3Isa_NEON));
         WH3_REQUIRE(std::strcmp(neon_kt->name, "NEON") == 0);
 #ifndef WH3_TEST_COMPILED_NEON_PMULL
 # define WH3_TEST_COMPILED_NEON_PMULL 1
 #endif
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
         const bool compiled_pmull = (WH3_TEST_COMPILED_NEON_PMULL != 0);
-#if defined(__linux__)
-        const bool hw_pmull = (getauxval(AT_HWCAP) & (1UL << 4u)) != 0;
+#if defined(__linux__) || defined(__ANDROID__)
+        const bool hw_pmull = (hwcap & (1UL << 4u)) != 0;
 #if WH3_TEST_COMPILED_NEON_SHA3
-        const bool hw_sha3 = (getauxval(AT_HWCAP) & (1UL << 17u)) != 0;
+        const bool hw_sha3 = (hwcap & (1UL << 17u)) != 0;
 #endif
 #else
-        auto enabled = [](const char* key) {
+        auto enabled = [](const char* key, const char* legacy = nullptr, bool if_missing = false) {
             int v = 0;
             size_t len = sizeof(v);
-            return sysctlbyname(key, &v, &len, nullptr, 0) == 0 && len == sizeof(v) && v != 0;
+            if (sysctlbyname(key, &v, &len, nullptr, 0) == 0) {
+                return len == sizeof(v) && v != 0;
+            }
+            if (errno != ENOENT) return false;
+            if (legacy != nullptr) {
+                v = 0; len = sizeof(v);
+                if (sysctlbyname(legacy, &v, &len, nullptr, 0) == 0) {
+                    return len == sizeof(v) && v != 0;
+                }
+                if (errno != ENOENT) return false;
+            }
+            return if_missing;
         };
-        const bool hw_pmull = enabled("hw.optional.arm.FEAT_PMULL") || enabled("hw.optional.armv8_pmull");
+        const bool hw_pmull = enabled("hw.optional.arm.FEAT_PMULL", "hw.optional.armv8_pmull", true);
 #if WH3_TEST_COMPILED_NEON_SHA3
         const bool hw_sha3 = enabled("hw.optional.arm.FEAT_SHA3") || enabled("hw.optional.armv8_2_sha3");
 #endif

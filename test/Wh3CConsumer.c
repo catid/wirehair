@@ -9,8 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <errno.h>
+#include <sys/sysctl.h>
 #endif
 
 /* BUG-34 + Pass #2: Compile-time ABI struct size, alignment & offset guards (LP64 & ILP32, C99 & C11) */
@@ -165,17 +168,70 @@ int main(void)
 #ifndef WH3_TEST_COMPILED_NEON_PMULL
 # define WH3_TEST_COMPILED_NEON_PMULL 1
 #endif
-#if defined(__aarch64__) && defined(__linux__)
-    /* Linux ARM64 UAPI <asm/hwcap.h>: HWCAP_PMULL == (1UL << 4).
-       P1-R3-02: Require NEON_PMULL activation iff both compiled into library and hardware-present. */
-    if (WH3_TEST_COMPILED_NEON_PMULL && ((getauxval(16UL) & (1UL << 4u)) != 0UL)) {
-        if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL), "NEON_PMULL") != 0 ||
-            (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_PMULL") != 0 &&
-             strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON_SHA3") != 0)) {
-            fprintf(stderr, "ARM64 HWCAP_PMULL host failed to activate NEON_PMULL\n");
-            return 1;
-        }
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__))
+    {
+        int neon = 1;
+        int pmull = 0;
+        int sha3 = 0;
+#if defined(__APPLE__)
         {
+            int v = 0;
+            size_t sz = sizeof(v);
+            int has_hw_pmull = 0;
+            if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &v, &sz, NULL, 0) == 0) {
+                has_hw_pmull = (sz == sizeof(v) && v != 0) ? 1 : 0;
+            } else if (errno == ENOENT) {
+                v = 0; sz = sizeof(v);
+                if (sysctlbyname("hw.optional.armv8_pmull", &v, &sz, NULL, 0) == 0) {
+                    has_hw_pmull = (sz == sizeof(v) && v != 0) ? 1 : 0;
+                } else if (errno == ENOENT) {
+                    has_hw_pmull = 1;
+                }
+            }
+            pmull = (WH3_TEST_COMPILED_NEON_PMULL && has_hw_pmull) ? 1 : 0;
+            if (pmull) {
+                int has_hw_sha3 = 0;
+                v = 0; sz = sizeof(v);
+                if (sysctlbyname("hw.optional.arm.FEAT_SHA3", &v, &sz, NULL, 0) == 0) {
+                    has_hw_sha3 = (sz == sizeof(v) && v != 0) ? 1 : 0;
+                } else if (errno == ENOENT) {
+                    v = 0; sz = sizeof(v);
+                    if (sysctlbyname("hw.optional.armv8_2_sha3", &v, &sz, NULL, 0) == 0) {
+                        has_hw_sha3 = (sz == sizeof(v) && v != 0) ? 1 : 0;
+                    }
+                }
+#ifdef WH3_TEST_COMPILED_NEON_SHA3
+                sha3 = (WH3_TEST_COMPILED_NEON_SHA3 && has_hw_sha3) ? 1 : 0;
+#else
+                sha3 = (has_hw_sha3 && wirehair_v3_active_isa_name(WirehairV3Isa_NEON_SHA3) != NULL) ? 1 : 0;
+#endif
+            }
+        }
+#else
+        {
+            const unsigned long hwcap = getauxval(16UL);
+            neon = ((hwcap & (1UL << 1)) != 0UL) ? 1 : 0;
+            pmull = (neon && WH3_TEST_COMPILED_NEON_PMULL && ((hwcap & (1UL << 4)) != 0UL)) ? 1 : 0;
+#ifdef WH3_TEST_COMPILED_NEON_SHA3
+            sha3 = (pmull && WH3_TEST_COMPILED_NEON_SHA3 && ((hwcap & (1UL << 17)) != 0UL)) ? 1 : 0;
+#else
+            sha3 = (pmull && ((hwcap & (1UL << 17)) != 0UL) &&
+                    wirehair_v3_active_isa_name(WirehairV3Isa_NEON_SHA3) != NULL) ? 1 : 0;
+#endif
+        }
+#endif
+        {
+            const char* expected = sha3 ? "NEON_SHA3" : pmull ? "NEON_PMULL" : neon ? "NEON" : "Scalar";
+            const char* pmull_name = wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL);
+            if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), expected) != 0 ||
+                (wirehair_v3_active_isa_name(WirehairV3Isa_NEON) != NULL) != neon ||
+                (pmull_name != NULL) != pmull || (pmull_name && strcmp(pmull_name, "NEON_PMULL") != 0) ||
+                (wirehair_v3_active_isa_name(WirehairV3Isa_NEON_SHA3) != NULL) != sha3) {
+                fprintf(stderr, "ARM64 ISA mismatch: expected %s\n", expected);
+                return 1;
+            }
+        }
+        if (pmull) {
             WirehairV3Descriptor d_pm;
             WirehairV3PlanOptions pop_pm;
             WirehairV3EncoderOptions eop_pm;
@@ -229,12 +285,6 @@ int main(void)
             free(da_raw);
             free(ea_raw);
             free(pa_raw);
-        }
-    } else {
-        if (strcmp(wirehair_v3_active_isa_name(WirehairV3Isa_Auto), "NEON") != 0 ||
-            wirehair_v3_active_isa_name(WirehairV3Isa_NEON_PMULL) != NULL) {
-            fprintf(stderr, "ARM64 non-PMULL host failed baseline NEON / Scalar fallback check\n");
-            return 1;
         }
     }
 #endif

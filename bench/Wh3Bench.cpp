@@ -191,7 +191,12 @@ struct AlignedBuf {
 
     explicit AlignedBuf(size_t bytes) : len(bytes) {
         if (bytes > 0) {
-            raw = std::malloc(bytes + 64u);
+#if defined(__ANDROID__) || defined(__APPLE__)
+            // Works before Android API 28 and accepts arbitrary payload lengths.
+            if (posix_memalign(&raw, 64u, bytes) != 0) raw = nullptr;
+#else
+            if (bytes <= SIZE_MAX - 64u) raw = std::malloc(bytes + 64u);
+#endif
             if (!raw) {
                 std::fprintf(stderr, "OOM allocating %zu bytes\n", bytes);
                 std::abort();
@@ -228,6 +233,15 @@ inline PinPolicy effective_pin_policy(PinPolicy requested, uint32_t /*n_threads*
 }
 
 #if defined(__linux__)
+inline int set_current_affinity(const cpu_set_t& mask) noexcept {
+#if defined(__ANDROID__)
+    // Bionic exposes the Linux calling-thread API. Match pthread's error convention.
+    return sched_setaffinity(0, sizeof(mask), &mask) == 0 ? 0 : errno;
+#else
+    return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+#endif
+}
+
 inline bool read_first_cpu_id_from_sysfs(const char* path, int* out_id) noexcept {
     FILE* fp = std::fopen(path, "r");
     if (!fp) return false;
@@ -369,8 +383,8 @@ struct PersistentPool {
 
     explicit PersistentPool(uint32_t nw, PinPolicy pin_pol = PinPolicy::IntraCcdFirst)
         : n_workers(nw), policy(pin_pol) {
-        std::vector<int> pin_cpus;
 #if defined(__linux__)
+        std::vector<int> pin_cpus;
         // P2A-P1-32: Fail-closed explicit CPU affinity pinning for BOTH 1T and MT!
         CPU_ZERO(&saved_affinity);
         if (sched_getaffinity(0, sizeof(saved_affinity), &saved_affinity) != 0) {
@@ -390,9 +404,9 @@ struct PersistentPool {
             cpu_set_t self_set;
             CPU_ZERO(&self_set);
             CPU_SET(assigned_cpus[0], &self_set);
-            const int rc = pthread_setaffinity_np(pthread_self(), sizeof(self_set), &self_set);
+            const int rc = set_current_affinity(self_set);
             if (rc != 0) {
-                std::fprintf(stderr, "FATAL: pthread_setaffinity_np(caller -> CPU %d) failed (rc=%d)\n",
+                std::fprintf(stderr, "FATAL: pinning caller to CPU %d failed (rc=%d)\n",
                              assigned_cpus[0], rc);
                 std::abort();
             }
@@ -414,7 +428,7 @@ struct PersistentPool {
                     cpu_set_t wset;
                     CPU_ZERO(&wset);
                     CPU_SET(target_cpu, &wset);
-                    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(wset), &wset);
+                    const int rc = set_current_affinity(wset);
                     if (rc != 0) {
                         pin_failures.fetch_add(1u, std::memory_order_relaxed);
                     } else {
@@ -488,7 +502,7 @@ struct PersistentPool {
         }
 #if defined(__linux__)
         if (has_saved_affinity) {
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
+            (void)set_current_affinity(saved_affinity);
         }
 #endif
     }
@@ -1126,7 +1140,8 @@ bool parse_isa_arg(const char* s, WirehairV3IsaOverride* out) {
     if (std::strcmp(s, "avx2_gfni") == 0)   { *out = WirehairV3Isa_AVX2_GFNI;   return true; }
     if (std::strcmp(s, "avx512") == 0)      { *out = WirehairV3Isa_AVX512;      return true; }
     if (std::strcmp(s, "avx512_gfni") == 0) { *out = WirehairV3Isa_AVX512_GFNI; return true; }
-    if (std::strcmp(s, "neon") == 0)        { *out = WirehairV3Isa_NEON;        return true; }
+    if (std::strcmp(s, "neon") == 0 ||
+        std::strcmp(s, "neon_v80") == 0)    { *out = WirehairV3Isa_NEON;        return true; }
     if (std::strcmp(s, "neon_sha3") == 0)   { *out = WirehairV3Isa_NEON_SHA3;   return true; }
     if (std::strcmp(s, "neon_pmull") == 0)  { *out = WirehairV3Isa_NEON_PMULL;  return true; }
     return false;

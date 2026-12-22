@@ -15,9 +15,16 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+
 #include <cstring>
 #include <smmintrin.h>
 #include <wmmintrin.h>
+
+#if defined(__clang__) && (!defined(__SSSE3__) || !defined(__SSE4_1__) || !defined(__PCLMUL__))
+#define WH3_SSSE3_CLANG_ATTR_PUSHED 1
+#pragma clang attribute push(__attribute__((target("ssse3,sse4.1,pclmul"))), apply_to=function)
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -2380,3 +2387,10 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_ssse3() noexcept {
 
 }  // namespace v3
 }  // namespace wirehair
+
+#if defined(WH3_SSSE3_CLANG_ATTR_PUSHED)
+#pragma clang attribute pop
+#undef WH3_SSSE3_CLANG_ATTR_PUSHED
+#endif
+
+#endif  // x86_64

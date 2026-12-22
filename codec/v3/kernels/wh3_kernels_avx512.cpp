@@ -14,8 +14,16 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+
 #include <cstring>
 #include <immintrin.h>
+
+#if defined(__clang__) && (!defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512DQ__) || !defined(__AVX512VL__) || !defined(__AVX2__) || !defined(__POPCNT__) || !defined(__PCLMUL__))
+#define WH3_AVX512_CLANG_ATTR_PUSHED 1
+#pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,popcnt,pclmul"))), apply_to=function)
+#endif
+
 #include "wh3_direct_four_x86.hpp"
 
 #if defined(_MSC_VER)
@@ -3287,3 +3295,10 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_avx512() noexcept {
 
 }  // namespace v3
 }  // namespace wirehair
+
+#if defined(WH3_AVX512_CLANG_ATTR_PUSHED)
+#pragma clang attribute pop
+#undef WH3_AVX512_CLANG_ATTR_PUSHED
+#endif
+
+#endif  // x86_64

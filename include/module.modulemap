@@ -1,0 +1,4 @@
+module Wirehair {
+    header "wirehair/wirehair_v3.h"
+    export *
+}

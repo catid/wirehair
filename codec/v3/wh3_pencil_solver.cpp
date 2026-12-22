@@ -5855,8 +5855,8 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
 
     // Use the same store policy for grouped and single-stripe recovery.
     const bool allow_nt =
-#if defined(__linux__) && defined(__aarch64__)
-        // Cached stores are faster on Neoverse V2 with a single worker.
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // Keep single-worker NEON recovery in cache on every ARM64 platform.
         (ctx->num_workers > 1u || !isa_is_arm_neon(ctx->kt->isa_id)) &&
 #endif
         !(ctx->num_workers > 1u && ctx->block_bytes >= 32768u && ctx->k <= 4096u);

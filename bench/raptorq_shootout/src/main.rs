@@ -386,26 +386,132 @@ where
 // System Info, SIMD Probing, and Available RAM Guard
 // ============================================================================
 
-fn read_hostname() -> String {
-    read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".to_string())
+#[cfg(target_vendor = "apple")]
+fn apple_sysctl_string(name: &[u8]) -> Option<String> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const i8,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut len: usize = 0;
+    let rc0 = unsafe {
+        sysctlbyname(name.as_ptr().cast::<i8>(), ptr::null_mut(), &mut len, ptr::null(), 0)
+    };
+    if rc0 != 0 || len == 0 || len > 512 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let rc1 = unsafe {
+        sysctlbyname(
+            name.as_ptr().cast::<i8>(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            ptr::null(),
+            0,
+        )
+    };
+    if rc1 != 0 {
+        return None;
+    }
+    if let Some(nul) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(nul);
+    }
+    let s = String::from_utf8_lossy(&buf).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
-fn read_cpu_model() -> String {
-    if let Ok(text) = read_to_string("/proc/cpuinfo") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("model name") {
-                if let Some((_, val)) = rest.split_once(':') {
-                    return val.trim().replace(',', ";");
-                }
-            }
+fn read_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let t = h.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    if let Some(h) = apple_sysctl_string(b"kern.hostname\0") {
+        return h;
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    if let Ok(s) = read_to_string("/etc/hostname") {
+        let t = s.trim().to_string();
+        if !t.is_empty() {
+            return t;
         }
     }
     "unknown".to_string()
 }
 
+fn read_cpu_model() -> String {
+    if let Ok(m) = std::env::var("WH3_CPU_MODEL") {
+        let t = m.trim().replace(',', ";");
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        if let Some(s) = apple_sysctl_string(b"machdep.cpu.brand_string\0")
+            .or_else(|| apple_sysctl_string(b"hw.model\0"))
+        {
+            return s.replace(',', ";");
+        }
+        return "apple-arm64".to_string();
+    }
+    #[cfg(target_os = "android")]
+    {
+        return std::env::consts::ARCH.to_string();
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        if let Ok(text) = read_to_string("/proc/cpuinfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, val)) = rest.split_once(':') {
+                        return val.trim().replace(',', ";");
+                    }
+                }
+            }
+        }
+        "unknown".to_string()
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
+    {
+        "unknown".to_string()
+    }
+}
+
 fn read_mem_available_bytes() -> u64 {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const i8,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *const c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut mem: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            sysctlbyname(
+                b"hw.memsize\0".as_ptr().cast::<i8>(),
+                (&mut mem as *mut u64).cast::<c_void>(),
+                &mut len,
+                ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && mem > 0 {
+            return mem;
+        }
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
     if let Ok(text) = read_to_string("/proc/meminfo") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("MemAvailable:") {
