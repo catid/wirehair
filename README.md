@@ -112,6 +112,8 @@ Wirehair builds on foundational work in fountain coding, binary linear algebra, 
 - **Matrix Pencils, Krylov Algebra & Finite Fields:** F. R. Gantmacher (*The Theory of Matrices*, 1959); D. H. Wiedemann (1986); D. Coppersmith (1994); P. L. Montgomery (1987); A. Karatsuba and Yu. Ofman (1962); M. O. Rabin (1980); S. Gueron and M. E. Kounavis (2014).
 - **Unbiased Sampling & `SipHash-2-4`:** J. Bentley and R. Floyd (1987); D. Lemire (*ACM TOMACS* 2019); J.-P. Aumasson and D. J. Bernstein (*INDOCRYPT* 2012).
 
+*Note: AI research tools (including Google Gemini and OpenAI models) assisted with algorithm exploration, proof search, and benchmarking; all formal theorems are machine-checked in Lean 4 and all implementations are independently tested and verified.*
+
 ## License
 
 BSD-3-Clause — see **[LICENSE](LICENSE)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
