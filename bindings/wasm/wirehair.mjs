@@ -42,7 +42,7 @@ export const WirehairIsaOverride = Object.freeze({
 
 export const WIREHAIR_DESCRIPTOR_BYTES = 32;
 export const WIREHAIR_ARENA_ALIGNMENT  = 64;
-export const WIREHAIR_PROFILE_DEFAULT  = 0x574856334B303031n;
+export const WIREHAIR_PROFILE_DEFAULT  = 0x574856334B303032n;
 
 const utf8Decoder = new TextDecoder();
 

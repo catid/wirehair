@@ -3716,19 +3716,39 @@ bool avx512_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
     }
 
     // 4. Solve h x f binary pencil via Krylov + GFNI panels (deferring x untranspose past Y_panels when w_overlaps_x!)
-    uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
-    const bool defer_x = reidx && w_overlaps_x && (x_t_keep != nullptr) &&
+    uint8_t* x_t_keep  = ((plan->rank_r > 0u || plan->out_proj != nullptr) && plan->free_f > 0u) ? shared_stage : nullptr;
+    const bool defer_x = (plan->out_proj != nullptr || (reidx && w_overlaps_x)) && (x_t_keep != nullptr) &&
                          (plan->pencil_panels != nullptr) && (plan->pencil_panels->valid != 0u) &&
                          (plan->pencil->num_rec == 0u) && (plan->pencil->core_dim > 0u);
     uint8_t* x_out_buf = defer_x
         ? nullptr
-        : ((reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf);
+        : ((plan->out_proj == nullptr && reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf);
     if (!avx512_gfni_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                                    plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
                                                    shared_stage, x_t_keep, fuse_rhs_transpose)) {
         return false;
     }
     if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (!proj->folded && plan->rank_r > 0u && plan->free_f > 0u) {
+            avx512_gfni_panel_matvec_t<true, false>(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk);
+        }
+        if (plan->r_blk > 0u) {
+            if (plan->f_blk > 0u) {
+                avx512_gfni_panel_matvec_t<false, false>(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk);
+                avx512_gfni_panel_matvec_t<true, true>(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk);
+            } else {
+                avx512_gfni_panel_matvec_t<false, true>(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk);
+            }
+        } else if (plan->f_blk > 0u) {
+            avx512_gfni_panel_matvec_t<false, true>(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk);
+        } else {
+            std::memset(ab_buf, 0, static_cast<size_t>(proj->m_rows) * 64u);
+        }
+        std::memcpy(d_piv_base, ab_buf, static_cast<size_t>(proj->m_rows) * 64u);
+        _mm512_storeu_si512(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, _mm512_setzero_si512());
+        return true;
+    }
 
     // 5. Pivot inactive back-sub: d_piv = w ^ Y * d_free (fused exact-rank store directly into d_piv_base!)
     if (plan->rank_r > 0u) {

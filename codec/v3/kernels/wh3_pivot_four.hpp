@@ -113,7 +113,9 @@ bool solve_four_strips(const Wh3SparseStripPlanU16& plan, const uint8_t* const* 
         if (!solve(&plan, inputs, off + g * 64u, 64u, stripe, wb,
                    shared + g * bs, ab)) return false;
     }
-    if (plan.piv5_cols) pivot_four<false, 5>(plan, inputs, off, base, nullptr);
-    else pivot_four<false, 4>(plan, inputs, off, base, nullptr);
+    if (plan.out_proj == nullptr) {
+        if (plan.piv5_cols) pivot_four<false, 5>(plan, inputs, off, base, nullptr);
+        else pivot_four<false, 4>(plan, inputs, off, base, nullptr);
+    }
     return true;
 }
