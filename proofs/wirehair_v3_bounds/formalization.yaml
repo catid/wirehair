@@ -214,9 +214,9 @@ fidelity:
     root-bound properties underlying S-TAIL schedule reuse rather than defining
     an imperative schedule record. All eight production extension polynomials
     (wh3_internal.hpp:246-256 and kGf64Poly = 0x1B), the Horner / backward-shift /
-    earlier-column Krylov recurrence (wh3_pencil_solver.cpp:4181-4212), and the
+    earlier-column Krylov recurrence (wh3_pencil_solver.cpp:4188-4218), and the
     peeled + pivot heavy RHS decomposition Z = z_peel + (A_piv + theta_t B_piv) w
-    (wh3_pencil_solver.cpp:4443-4485) correspond by inspection to the C++20
+    (wh3_pencil_solver.cpp:4450-4493) correspond by inspection to the C++20
     implementation.
 
 review:
@@ -275,7 +275,7 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Proves monicity and degree L + 1 of companionPolyF2 L c, det(C + X I_{L+1}) = p(X) in F_2[X], and det(C + theta I_{L+1}) = aeval theta p over any ZMod 2-algebra R."
-    - source: "Pillar II (Ch. 3 Theorem 3.2(2) & wh3_pencil_solver.cpp:4188-4210): Algebraic 1-Multiply Horner + Backward-Shift Companion Solver"
+    - source: "Pillar II (Ch. 3 Theorem 3.2(2) & wh3_pencil_solver.cpp:4195-4217): Algebraic 1-Multiply Horner + Backward-Shift Companion Solver"
       lean: "WirehairV3Bounds.companion_horner_one_mul_solve_iff"
       module: "Challenge"
       status: "proved"
@@ -290,7 +290,7 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "For a supplied c-chain upper companion matrix U of dimension m_c = sum_i (d_i + 1), proves c <= m_c, 2 * sum d_i + 2 * c = 2 * m_c, 1 <= deg p_i <= m_c, det(U + theta I) = prod_i p_i(theta), and det(T + theta I) = prod_i p_i(theta) for any binary core T given to be GL_{m_c}(F_2)-similar to U."
-    - source: "Pillar II (Ch. 3 §3.5 & wh3_pencil_solver.cpp:4181-4212): Multi-Chain Reverse Back-Substitution with earlier Column Coupling"
+    - source: "Pillar II (Ch. 3 §3.5 & wh3_pencil_solver.cpp:4188-4218): Multi-Chain Reverse Back-Substitution with earlier Column Coupling"
       lean: "WirehairV3Bounds.multi_chain_reverse_backsubstitution_equivalence"
       module: "Challenge"
       status: "proved"
@@ -315,7 +315,7 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "For f <= h <= 48 and every tail width t in {7, 9..14}, proves tail-lane column-rank equivalence to main-lane GF(2^64) column rank, unconditional invertibility and Fermat 2^(8t) - 2 inverse of every monic degree-<= h companion polynomial, |F_2[X]/(g_{8t})| = 2^(8t), and <= f <= h singular evaluations for any square f x f pencil with det(A_sq + X B_sq) != 0."
-    - source: "Pillar III (Ch. 2 §2.5 & wh3_pencil_solver.cpp:4443-4485): Two-Stage Binary Schur-Complement Elimination, Rectangular Uniqueness & Square Recovery"
+    - source: "Pillar III (Ch. 2 §2.5 & wh3_pencil_solver.cpp:4450-4493): Two-Stage Binary Schur-Complement Elimination, Rectangular Uniqueness & Square Recovery"
       lean: "WirehairV3Bounds.two_stage_schur_pencil_unique_recovery_iff"
       module: "Challenge"
       status: "proved"

@@ -200,6 +200,20 @@ elseif(MSVC AND WIREHAIR_ARM64)
 int main(){ poly64x2_t a=vdupq_n_p64(3); poly128_t r=vmull_p64(vgetq_lane_p64(a,0),vgetq_lane_p64(a,1)); poly128_t h=vmull_high_p64(a,a); return (int)vgetq_lane_u64(veorq_u64(vreinterpretq_u64_p128(r),vreinterpretq_u64_p128(h)),0); }
 "
         _wh3_msvc_arm64_pmull_ok)
+    if(_wh3_msvc_arm64_pmull_ok AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set(_wh3_saved_req_opts "${CMAKE_REQUIRED_FLAGS}")
+        set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts} /clang:-march=armv8.2-a+crypto+sha3")
+        check_cxx_source_compiles(
+            "#include <arm_neon.h>
+int main(){ poly64x2_t p=vdupq_n_p64(1); uint8x16_t a=vreinterpretq_u8_p128(vmull_high_p64(p,p)); return vgetq_lane_u8(veor3q_u8(a,a,a),0); }
+"
+            _wh3_msvc_clangcl_arm64_sha3_ok)
+        set(CMAKE_REQUIRED_FLAGS "${_wh3_saved_req_opts}")
+        if(_wh3_msvc_clangcl_arm64_sha3_ok)
+            set(_wh3_sha3_flags "/clang:-march=armv8.2-a+crypto+sha3")
+            set(_wh3_arm64_sha3_ok ON)
+        endif()
+    endif()
 endif()
 
 function(wirehair_v3_configure_object target export_def pic_flag)

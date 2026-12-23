@@ -186,7 +186,7 @@ matrix $U_p \in \mathbb{F}_2^{r \times f}$ ($D_{\mathrm{piv}} = w + U_p D_{\math
 binary pencil $([A_{\mathrm{piv}} \mid A_{\mathrm{free}}] + \theta_t [B_{\mathrm{piv}} \mid
 B_{\mathrm{free}}])$ ($f \le h \le 48$), and peeled-symbol heavy-row RHS contribution
 $z_{\mathrm{peel}} \in L_t^h$ (`docs/math/02-peeling-m4ri-and-panels.md:96-97`,
-`codec/v3/wh3_pencil_solver.cpp:4443-4485`):
+`codec/v3/wh3_pencil_solver.cpp:4450-4493`):
 1. Eliminating $D_{\mathrm{piv}}$ reduces $(A_{\mathrm{piv}} + \theta_t B_{\mathrm{piv}})
    D_{\mathrm{piv}} + (A_{\mathrm{free}} + \theta_t B_{\mathrm{free}}) D_{\mathrm{free}} =
    z_{\mathrm{peel}}$ identically to $(A_f + \theta_t B_f) D_{\mathrm{free}} = z_{\mathrm{peel}} +

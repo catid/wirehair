@@ -64,7 +64,7 @@ noncomputable def companionPolyF2 (L : ℕ) (c : Fin (L + 1) → ZMod 2) :
   Polynomial.X ^ (L + 1) + ∑ j : Fin (L + 1), Polynomial.C (c j) * Polynomial.X ^ j.1
 
 /-- Wirehair V3's $L$-shift Horner fold $t_0 = \sum_{j=0}^{L} \theta^j y_j$
-(`codec/v3/wh3_pencil_solver.cpp:4188-4191`). -/
+(`codec/v3/wh3_pencil_solver.cpp:4195-4198`). -/
 def krylovHornerFold {R : Type*} [CommRing R] (θ : R) :
     ∀ {n : ℕ}, (Fin (n + 1) → R) → R
   | 0, y => y 0
@@ -72,7 +72,7 @@ def krylovHornerFold {R : Type*} [CommRing R] (θ : R) :
 
 /-- Wirehair V3's $L$-shift backward companion recurrence
 $x_L = x_{\mathrm{top}}$, $x_j = \theta x_{j+1} + c_{j+1} x_{\mathrm{top}} + y_{j+1}$
-(`codec/v3/wh3_pencil_solver.cpp:4201-4210`). -/
+(`codec/v3/wh3_pencil_solver.cpp:4208-4217`). -/
 def krylovBackwardSolve {R : Type*} [CommRing R] [Algebra (ZMod 2) R] (θ : R) :
     ∀ {n : ℕ}, (Fin (n + 1) → ZMod 2) → (Fin (n + 1) → R) → R → (Fin (n + 1) → R)
   | 0, _, _, xTop => fun _ => xTop

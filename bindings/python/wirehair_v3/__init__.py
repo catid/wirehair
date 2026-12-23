@@ -1009,10 +1009,12 @@ class Encoder(_NonCopyableNativeMixin):
         """Emit systematic or repair `packet_id` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         _check_owner_pid(self._owner_pid, "Encoder")
         pid = _check_u32(packet_id)
-        ptr, cap, _keep = _as_writable_buffer(out_buf)
-        written = ctypes.c_uint32(0)
-        raw_ptr = self._enter_shared()
+        _keep: object = None
+        raw_ptr = 0
         try:
+            ptr, cap, _keep = _as_writable_buffer(out_buf)
+            written = ctypes.c_uint32(0)
+            raw_ptr = self._enter_shared()
             _check(
                 _LIB.wirehair_v3_encoder_emit_packet(
                     raw_ptr,
@@ -1022,9 +1024,11 @@ class Encoder(_NonCopyableNativeMixin):
                     ctypes.byref(written),
                 )
             )
+            return int(written.value)
         finally:
-            self._exit_shared()
-        return int(written.value)
+            if raw_ptr:
+                self._exit_shared()
+            _keep = None
 
     def emit_packet(self, packet_id: int) -> bytes:
         _check_owner_pid(self._owner_pid, "Encoder")
@@ -1044,10 +1048,12 @@ class Encoder(_NonCopyableNativeMixin):
         """Emit repair packet `repair_id >= K` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         _check_owner_pid(self._owner_pid, "Encoder")
         rid = _check_u32(repair_id)
-        ptr, cap, _keep = _as_writable_buffer(out_buf)
-        written = ctypes.c_uint32(0)
-        raw_ptr = self._enter_shared()
+        _keep: object = None
+        raw_ptr = 0
         try:
+            ptr, cap, _keep = _as_writable_buffer(out_buf)
+            written = ctypes.c_uint32(0)
+            raw_ptr = self._enter_shared()
             _check(
                 _LIB.wirehair_v3_encoder_emit_repair(
                     raw_ptr,
@@ -1057,9 +1063,11 @@ class Encoder(_NonCopyableNativeMixin):
                     ctypes.byref(written),
                 )
             )
+            return int(written.value)
         finally:
-            self._exit_shared()
-        return int(written.value)
+            if raw_ptr:
+                self._exit_shared()
+            _keep = None
 
     def emit_repair(self, repair_id: int) -> bytes:
         _check_owner_pid(self._owner_pid, "Encoder")
@@ -1071,6 +1079,8 @@ class Encoder(_NonCopyableNativeMixin):
         return bytes(buf[:n])
 
     def _emit_strided(self, first, ids, count, out_buf, stride_bytes):
+        keep: object = None
+        keep_ids: object = None
         raw = self._enter_shared()
         try:
             stride = _check_nonbool_int(stride_bytes) or self._desc.block_bytes
@@ -1090,6 +1100,8 @@ class Encoder(_NonCopyableNativeMixin):
                 _check(_LIB.wirehair_v3_encoder_emit_repairs(raw, ptr, count, dst, stride))
         finally:
             self._exit_shared()
+            keep = None
+            keep_ids = None
 
     def emit_range_into(self, first_repair_id: int, count: int, out_buf, stride_bytes: int = 0) -> None:
         """Write consecutive repairs. Zero stride packs the blocks."""
@@ -1687,7 +1699,8 @@ class Decoder(_NonCopyableNativeMixin):
             _check(_LIB.wirehair_v3_decoder_message_view(raw, ctypes.byref(ptr), ctypes.byref(size)))
             backing = (ctypes.c_ubyte * size.value).from_address(ptr.value)
             view = memoryview(backing).cast("B").toreadonly()
-            weakref.finalize(backing, self._release_lease_only)
+            fin = weakref.finalize(backing, self._release_lease_only)
+            fin.atexit = False
             leased = True
             return view
         finally:
@@ -1696,10 +1709,12 @@ class Decoder(_NonCopyableNativeMixin):
     def recover_into(self, out_buf: bytearray | memoryview) -> int:
         """Recover full decoded message into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         _check_owner_pid(self._owner_pid, "Decoder")
-        ptr, cap, _keep = _as_writable_buffer(out_buf)
-        written = ctypes.c_uint64(0)
-        raw_ptr = self._enter_exclusive()
+        _keep: object = None
+        raw_ptr = 0
         try:
+            ptr, cap, _keep = _as_writable_buffer(out_buf)
+            written = ctypes.c_uint64(0)
+            raw_ptr = self._enter_exclusive()
             _check(
                 _LIB.wirehair_v3_decoder_recover(
                     raw_ptr,
@@ -1708,9 +1723,11 @@ class Decoder(_NonCopyableNativeMixin):
                     ctypes.byref(written),
                 )
             )
+            return int(written.value)
         finally:
-            self._exit_exclusive()
-        return int(written.value)
+            if raw_ptr:
+                self._exit_exclusive()
+            _keep = None
 
     def recover(self) -> bytes:
         _check_owner_pid(self._owner_pid, "Decoder")
@@ -1745,10 +1762,12 @@ class Decoder(_NonCopyableNativeMixin):
         """Recover a single systematic block `block_id < K` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
         _check_owner_pid(self._owner_pid, "Decoder")
         bid = _check_u32(block_id)
-        ptr, cap, _keep = _as_writable_buffer(out_buf)
-        written = ctypes.c_uint32(0)
-        raw_ptr = self._enter_exclusive()
+        _keep: object = None
+        raw_ptr = 0
         try:
+            ptr, cap, _keep = _as_writable_buffer(out_buf)
+            written = ctypes.c_uint32(0)
+            raw_ptr = self._enter_exclusive()
             _check(
                 _LIB.wirehair_v3_decoder_recover_block(
                     raw_ptr,
@@ -1758,9 +1777,11 @@ class Decoder(_NonCopyableNativeMixin):
                     ctypes.byref(written),
                 )
             )
+            return int(written.value)
         finally:
-            self._exit_exclusive()
-        return int(written.value)
+            if raw_ptr:
+                self._exit_exclusive()
+            _keep = None
 
     def recover_block(self, block_id: int) -> bytes:
         _check_owner_pid(self._owner_pid, "Decoder")

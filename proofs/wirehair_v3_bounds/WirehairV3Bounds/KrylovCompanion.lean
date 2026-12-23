@@ -1074,7 +1074,7 @@ When every chain polynomial $p_i(\theta)$ has an inverse $p_{\mathrm{inv}, i} \i
 ($p_i(\theta) p_{\mathrm{inv}, i} = 1$), the coupled multi-chain system
 $(\mathrm{upperCompanionChainMatrix}(d, \mathrm{coeff}, \mathrm{earlier}) + \theta I) x = y$
 has a **unique** global solution $x$ over $R$, characterized by the exact reverse-chain 1-multiply
-schedule of `codec/v3/wh3_pencil_solver.cpp:4170-4212`: for every chain $i_1$, adding the solved
+schedule of `codec/v3/wh3_pencil_solver.cpp:4177-4218`: for every chain $i_1$, adding the solved
 final-column contributions `earlier i₁ i₂ j₁ * x ⟨i₂, last⟩` ($i_1 < i_2$) to $y_{i_1}$ and
 executing one Horner-fold + 1 scalar product by $p_{\mathrm{inv}, i_1}$ + one backward shift pass. -/
 theorem multi_chain_reverse_backsubstitution_equivalence

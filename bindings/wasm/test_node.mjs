@@ -142,7 +142,13 @@ async function main() {
         { k: 1024, blockBytes: 1408, messageBytes: 1024 * 1408, lossPct: 99, seed: 101, usePlan: false },
         { k: 4096, blockBytes: 1408, messageBytes: 4096 * 1408, lossPct: 2,  seed: 127, usePlan: false },
         { k: 4096, blockBytes: 1408, messageBytes: 4096 * 1408, lossPct: 50, seed: 131, usePlan: false },
+        { k: 64,   blockBytes: 1200, messageBytes: 64 * 1200,   lossPct: 50, seed: 39,  usePlan: true  },
+        { k: 256,  blockBytes: 1400, messageBytes: 255 * 1400 + 73, lossPct: 50, seed: 73, usePlan: false },
+        { k: 2048, blockBytes: 72,   messageBytes: 2048 * 72,   lossPct: 25, seed: 109, usePlan: true  },
+        { k: 2048, blockBytes: 1200, messageBytes: 2048 * 1200, lossPct: 25, seed: 113, usePlan: false },
+        { k: 2048, blockBytes: 1400, messageBytes: 2048 * 1400, lossPct: 50, seed: 119, usePlan: true  },
         { k: 58369, blockBytes: 64,   messageBytes: 58369 * 64,  lossPct: 10, seed: 157, usePlan: false },
+        { k: 58369, blockBytes: 72,   messageBytes: 58369 * 72,  lossPct: 5,  seed: 163, usePlan: false },
     ];
 
     for (const tc of parityCases) {
@@ -467,11 +473,219 @@ async function main() {
         assert.throws(() => dec.recoverBlockCopy(0), /destroyed/);
     }
 
+    function testShortStripAllRemaindersParity() {
+        // WIREHAIR-R2-001: Exercise all 7 short-strip remainders {8,16,24,32,40,48,56}
+        // (both pure 8B-multiple and combined short-strip + S-TAIL) across Direct-W (K=16),
+        // Pc16 deg-6 piv5_cols (K=128), and Pc16 deg-5 piv4_tape (K=1025).
+        for (const k of [16, 128, 1025]) {
+            for (const rem of [8, 16, 24, 32, 40, 48, 56]) {
+                for (const tailExtra of [0, 9]) {
+                    const blockBytes = 64 + rem + tailExtra;
+                    const msgBytes = k * blockBytes - (tailExtra ? 3 : 0);
+                    const seed = (k * 31 + rem * 7 + tailExtra) >>> 0;
+                    const msg = new Uint8Array(msgBytes);
+                    fillDeterministic(msg, 0x77000000 ^ seed);
+
+                    const usePlan = ((rem >> 3) & 1) === 1;
+                    const pSimd = usePlan ? whSimd.createPlan({ blockCount: k, seed }) : null;
+                    const pScal = usePlan ? whScalar.createPlan({ blockCount: k, seed }) : null;
+                    const eSimd = whSimd.createEncoder({ message: msg, blockBytes, seed, plan: pSimd, maxBatchPackets: 8 });
+                    const eScal = whScalar.createEncoder({ message: msg, blockBytes, seed, plan: pScal, maxBatchPackets: 8 });
+
+                    const repSimd = eSimd.emitRangeView(k, 8).slice();
+                    const repScal = eScal.emitRangeView(k, 8).slice();
+                    assert.ok(
+                        arraysEqual(repSimd, repScal),
+                        `WIREHAIR-R2-001: short-strip encode mismatch at K=${k}, S=${blockBytes} (rem=${rem}, tail=${tailExtra})`
+                    );
+
+                    const decSimd = whSimd.createDecoder({ messageBytes: msgBytes, blockBytes, seed });
+                    const sched = makeLossSchedule(k, 16, 50, seed ^ 0x55AA);
+                    let solved = false;
+                    for (const pid of sched) {
+                        const pkt = eSimd.emitPacketView(pid);
+                        const rc = decSimd.pushPacket(pid, pkt);
+                        if (rc === WirehairResult.Success) {
+                            solved = true;
+                            break;
+                        }
+                        assert.equal(rc, WirehairResult.NeedMore);
+                    }
+                    assert.ok(solved, `WIREHAIR-R2-001: decode did not converge at K=${k}, S=${blockBytes}`);
+                    assert.ok(
+                        arraysEqual(decSimd.messageView(), msg),
+                        `WIREHAIR-R2-001: short-strip decode corruption at K=${k}, S=${blockBytes}`
+                    );
+
+                    decSimd.destroy();
+                    eSimd.destroy();
+                    eScal.destroy();
+                    if (pSimd) pSimd.destroy();
+                    if (pScal) pScal.destroy();
+                }
+            }
+        }
+    }
+
+    function testPlanRefcountAndCrossInstanceGuard() {
+        // WIREHAIR-R2-004: Destroying a WirehairEncoderPlan while Pc16 encoders still borrow it
+        // must immediately block new encoders while keeping the native plan arena alive until
+        // the last attached encoder is destroyed. Also reject cross-instance plans.
+        const k = 128;
+        const s = 1200;
+        const seed = 313;
+        const msgA = new Uint8Array(k * s);
+        const msgB = new Uint8Array(k * s);
+        fillDeterministic(msgA, 0x11112222);
+        fillDeterministic(msgB, 0x33334444);
+
+        const foreignPlan = whScalar.createPlan({ blockCount: k, seed });
+        assert.throws(
+            () => whSimd.createEncoder({ message: msgA, blockBytes: s, seed, plan: foreignPlan }),
+            TypeError
+        );
+
+        const plan = whSimd.createPlan({ blockCount: k, seed });
+        const refEncA = whScalar.createEncoder({ message: msgA, blockBytes: s, seed, plan: foreignPlan });
+        const refEncB = whScalar.createEncoder({ message: msgB, blockBytes: s, seed, plan: foreignPlan });
+
+        const encA = whSimd.createEncoder({ message: msgA, blockBytes: s, seed, plan, maxBatchPackets: 8 });
+        const encB = whSimd.createEncoder({ message: msgB, blockBytes: s, seed, plan, maxBatchPackets: 8 });
+
+        // Destroy plan BEFORE using or destroying encA / encB!
+        plan.destroy();
+        assert.equal(plan.handle, 0);
+        assert.throws(() => whSimd.createEncoder({ message: msgA, blockBytes: s, seed, plan }), TypeError);
+
+        // Churn & poison WASM heap so any prematurely freed plan arena would be overwritten with 0xFE
+        const churn = [];
+        for (let i = 0; i < 64; i++) {
+            const b = whSimd.allocAligned(16384, 64);
+            b.view().fill(0xFE);
+            churn.push(b);
+        }
+
+        assert.ok(
+            arraysEqual(encA.emitRangeView(k, 8).slice(), refEncA.emitRangeView(k, 8).slice()),
+            'WIREHAIR-R2-004: encA repair corrupted after plan.destroy() + heap poison'
+        );
+        encA.destroy();
+        encA.destroy(); // idempotent: must NOT double-decrement plan refcount!
+
+        for (let i = 0; i < 32; i++) {
+            const b = whSimd.allocAligned(16384, 64);
+            b.view().fill(0xEF);
+            churn.push(b);
+        }
+
+        assert.ok(
+            arraysEqual(encB.emitRangeView(k, 8).slice(), refEncB.emitRangeView(k, 8).slice()),
+            'WIREHAIR-R2-004: encB repair corrupted after encA.destroy() + heap poison'
+        );
+        encB.destroy();
+        for (const b of churn) b.free();
+
+        refEncA.destroy();
+        refEncB.destroy();
+        foreignPlan.destroy();
+    }
+
+    function testWasmBackedMessageDetachOnMemoryGrow() {
+        // WIREHAIR-R2-005: Passing `decoder.messageView()` (or any Uint8Array backed by
+        // `wh.memory.buffer`) to `createEncoder` must survive `memory.grow` triggered by
+        // internal `_desc`, `_arena`, or `_outBuf` allocations.
+        const k = 64;
+        const s = 1200;
+        const seed = 419;
+        const orig = new Uint8Array(k * s);
+        fillDeterministic(orig, 0xCAFE1234);
+
+        const srcEnc = whSimd.createEncoder({ message: orig, blockBytes: s, seed });
+        const dec = whSimd.createDecoder({ messageBytes: orig.byteLength, blockBytes: s, seed });
+        const sched = makeLossSchedule(k, 16, 50, seed);
+        for (const pid of sched) {
+            if (dec.pushPacket(pid, srcEnc.emitPacketView(pid)) === WirehairResult.Success) break;
+        }
+        srcEnc.destroy();
+
+        // Fill slack near current linear-memory ceiling so `_arena` allocation itself triggers `memory.grow`!
+        const memBefore = whSimd.memory.buffer.byteLength;
+        const pressure = whSimd.allocAligned(memBefore, 64);
+        pressure.view().fill(0x33);
+        const memAfterPressure = whSimd.memory.buffer.byteLength;
+
+        const liveView = dec.messageView();
+        assert.equal(liveView.buffer, whSimd.memory.buffer);
+
+        // Request enough batch capacity + arena to deterministically grow linear memory inside WirehairEncoder constructor
+        const forceGrowBatch = Math.ceil((memAfterPressure + (2 << 20)) / s);
+        const relayEnc = whSimd.createEncoder({
+            message: liveView,
+            blockBytes: s,
+            seed: 521,
+            maxBatchPackets: forceGrowBatch,
+        });
+        assert.ok(
+            whSimd.memory.buffer.byteLength > memAfterPressure,
+            'Expected WASM linear memory to grow during WirehairEncoder construction'
+        );
+        assert.equal(liveView.byteLength, 0, 'Pre-grow messageView ArrayBuffer should now be detached');
+
+        // Also verify passing an ALREADY-detached Uint8Array is rejected cleanly with TypeError
+        assert.throws(
+            () => whSimd.createEncoder({ message: liveView, blockBytes: s, seed: 521 }),
+            (err) => err instanceof TypeError || err.code === WirehairResult.InvalidSize
+        );
+
+        const relayDec = whScalar.createDecoder({ messageBytes: orig.byteLength, blockBytes: s, seed: 521 });
+        const relaySched = makeLossSchedule(k, 16, 99, 521);
+        let recovered = false;
+        for (const pid of relaySched) {
+            if (relayDec.pushPacket(pid, relayEnc.emitPacketView(pid).slice()) === WirehairResult.Success) {
+                recovered = true;
+                break;
+            }
+        }
+        assert.ok(recovered, 'WIREHAIR-R2-005: relay decode did not converge');
+        assert.ok(arraysEqual(relayDec.messageView(), orig), 'WIREHAIR-R2-005: relay message mismatch after memory.grow');
+
+        relayDec.destroy();
+        relayEnc.destroy();
+        pressure.free();
+        dec.destroy();
+
+        // WIREHAIR-R2-2: Reject OOB messagePtr/messageBytes and missing message without WASM heap leaks or OOB traps
+        assert.throws(() => whSimd.createEncoder({ messageBytes: 4096, blockBytes: 1024 }), TypeError);
+        assert.throws(
+            () => whSimd.createEncoder({ message: new Uint8Array(64), messagePtr: 64, messageBytes: 64, blockBytes: 64 }),
+            TypeError
+        );
+        assert.throws(
+            () => whSimd.createEncoder({
+                messagePtr: whSimd.memory.buffer.byteLength - 16,
+                messageBytes: 4096,
+                blockBytes: 1024,
+            }),
+            RangeError
+        );
+        assert.throws(
+            () => whSimd.createEncoder({ messagePtr: 64, messageBytes: 0, blockBytes: 64 }),
+            RangeError
+        );
+    }
+
+    // Astra-R2: On 32-bit wasm32, wirehair_v3_external_output_bytes returns 0 when K*S overflows 32-bit size_t (4 GiB)
+    assert.equal(whSimd.exports.wirehair_v3_external_output_bytes(0x100000000n, 65536), 0n);
+    assert.equal(whScalar.exports.wirehair_v3_external_output_bytes(0x100000000n, 65536), 0n);
+
     testHeaderAndDtsParity();
     testHostilePacketAndDescriptorLengths();
     testHostileAllocAlignedAndU32Bounds();
     testPostDestroyAndReservationLifecycle();
-    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle & header/.d.ts parity suite (TA-W01/02/03/13) verified.');
+    testShortStripAllRemaindersParity();
+    testPlanRefcountAndCrossInstanceGuard();
+    testWasmBackedMessageDetachOnMemoryGrow();
+    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle, short-strip & memory.grow suite (TA-W01..13 + R2-001/004/005) verified.');
 
     // 3. Node V8 SIMD128 vs Scalar Throughput / Latency Speedup Benchmark
     const benchConfigs = [

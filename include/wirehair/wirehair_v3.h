@@ -455,7 +455,9 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_abort_slot(
    on mismatch). Once decoded, systematic packets are compared with the
    message and repairs are checked against the decoded equations. A mismatch
    in either case returns WirehairV3_DuplicateConflict, even for a new repair
-   ID. The decoded message remains valid. push_packet uses the same checks. */
+   ID (or WirehairV3_BadSeed if all-systematic decode bypassed precode
+   compilation on an uncertified singular seed). The decoded message remains
+   valid. push_packet uses the same checks. */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_decoder_commit_slot(
     WirehairV3Decoder* decoder,
     uint32_t slot,
