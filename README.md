@@ -101,7 +101,7 @@ For caller-owned zero-allocation C99 arenas (`<wirehair/wirehair_v3.h>`), reusab
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and freestanding **[WebAssembly `SIMD128`](bindings/wasm/)** (`ESM`/TypeScript) packages, plus SwiftPM (`Package.swift`), Android/iOS build scripts, CMake (`wirehair::wirehair`), and `pkg-config`.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — x86-64, ARM64 (`Apple M5 Max` & `Neoverse-V2`), multi-core scaling, memory footprints, and RFC 6330 RaptorQ shootout tables.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/wirehair_v3_bounds/README.md)** — 5-minute overview, full [`docs/math/`](docs/math/01-fountain-model-and-precode.md) derivations, and `18` machine-checked Lean 4 theorems.
-- **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and storage erasure-coding paper.
+- **[Whitepaper / Defensive Prior Art](docs/papers/01_block_tower_storage_fec.pdf)** ([TDCommons #14269](https://www.tdcommons.org/dpubs_series/14269), [Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and storage erasure-coding technical whitepaper and defensive publication.
 
 ## Credits & Prior Art
 
