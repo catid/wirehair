@@ -185,7 +185,7 @@ typedef void (*WirehairV3ParallelForFn)(
      `const WirehairV3EncoderPlan*`, and `task_fn` callbacks MUST NOT re-enter any
      Wirehair V3 API on the active encoder/decoder handle.
    - Release stack budgets apply to individual codec frames. Worker frames
-     use < 12 KiB and the caller's phase-4 dispatch frame uses < 2 KiB.
+     use < 12 KiB and the caller's decoder strip-dispatch frame uses < 2 KiB.
      Allow additional stack for nested calls and the executor itself.
    - Multi-CCD guidance: for `K >= 16,384`, striding workers across distinct CCD/L3
      slices avoids single-CCD L3 thrash on strip-local working sets. */

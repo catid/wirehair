@@ -21,10 +21,14 @@ fi
 if [[ -z "${WASI_SYSROOT:-}" ]]; then
     if [[ -n "${WASI_SDK_PATH:-}" && -d "${WASI_SDK_PATH}/share/wasi-sysroot" ]]; then
         WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
-    elif [[ -d "/home/catid/wasm_simd128/carbon_tools/wasi-sysroot" ]]; then
-        WASI_SYSROOT="/home/catid/wasm_simd128/carbon_tools/wasi-sysroot"
+    elif [[ -n "${WASI_SDK_PREFIX:-}" && -d "${WASI_SDK_PREFIX}/share/wasi-sysroot" ]]; then
+        WASI_SYSROOT="${WASI_SDK_PREFIX}/share/wasi-sysroot"
+    elif [[ -d "/opt/wasi-sdk/share/wasi-sysroot" ]]; then
+        WASI_SYSROOT="/opt/wasi-sdk/share/wasi-sysroot"
     elif [[ -d "/usr/share/wasi-sysroot" ]]; then
         WASI_SYSROOT="/usr/share/wasi-sysroot"
+    elif [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/wasi-sysroot" ]]; then
+        WASI_SYSROOT="${HOME}/wasm_simd128/carbon_tools/wasi-sysroot"
     else
         echo "ERROR: WASI_SYSROOT not found" >&2
         exit 1
@@ -46,14 +50,14 @@ fi
 RES_FLAG=()
 if [[ -n "${WASI_CLANG_RESOURCE_DIR:-}" && -d "${WASI_CLANG_RESOURCE_DIR}" ]]; then
     RES_FLAG=("-resource-dir=${WASI_CLANG_RESOURCE_DIR}")
-elif [[ -d "/home/catid/wasm_simd128/carbon_tools/clang-resource" ]]; then
-    RES_FLAG=("-resource-dir=/home/catid/wasm_simd128/carbon_tools/clang-resource")
+elif [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/clang-resource" ]]; then
+    RES_FLAG=("-resource-dir=${HOME}/wasm_simd128/carbon_tools/clang-resource")
 fi
 
 # Freestanding WASI preview1 stubs so libc malloc/free/abort pull in zero host imports
 STUBS_C="${OUT_DIR}/_wasi_freestanding_stubs.c"
-if [[ -f "/home/catid/wasm_simd128/carbon_tools/wasi_freestanding_stubs.c" ]]; then
-    cp -f "/home/catid/wasm_simd128/carbon_tools/wasi_freestanding_stubs.c" "${STUBS_C}"
+if [[ -n "${HOME:-}" && -f "${HOME}/wasm_simd128/carbon_tools/wasi_freestanding_stubs.c" ]]; then
+    cp -f "${HOME}/wasm_simd128/carbon_tools/wasi_freestanding_stubs.c" "${STUBS_C}"
 else
     cat > "${STUBS_C}" << 'EOF'
 #include <stdint.h>

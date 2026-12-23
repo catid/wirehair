@@ -11,10 +11,15 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
+import * as whEsm from './wirehair.mjs';
 import {
     loadWirehairModule,
     WirehairResult,
+    WirehairRegime,
     WirehairIsaOverride,
+    WirehairEncoderPlan,
+    WirehairEncoder,
+    WirehairDecoder,
     WIREHAIR_DESCRIPTOR_BYTES,
 } from './wirehair.mjs';
 
@@ -257,6 +262,216 @@ async function main() {
         if (planScal) planScal.destroy();
     }
     console.log(`[Wirehair WASM] PASS: ${parityCases.length}/${parityCases.length} bit-exact SIMD128 == Scalar parity suites verified.`);
+
+    // 2b. Systematic Hostile WASM Contract, Lifecycle & C-Header/.d.ts Parity Suite (TA-W01, TA-W02, TA-W03, TA-W13)
+    function testHeaderAndDtsParity() {
+        const hdrPath = path.join(__dirname, '..', '..', 'include', 'wirehair', 'wirehair_v3.h');
+        const dtsPath = path.join(__dirname, 'wirehair.d.ts');
+        const hdr = fs.readFileSync(hdrPath, 'utf8');
+        const dts = fs.readFileSync(dtsPath, 'utf8');
+
+        const parseCEnum = (prefix) => {
+            const out = new Map();
+            const re = new RegExp(`\\b${prefix}([A-Za-z0-9_]+)\\s*=\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+            let m;
+            while ((m = re.exec(hdr)) !== null) {
+                if (m[1] === 'Padding') continue;
+                out.set(m[1], Number(m[2]));
+            }
+            return out;
+        };
+
+        const cResults = parseCEnum('WirehairV3_');
+        assert.equal(cResults.size, Object.keys(WirehairResult).length, 'WirehairResult count drift vs wirehair_v3.h');
+        for (const [name, code] of cResults) {
+            assert.equal(WirehairResult[name], code, `WirehairResult.${name} mismatch vs wirehair_v3.h`);
+            assert.equal(whSimd.resultString(code), `WirehairV3_${name}`, `resultString(${code}) mismatch`);
+        }
+
+        const cRegimes = parseCEnum('WirehairV3Regime_');
+        assert.equal(cRegimes.size, Object.keys(WirehairRegime).length, 'WirehairRegime count drift vs wirehair_v3.h');
+        for (const [name, code] of cRegimes) {
+            assert.equal(WirehairRegime[name], code, `WirehairRegime.${name} mismatch vs wirehair_v3.h`);
+        }
+
+        const cIsas = parseCEnum('WirehairV3Isa_');
+        assert.equal(cIsas.size, Object.keys(WirehairIsaOverride).length, 'WirehairIsaOverride count drift vs wirehair_v3.h');
+        for (const [name, code] of cIsas) {
+            assert.equal(WirehairIsaOverride[name], code, `WirehairIsaOverride.${name} mismatch vs wirehair_v3.h`);
+        }
+
+        // TA-W03: Every `export declare const|class|function` in wirehair.d.ts MUST exist on wirehair.mjs at runtime!
+        const dtsValueExports = [...dts.matchAll(/^export\s+declare\s+(?:const|class|function)\s+([A-Za-z0-9_]+)/gm)].map((m) => m[1]);
+        assert.ok(dtsValueExports.length >= 10, 'Failed to parse value exports from wirehair.d.ts');
+        for (const sym of dtsValueExports) {
+            assert.ok(sym in whEsm && whEsm[sym] !== undefined, `wirehair.d.ts declares runtime export '${sym}' missing from wirehair.mjs`);
+        }
+    }
+
+    function testHostilePacketAndDescriptorLengths() {
+        const msgBytes = 15 * 64 + 19; // K = 16, finalBlockBytes = 19
+        const msg = new Uint8Array(msgBytes);
+        fillDeterministic(msg, 0xCAFE1234);
+        const enc = new WirehairEncoder(whSimd, { message: msg, blockBytes: 64, seed: 5 });
+        const dec = new WirehairDecoder(whSimd, { messageBytes: msgBytes, blockBytes: 64, seed: 5 });
+        assert.ok(enc instanceof WirehairEncoder && enc instanceof whSimd.WirehairEncoder);
+        assert.ok(dec instanceof WirehairDecoder && dec instanceof whSimd.WirehairDecoder);
+
+        // TA-W01: Oversized and undersized external Uint8Array inputs MUST NEVER overflow `_pktStage`!
+        const canary = whSimd.allocAligned(256, 64);
+        canary.view().fill(0x5A);
+        for (const badLen of [0, 1, 18, 20, 63, 65, 128, 65536]) {
+            const pkt = new Uint8Array(badLen);
+            pkt.fill(0xEE);
+            if (badLen !== 64) {
+                assert.equal(dec.pushPacket(0, pkt), WirehairResult.InvalidSize, `pid=0 badLen=${badLen}`);
+                assert.equal(dec.pushPacket(16, pkt), WirehairResult.InvalidSize, `pid=16 badLen=${badLen}`);
+            }
+            if (badLen !== 19) {
+                assert.equal(dec.pushPacket(15, pkt), WirehairResult.InvalidSize, `tail pid=15 badLen=${badLen}`);
+            }
+        }
+        // Oversized/undersized views backed by WASM linear memory itself
+        const wasmSliceBuf = whSimd.allocAligned(128, 64);
+        assert.equal(dec.pushPacket(0, wasmSliceBuf.view().subarray(0, 0)), WirehairResult.InvalidSize);
+        assert.equal(dec.pushPacket(0, wasmSliceBuf.view().subarray(0, 63)), WirehairResult.InvalidSize);
+        assert.equal(dec.pushPacket(0, wasmSliceBuf.view().subarray(0, 65)), WirehairResult.InvalidSize);
+        assert.equal(dec.pushPacket(15, wasmSliceBuf.view().subarray(0, 64)), WirehairResult.InvalidSize);
+        wasmSliceBuf.free();
+
+        assert.throws(() => dec.pushPacket(0, [1, 2, 3]), TypeError);
+        assert.ok(canary.view().every((b) => b === 0x5A), 'TA-W01: adjacent WASM heap corrupted by invalid pushPacket');
+        canary.free();
+
+        // Descriptor length mismatches
+        for (const badDescLen of [0, 16, 31, 33, 128]) {
+            assert.throws(() => whSimd.validateWireDescriptor(new Uint8Array(badDescLen)), RangeError);
+        }
+        assert.throws(() => whSimd.validateWireDescriptor('not-bytes'), RangeError);
+
+        enc.destroy();
+        dec.destroy();
+    }
+
+    function testHostileAllocAlignedAndU32Bounds() {
+        for (const badBytes of [-1, -64, 1.5, NaN, Infinity, 0x7FFFFF01, 0x100000000, '64']) {
+            assert.throws(() => whSimd.allocAligned(badBytes, 64), RangeError);
+        }
+        for (const badAlign of [0, -8, 3, 24, 1.5, 131072, 0x80000000]) {
+            assert.throws(() => whSimd.allocAligned(64, badAlign), RangeError);
+        }
+        const buf = whSimd.allocAligned(64, 64);
+        assert.equal(buf.ptr & 63, 0);
+        buf.view().fill(0xA5);
+        buf.free();
+        buf.free(); // idempotent double-free safe
+        assert.throws(() => buf.view(), /freed/);
+
+        const msg = new Uint8Array(16 * 64);
+        fillDeterministic(msg, 0x99887766);
+        const enc = whSimd.createEncoder({ message: msg, blockBytes: 64, seed: 9 });
+        const dec = whSimd.createDecoder({ messageBytes: msg.byteLength, blockBytes: 64, seed: 9 });
+
+        for (const badU32 of [-1, 1.5, NaN, 0x100000000]) {
+            assert.throws(() => enc.emitPacketView(badU32), RangeError);
+            assert.throws(() => enc.emitRepairView(badU32), RangeError);
+            assert.throws(() => enc.emitRangeView(16, badU32), RangeError);
+            assert.throws(() => enc.emitRangeView(badU32, 1), RangeError);
+            assert.throws(() => enc.emitRepairsView([badU32]), RangeError);
+            assert.throws(() => dec.pushPacket(badU32, new Uint8Array(64)), RangeError);
+            assert.throws(() => dec.abortSlot(badU32), RangeError);
+            assert.throws(() => dec.commitSlot(badU32, 0, 64), RangeError);
+            assert.throws(() => dec.commitSlot(0, badU32, 64), RangeError);
+            assert.throws(() => dec.commitSlot(0, 0, badU32), RangeError);
+            assert.throws(() => dec.recoverBlockCopy(badU32), RangeError);
+            assert.throws(() => whSimd.activeIsaName(badU32), RangeError);
+            assert.throws(() => whSimd.resultString(badU32), RangeError);
+            assert.throws(() => whSimd.createPlan({ blockCount: badU32 }), RangeError);
+            assert.throws(() => whSimd.createPlan({ blockCount: 16, seed: badU32 }), RangeError);
+        }
+
+        // TA-W02(a): `_ensureBatchCap` overflow must leave existing `_outBuf`/`_idsBuf` live (no UAF/double-free)
+        assert.throws(() => enc.emitRangeView(16, 0x04000000), RangeError);
+        assert.ok(arraysEqual(enc.emitPacketView(0).slice(), msg.subarray(0, 64)));
+
+        enc.destroy();
+        dec.destroy();
+    }
+
+    function testPostDestroyAndReservationLifecycle() {
+        const msg = new Uint8Array(16 * 64 - 7);
+        fillDeterministic(msg, 0x13572468);
+        const plan = new WirehairEncoderPlan(whSimd, { blockCount: 16, seed: 12 });
+        const enc = new WirehairEncoder(whSimd, { message: msg, blockBytes: 64, seed: 12, plan });
+        const dec = new WirehairDecoder(whSimd, {
+            messageBytes: msg.byteLength,
+            blockBytes: 64,
+            seed: 12,
+            maxExtraRepairs: 2,
+        });
+
+        // Push systematic 1..15 (leaving systematic slot 0 free + 2 extra slots free),
+        // then reserve systematic slot 0 BEFORE decoding and hold it open across decode!
+        for (let pid = 1; pid < 16; pid++) {
+            assert.equal(dec.pushPacket(pid, enc.emitPacketView(pid)), WirehairResult.NeedMore);
+        }
+        const ex0 = dec.reserveSlot();
+        const ex1 = dec.reserveSlot();
+        const sysHeld = dec.reserveSlot();
+        assert.ok(sysHeld.slot < 16, `expected systematic slot < 16, got ${sysHeld.slot}`);
+        dec.abortSlot(ex0.slot);
+        dec.abortSlot(ex1.slot);
+        sysHeld.view.fill(0xDE);
+
+        assert.equal(dec.pushPacket(16, enc.emitRepairView(16)), WirehairResult.Success);
+        // `messageView()` must refuse with `WirehairV3_NotReady` while systematic slot 0 is reserved,
+        // whereas `recoverCopy()` MUST succeed from authoritative backup blocks (`TA-W02`)!
+        assert.throws(() => dec.messageView(), /WirehairV3_NotReady/);
+        assert.ok(arraysEqual(dec.recoverCopy(), msg), 'TA-W02: recoverCopy failed under open reservation');
+        assert.ok(sysHeld.view.every((b) => b === 0xDE), 'Reserved systematic slot was mutated during decode!');
+        dec.abortSlot(sysHeld.slot);
+        assert.ok(arraysEqual(dec.messageView(), msg));
+
+        // Failed constructor cleanup & destroyed-plan rejection
+        assert.throws(() => whSimd.createEncoder({ message: new Uint8Array(10), blockBytes: 4, seed: 0 }));
+        assert.throws(() => whSimd.createDecoder({ messageBytes: 10, blockBytes: 4, seed: 0 }));
+        assert.throws(() => whSimd.createEncoder({
+            message: msg,
+            blockBytes: 64,
+            seed: 12,
+            maxBatchPackets: 0x04000000,
+        }), RangeError);
+
+        plan.destroy();
+        plan.destroy(); // idempotent
+        assert.throws(() => whSimd.createEncoder({ message: msg, blockBytes: 64, seed: 12, plan }), TypeError);
+
+        enc.destroy();
+        enc.destroy(); // idempotent
+        assert.throws(() => enc.emitPacketView(0), /destroyed/);
+        assert.throws(() => enc.emitRepairView(16), /destroyed/);
+        assert.throws(() => enc.emitRangeView(16, 2), /destroyed/);
+        assert.throws(() => enc.emitRepairsView([16, 17]), /destroyed/);
+        assert.throws(() => enc.serializeDescriptor(), /destroyed/);
+
+        dec.destroy();
+        dec.destroy(); // idempotent
+        assert.throws(() => dec.reset(), /destroyed/);
+        assert.throws(() => dec.reserveSlot(), /destroyed/);
+        assert.throws(() => dec.abortSlot(0), /destroyed/);
+        assert.throws(() => dec.commitSlot(0, 0, 64), /destroyed/);
+        assert.throws(() => dec.tryDecode(), /destroyed/);
+        assert.throws(() => dec.pushPacket(0, new Uint8Array(64)), /destroyed/);
+        assert.throws(() => dec.messageView(), /destroyed/);
+        assert.throws(() => dec.recoverCopy(), /destroyed/);
+        assert.throws(() => dec.recoverBlockCopy(0), /destroyed/);
+    }
+
+    testHeaderAndDtsParity();
+    testHostilePacketAndDescriptorLengths();
+    testHostileAllocAlignedAndU32Bounds();
+    testPostDestroyAndReservationLifecycle();
+    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle & header/.d.ts parity suite (TA-W01/02/03/13) verified.');
 
     // 3. Node V8 SIMD128 vs Scalar Throughput / Latency Speedup Benchmark
     const benchConfigs = [

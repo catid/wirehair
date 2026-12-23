@@ -13,36 +13,6 @@
 #include "wh3_kernels.hpp"
 #include "wirehair/wirehair_v3.h"
 
-#if defined(WH3_SWIFTPM_BUILD)
-# if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
-#  ifndef WH3_COMPILED_SSSE3
-#   define WH3_COMPILED_SSSE3 1
-#  endif
-#  ifndef WH3_COMPILED_AVX2
-#   define WH3_COMPILED_AVX2 1
-#  endif
-#  ifndef WH3_COMPILED_AVX2_GFNI
-#   define WH3_COMPILED_AVX2_GFNI 1
-#  endif
-#  ifndef WH3_COMPILED_AVX512
-#   define WH3_COMPILED_AVX512 1
-#  endif
-#  ifndef WH3_COMPILED_AVX512_GFNI
-#   define WH3_COMPILED_AVX512_GFNI 1
-#  endif
-# elif defined(__aarch64__) || defined(_M_ARM64)
-#  ifndef WH3_COMPILED_NEON
-#   define WH3_COMPILED_NEON 1
-#  endif
-#  ifndef WH3_COMPILED_NEON_PMULL
-#   define WH3_COMPILED_NEON_PMULL 1
-#  endif
-#  ifndef WH3_COMPILED_NEON_SHA3
-#   define WH3_COMPILED_NEON_SHA3 1
-#  endif
-# endif
-#endif
-
 #include <cstring>
 
 #if !defined(_M_ARM64EC) && !defined(__arm64ec__) && (defined(__x86_64__) || defined(_M_X64))

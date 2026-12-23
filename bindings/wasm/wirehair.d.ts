@@ -100,7 +100,7 @@ export interface WirehairPlanOptions {
 export interface WirehairEncoderOptions {
     message?: Uint8Array;
     messagePtr?: number;
-    messageBytes?: number;
+    messageBytes?: number | bigint;
     blockBytes: number;
     seed?: number;
     profileId?: bigint;
@@ -110,7 +110,7 @@ export interface WirehairEncoderOptions {
 }
 
 export interface WirehairDecoderOptions {
-    messageBytes: number;
+    messageBytes: number | bigint;
     blockBytes: number;
     seed?: number;
     profileId?: bigint;
@@ -123,7 +123,7 @@ export declare class WirehairEncoderPlan {
     readonly requirements: WirehairPlanRequirements;
     readonly handle: number;
     readonly isaOverride: WirehairIsaOverrideCode;
-    constructor(options: WirehairPlanOptions);
+    constructor(wasm: WirehairWasm, options: WirehairPlanOptions);
     destroy(): void;
 }
 
@@ -133,7 +133,7 @@ export declare class WirehairEncoder {
     readonly blockCount: number;
     readonly messageBytes: number;
     readonly handle: number;
-    constructor(options: WirehairEncoderOptions);
+    constructor(wasm: WirehairWasm, options: WirehairEncoderOptions);
     emitPacketView(packetId: number): Uint8Array;
     emitRepairView(repairId: number): Uint8Array;
     emitRangeView(firstRepairId: number, count: number): Uint8Array;
@@ -147,8 +147,9 @@ export declare class WirehairDecoder {
     readonly blockBytes: number;
     readonly blockCount: number;
     readonly messageBytes: number;
+    readonly finalBlockBytes: number;
     readonly handle: number;
-    constructor(options: WirehairDecoderOptions);
+    constructor(wasm: WirehairWasm, options: WirehairDecoderOptions);
     reset(): void;
     reserveSlot(): WirehairReservedSlot;
     abortSlot(slot: number): void;
@@ -176,9 +177,9 @@ export interface WirehairWasm {
     createPlan(options: WirehairPlanOptions): WirehairEncoderPlan;
     createEncoder(options: WirehairEncoderOptions): WirehairEncoder;
     createDecoder(options: WirehairDecoderOptions): WirehairDecoder;
-    readonly WirehairEncoderPlan: typeof WirehairEncoderPlan;
-    readonly WirehairEncoder: typeof WirehairEncoder;
-    readonly WirehairDecoder: typeof WirehairDecoder;
+    readonly WirehairEncoderPlan: new (options: WirehairPlanOptions) => WirehairEncoderPlan;
+    readonly WirehairEncoder: new (options: WirehairEncoderOptions) => WirehairEncoder;
+    readonly WirehairDecoder: new (options: WirehairDecoderOptions) => WirehairDecoder;
 }
 
 export type WasmSource = string | URL | ArrayBuffer | ArrayBufferView | WebAssembly.Module | Response;

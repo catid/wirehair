@@ -29,6 +29,7 @@ let package = Package(
                 "CLAUDE.md",
                 "CMakeLists.txt",
                 "LICENSE",
+                "PATENTS.md",
                 "README.md",
                 "abi",
                 "bench",

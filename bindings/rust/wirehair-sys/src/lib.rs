@@ -52,8 +52,9 @@ pub const WirehairV3Isa_AVX2_GFNI: WirehairV3IsaOverride = 4;
 pub const WirehairV3Isa_AVX512: WirehairV3IsaOverride = 5;
 pub const WirehairV3Isa_AVX512_GFNI: WirehairV3IsaOverride = 6;
 pub const WirehairV3Isa_NEON: WirehairV3IsaOverride = 7;
-pub const WirehairV3Isa_NEON_SHA3: WirehairV3IsaOverride = 9;
 pub const WirehairV3Isa_NEON_PMULL: WirehairV3IsaOverride = 8;
+pub const WirehairV3Isa_NEON_SHA3: WirehairV3IsaOverride = 9;
+pub const WirehairV3Isa_WASM_SIMD128: WirehairV3IsaOverride = 10;
 
 /// Opaque immutable precompiled Wirehair V3 encoder plan handle.
 #[repr(C)]

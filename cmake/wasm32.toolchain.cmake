@@ -1,6 +1,13 @@
 # Freestanding Single-Threaded Browser/Worker WebAssembly (wasm32) Toolchain for Wirehair V3.
 # Zero Emscripten bloat, zero SharedArrayBuffer/pthread runtime dependencies.
 
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+    WASI_SYSROOT
+    WASI_SDK_PATH
+    WASI_SDK_PREFIX
+    WASI_CLANG_RESOURCE_DIR)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_VERSION 1)
 set(CMAKE_SYSTEM_PROCESSOR wasm32)
@@ -9,14 +16,22 @@ set(WASI TRUE)
 if(NOT DEFINED WASI_SYSROOT)
     if(DEFINED ENV{WASI_SYSROOT} AND EXISTS "$ENV{WASI_SYSROOT}")
         set(WASI_SYSROOT "$ENV{WASI_SYSROOT}")
+    elseif(DEFINED WASI_SDK_PATH AND EXISTS "${WASI_SDK_PATH}/share/wasi-sysroot")
+        set(WASI_SYSROOT "${WASI_SDK_PATH}/share/wasi-sysroot")
     elseif(DEFINED ENV{WASI_SDK_PATH} AND EXISTS "$ENV{WASI_SDK_PATH}/share/wasi-sysroot")
         set(WASI_SYSROOT "$ENV{WASI_SDK_PATH}/share/wasi-sysroot")
-    elseif(EXISTS "/home/catid/wasm_simd128/carbon_tools/wasi-sysroot")
-        set(WASI_SYSROOT "/home/catid/wasm_simd128/carbon_tools/wasi-sysroot")
+    elseif(DEFINED WASI_SDK_PREFIX AND EXISTS "${WASI_SDK_PREFIX}/share/wasi-sysroot")
+        set(WASI_SYSROOT "${WASI_SDK_PREFIX}/share/wasi-sysroot")
+    elseif(DEFINED ENV{WASI_SDK_PREFIX} AND EXISTS "$ENV{WASI_SDK_PREFIX}/share/wasi-sysroot")
+        set(WASI_SYSROOT "$ENV{WASI_SDK_PREFIX}/share/wasi-sysroot")
+    elseif(EXISTS "/opt/wasi-sdk/share/wasi-sysroot")
+        set(WASI_SYSROOT "/opt/wasi-sdk/share/wasi-sysroot")
     elseif(EXISTS "/usr/share/wasi-sysroot")
         set(WASI_SYSROOT "/usr/share/wasi-sysroot")
+    elseif(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/wasm_simd128/carbon_tools/wasi-sysroot")
+        set(WASI_SYSROOT "$ENV{HOME}/wasm_simd128/carbon_tools/wasi-sysroot")
     else()
-        message(FATAL_ERROR "WASI_SYSROOT not found; pass -DWASI_SYSROOT=/path/to/wasi-sysroot")
+        message(FATAL_ERROR "WASI_SYSROOT not found; pass -DWASI_SYSROOT=/path/to/wasi-sysroot or set WASI_SDK_PATH")
     endif()
 endif()
 
@@ -47,8 +62,8 @@ if(DEFINED WASI_CLANG_RESOURCE_DIR AND EXISTS "${WASI_CLANG_RESOURCE_DIR}")
     set(_wh_wasm_res_flag "-resource-dir=${WASI_CLANG_RESOURCE_DIR}")
 elseif(DEFINED ENV{WASI_CLANG_RESOURCE_DIR} AND EXISTS "$ENV{WASI_CLANG_RESOURCE_DIR}")
     set(_wh_wasm_res_flag "-resource-dir=$ENV{WASI_CLANG_RESOURCE_DIR}")
-elseif(EXISTS "/home/catid/wasm_simd128/carbon_tools/clang-resource")
-    set(_wh_wasm_res_flag "-resource-dir=/home/catid/wasm_simd128/carbon_tools/clang-resource")
+elseif(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/wasm_simd128/carbon_tools/clang-resource")
+    set(_wh_wasm_res_flag "-resource-dir=$ENV{HOME}/wasm_simd128/carbon_tools/clang-resource")
 endif()
 
 if(_wh_wasm_res_flag)

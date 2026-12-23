@@ -6389,12 +6389,14 @@ void test_wave6_wh3k002_and_projection_regressions(bool fast_mode) {
             }
             for (uint32_t b = 0u; b < S; ++b) WH3_REQUIRE(static_cast<const uint8_t*>(hptr)[b] == 0x3Cu);
 
-            // 3b. Transactional 0-mutation rollback under Low-Loss Output Projection (`m = 3 < L`, `out_proj != nullptr`):
+            // 3b. Transactional 0-mutation rollback & post-solve invariants in the Low-Loss Output Projection regime (`K = 64, m = 3 < L`):
             //     (i)  Rank-deficient `NeedMore` at exact-`K` (`61` systematic `3..63` + duplicate-support repairs `{22441, 86503, 64}`):
-            //          neither reserved systematic slot `< K` (`0x7E` canary) nor missing `external_output_buf` blocks (`0x5A` canary) mutate;
-            //          subsequent valid repair `65` recovers bit-exactly.
+            //          `compile` returns `NeedMore` prior to `build_post_compaction_output_proj` (`out_proj == nullptr`), mutating neither
+            //          reserved systematic slot `< K` (`0x7E` canary) nor missing `external_output_buf` blocks (`0x5A` canary);
+            //          subsequent valid repair `65` compiles `out_proj != nullptr` and recovers bit-exactly.
             //     (ii) Overdetermined `q_chk == 2 > 0` `CorruptPayload` staged via `reserve_slot` + `commit_slot` (`61` systematic + `5` repairs
-            //          `64..68` with 1-bit flip in `S-TAIL` byte `S - 1`): `checks_only` prevalidation rejects BEFORE any output projection write!
+            //          `64..68` with 1-bit flip in `S-TAIL` byte `S - 1`): `checks_only` prevalidation rejects prior to `out_proj` construction
+            //          or any output write, while sub-tests (C)/(D) below verify post-solve `out_proj != nullptr` re-push invariants.
             {
                 constexpr uint32_t K64 = 64u;
                 const uint64_t mb64 = static_cast<uint64_t>(K64 - 1u) * S + fb;

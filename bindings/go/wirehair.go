@@ -74,7 +74,7 @@ func checkResult(rc C.WirehairV3Result) error {
 
 // ResultString returns the canonical name string for any WirehairV3Result value.
 func ResultString(code int32) string {
-	if code < C.WirehairV3_Success || code > C.WirehairV3_NotReady {
+	if code < C.WirehairV3_Success || code > C.WirehairV3_UnsupportedIsa {
 		return "WirehairV3_Unknown"
 	}
 	s := C.wirehair_v3_result_string(C.WirehairV3Result(code))
@@ -103,9 +103,10 @@ const (
 	ISAAVX2GFNI   ISAOverride = C.WirehairV3Isa_AVX2_GFNI
 	ISAAVX512     ISAOverride = C.WirehairV3Isa_AVX512
 	ISAAVX512GFNI ISAOverride = C.WirehairV3Isa_AVX512_GFNI
-	ISANEON       ISAOverride = C.WirehairV3Isa_NEON
-	ISANEONSHA3   ISAOverride = C.WirehairV3Isa_NEON_SHA3
-	ISANEONPMULL  ISAOverride = C.WirehairV3Isa_NEON_PMULL
+	ISANEON        ISAOverride = C.WirehairV3Isa_NEON
+	ISANEONPMULL   ISAOverride = C.WirehairV3Isa_NEON_PMULL
+	ISANEONSHA3    ISAOverride = C.WirehairV3Isa_NEON_SHA3
+	ISAWASMSIMD128 ISAOverride = C.WirehairV3Isa_WASM_SIMD128
 )
 
 // ActiveISAName returns the SIMD kernel table selected for isa on this host.

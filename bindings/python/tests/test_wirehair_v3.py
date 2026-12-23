@@ -1160,6 +1160,59 @@ class TestWirehairV3(unittest.TestCase):
                 finally:
                     dec.close()
 
+    def test_c_header_enum_and_status_parity(self) -> None:
+        import re
+        import wirehair_v3 as wh
+        from pathlib import Path
+
+        self.assertEqual(wh.result_string(wh.Result.UNSUPPORTED_ISA), "WirehairV3_UnsupportedIsa")
+        err = wh.WirehairError(wh.Result.UNSUPPORTED_ISA)
+        self.assertEqual(err.result, wh.Result.UNSUPPORTED_ISA)
+        self.assertEqual(err.name, "WirehairV3_UnsupportedIsa")
+        self.assertIn("WirehairV3_UnsupportedIsa", str(err))
+        self.assertEqual(wh.result_string(-1), "WirehairV3_Unknown")
+        self.assertEqual(wh.result_string(int(wh.Result.UNSUPPORTED_ISA) + 1), "WirehairV3_Unknown")
+
+        self.assertEqual(int(wh.IsaOverride.NEON_SHA3), 9)
+        self.assertEqual(int(wh.IsaOverride.WASM_SIMD128), 10)
+        self.assertIsNone(wh.active_isa_name(-1))
+        self.assertIsNone(wh.active_isa_name(int(wh.IsaOverride.WASM_SIMD128) + 1))
+
+        for isa in wh.IsaOverride:
+            name = wh.active_isa_name(isa)
+            if name is not None:
+                self.assertIsInstance(name, str)
+                self.assertGreater(len(name), 0)
+                req = wh.EncoderPlan.requirements(32, 0, isa_override=isa)
+                self.assertGreater(req.arena_bytes, 0)
+            else:
+                with self.assertRaises(wh.WirehairError) as ctx:
+                    wh.EncoderPlan.requirements(32, 0, isa_override=isa)
+                self.assertEqual(ctx.exception.result, wh.Result.UNSUPPORTED_ISA)
+                self.assertEqual(ctx.exception.name, "WirehairV3_UnsupportedIsa")
+
+        hdr_path = Path(__file__).resolve().parents[3] / "include" / "wirehair" / "wirehair_v3.h"
+        if hdr_path.is_file():
+            hdr = hdr_path.read_text(encoding="utf-8")
+            c_results = {
+                m.group(1): int(m.group(2))
+                for m in re.finditer(r"\bWirehairV3_([A-Za-z0-9_]+)\s*=\s*(\d+)\b", hdr)
+                if not m.group(1).startswith(("Regime_", "Isa_")) and m.group(1) != "Padding"
+            }
+            self.assertEqual(len(c_results), len(wh.Result))
+            for cname, val in c_results.items():
+                self.assertEqual(wh.result_string(val), f"WirehairV3_{cname}")
+                py_member = wh.Result(val)
+                self.assertEqual(int(py_member), val)
+
+            c_isas = {
+                m.group(1).upper(): int(m.group(2))
+                for m in re.finditer(r"\bWirehairV3Isa_([A-Za-z0-9_]+)\s*=\s*(\d+)\b", hdr)
+                if m.group(1) != "Padding"
+            }
+            py_isas = {m.name: int(m.value) for m in wh.IsaOverride}
+            self.assertEqual(py_isas, c_isas)
+
 
 if __name__ == "__main__":
     unittest.main()

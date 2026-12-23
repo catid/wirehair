@@ -2,7 +2,7 @@
 
 > **Navigation:** [Quick Overview](../../math.md) | [Chapter Index](../../math_details.md) | [Prev: Ch. 3](03-binary-pencil-and-krylov.md)
 
-Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all nine ISA backends.
+Network datagrams and storage chunks rarely align to 8-byte or 64-byte multiples. Wirehair V3 supports the full descriptor domain $`2 \le K \le 262{,}144`$ source packets and $`7 \le S \le 67{,}108{,}864`$ bytes per packet (with checked storage sizes and arbitrary final block length $`1 \le S_{\mathrm{final}} \le S`$). This chapter proves how `S-TAIL` preserves exact unpadded packet lengths, specifies the transactional decode contract, details the strip-major memory architecture and runtime arena planner, and summarizes all ten ISA backends.
 
 ---
 
@@ -94,7 +94,7 @@ The caller supplies a synchronous `parallel_for` with 1–63 workers. A null cal
 
 A short final main strip stays in its worker partition. With multiple workers and a separate tail, the last worker solves the tail first while the others process main strips. Boundary $`i`$ is $`\min(L,\lfloor (L+4)i/w\rfloor)`$ with the final worker count $`w`$, giving the tail the weight of four strips. A packet shorter than 64 bytes has at most one main strip and uses the serial path. During wide encoding with at least eight workers, $`K\gt4{,}096`$, $`S\ge32{,}768`$ and $`4096\mid S`$, worker $`i`$ solves strips $`i,i+w,\ldots`$ to avoid simultaneous accesses at the same page offset.
 
-Worker frames stay below 12 KiB and the decoder’s phase-4 dispatch frame stays below 5 KiB. The executor and nested calls need additional stack.
+Worker frames stay below 12 KiB (`12,288 B`) and the decoder’s strip-dispatch frame stays below 2 KiB (`2,048 B`). The executor and nested calls need additional stack.
 
 #### Plans and strided repairs
 
@@ -126,13 +126,13 @@ Each stripe then serves tiles of up to 512 packets. Full strips request non-temp
 
 `wirehair_v3_{plan,encoder,decoder}_requirements` (and `_encoder_requirements_with_plan`) size a single 64-byte-aligned caller arena (`hot_alloc = 0`). At layout time, `Wh3LayoutPlanner` advances 5 per-phase watermark cursors in $`O(1)`$ per allocation across persistent (`WH3_PH_FSM_PERSIST`), hash/receive (`WH3_PH_FSM_HASH`), compilation (`WH3_PH_SOLVE_COMP`), prevalidation (`WH3_PH_SOLVE_PREVAL`), and execution (`WH3_PH_SOLVE_EXEC`) phases, overlapping disjoint phases safely in a single pass.
 
-For zero-copy decoding of message size $`B_{\mathrm{msg}}`$ (requiring external buffer $`K S \ge B_{\mathrm{msg}}`$), total live memory ratio is $`(K S + \mathrm{arena\_bytes}) / B_{\mathrm{msg}}`$. On `1T` with `32` extra repair slots, measured ratios stay strictly below **`1.10x`** for $`S = 1{,}408\,\text{B}`$ across **$`K = 4{,}096\text{..}262{,}144`$** (`1.090x` at `4K`, `1.085x` at `16K`, `1.082x` at `58,368`, `1.090x` at `60,000` via 16/17-bit packed degree-5 pivot indices for $`K \le 60{,}000`$, and `1.090x–1.095x` at `60,001–262K`, up to `369 MB` / `352 MiB` messages; higher at `K = 64–1,024`: `1.901x–1.125x`, and `1.45x–2.18x` in `8T/63T` MT mode), and **`1.004x–1.037x`** for `1T` bulk $`S = 65{,}536\,\text{B}`$ (`K = 1,024–16,384`).
+For zero-copy decoding of message size $`B_{\mathrm{msg}}`$ (requiring external buffer $`K S \ge B_{\mathrm{msg}}`$), total live memory ratio is $`(K S + \mathrm{arena\_bytes}) / B_{\mathrm{msg}}`$. On `1T` with `32` extra repair slots, measured ratios stay strictly below **`1.10x`** for $`S = 1{,}408\,\text{B}`$ across **$`K = 4{,}096\text{..}262{,}144`$** (`1.090x` at `4K`, `1.085x` at `16K`, `1.082x` at `58,368`, `1.090x` at `60,000` via 16/17-bit packed degree-5 pivot indices for $`K \le 60{,}000`$, and `1.090x–1.095x` at `60,001–262K`, up to `369 MB` / `352 MiB` messages; higher at `K = 64–1,024`: `2.137x–1.136x`, and `1.45x–2.18x` in `8T/63T` MT mode), and **`1.004x–1.037x`** for `1T` bulk $`S = 65{,}536\,\text{B}`$ (`K = 1,024–16,384`).
 
 ---
 
 ## 4.5 Per-TU ISA kernel isolation
 
-The nine backends compile separately with `-fno-exceptions -fno-rtti -fno-lto`. `WirehairV3Isa_Auto` selects a supported kernel, or inherits the plan kernel during plan-backed initialization. An unavailable explicit override returns `WirehairV3_UnsupportedIsa`. The diagnostic `wirehair_v3_active_isa_name` returns `NULL` for an unknown or unavailable override.
+The ten backends compile separately with `-fno-exceptions -fno-rtti -fno-lto`. `WirehairV3Isa_Auto` selects a supported kernel, or inherits the plan kernel during plan-backed initialization. An unavailable explicit override returns `WirehairV3_UnsupportedIsa`. The diagnostic `wirehair_v3_active_isa_name` returns `NULL` for an unknown or unavailable override.
 
 | Backend | Vector Width | `8x8` Bit-Panel Primitive | $`\mathbb{F}_{2^{64}}`$ Strip Multiply Primitive |
 | :--- | :---: | :--- | :--- |
@@ -144,6 +144,7 @@ The nine backends compile separately with `-fno-exceptions -fno-rtti -fno-lto`. 
 | `NEON_SHA3` | 128-bit (16 B) | `VQTBL1Q_U8` with three-input XOR | `PMULL.1Q` and `EOR3`, gated on both PMULL and SHA3 |
 | `NEON_PMULL` | 128-bit (16 B) | `VQTBL1Q_U8` | `PMULL.1Q` with lazy `0x1B` reduction, no `EOR3` |
 | `NEON` (`ARMv8.0-A`) | 128-bit (16 B) | `2x` tiled `VQTBL1Q_U8` (16/32 V-regs, 0 spills) | Byte-sliced Karatsuba `VMULL.P8` (`57` `PMULL.8H` / 8 lanes, 22/32 V-regs, 0 spills; strictly `+nocrypto`, zero `pmull.1q`/SVE/`eor3`) |
+| `WASM_SIMD128` | 128-bit (16 B) | `2x` `i8x16.swizzle` 4-bit nibble LUT + 24-`v128.bitselect` transpose | Deinterleaved byte-plane Karatsuba `i8x16.swizzle` (`-msimd128 -mno-relaxed-simd`, 0 host imports) |
 | `Scalar` | 64-bit (8 B) | Portable 64-bit transpose + bit-table | Portable 4-bit windowed carry-less multiply |
 
 ---

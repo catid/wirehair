@@ -35,11 +35,11 @@
 
 namespace wirehair::v3 {
 
-inline constexpr uint16_t kWh3K002Seed1PageOff[5] = {
+static constexpr uint16_t kWh3K002Seed1PageOff[5] = {
     0u, 152u, 184u, 274u, 417u
 };
 
-inline constexpr uint16_t kWh3K002Seed1Lo16[417] = {
+static constexpr uint16_t kWh3K002Seed1Lo16[417] = {
     0x001au, 0x0027u, 0x0033u, 0x0035u, 0x0038u, 0x003cu, 0x003eu, 0x0040u, 0x004eu, 0x0057u, 0x005eu, 0x006au,
     0x006bu, 0x006du, 0x0071u, 0x0074u, 0x0078u, 0x007au, 0x007cu, 0x009fu, 0x00b7u, 0x00b8u, 0x00d4u, 0x00d5u,
     0x00d8u, 0x00e0u, 0x00e2u, 0x00e5u, 0x00e8u, 0x00eau, 0x00edu, 0x00eeu, 0x00efu, 0x00f0u, 0x00f1u, 0x00f6u,
@@ -78,7 +78,7 @@ inline constexpr uint16_t kWh3K002Seed1Lo16[417] = {
 };
 
 // Packed ((K << 3) | seed_offset) for all 68 entries with K <= 1,024 and seed_offset in [2 .. 7]
-inline constexpr uint16_t kWh3K002SeedGt1Small[68] = {
+static constexpr uint16_t kWh3K002SeedGt1Small[68] = {
     0x011au, 0x02a2u, 0x0385u, 0x0392u, 0x039bu, 0x03bfu, 0x03fbu, 0x0402u, 0x068eu, 0x06dau, 0x070au, 0x0723u,
     0x073au, 0x07a2u, 0x07aau, 0x07beu, 0x07dcu, 0x07f2u, 0x0803u, 0x10dau, 0x13dau, 0x1402u, 0x143au, 0x14c2u,
     0x1602u, 0x164au, 0x1662u, 0x16dbu, 0x1776u, 0x177au, 0x1823u, 0x1842u, 0x18aau, 0x18eau, 0x18f2u, 0x195cu,
@@ -90,7 +90,7 @@ inline constexpr uint16_t kWh3K002SeedGt1Small[68] = {
 static_assert(sizeof(kWh3K002Seed1PageOff) + sizeof(kWh3K002Seed1Lo16) + sizeof(kWh3K002SeedGt1Small) == 980u,
               "WHV3K002 seed exception table .rodata budget must equal 980 bytes");
 
-[[nodiscard]] constexpr uint32_t wh3_default_seed_offset(uint32_t k) noexcept {
+[[nodiscard, maybe_unused]] static constexpr uint32_t wh3_default_seed_offset(uint32_t k) noexcept {
     if (k < 2u || k > 262144u) {
         return 0u;
     }
