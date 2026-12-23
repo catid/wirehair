@@ -91,7 +91,7 @@ env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u GOOGLE_API_KEY \
   giant session is slower and makes budget failures less actionable.
 - A budget-exhausted run that returns no report is not a review.  Narrow the
   scope or, when authorized, use a sufficient cap; the first successful
-  repository review here needed more than a $5 cap and completed under $20.
+  repository review here needed more than a 5 USD cap and completed under 20 USD.
 - Claude CLI reviews can legitimately run far longer than 300 seconds.  Keep
   the subprocess in a resumable session and poll it carefully; do not kill or
   classify an otherwise-live review as failed merely because a five-minute
@@ -137,7 +137,11 @@ Update `README.md`, benchmark tables/charts (`docs/charts/*.png`), `math.md`, `m
 ### Mandatory GitHub GFM + MathJax v3 Formatting Rules
 GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeatedly break on GitHub even when regex checks pass:
 1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`, where `cmark-gfm` eats `_` subscripts into `<em>`, `*` superscripts, `\{`/`\}`, and hyphen-prefixed `degree-$\le 3$`).
-2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``** (`*$`x`$*` breaks into `$<code>x</code>$`; bold `**$`x`$**` and punctuation before `*` like `... $`x`$.*` are safe).
+2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.** The adjacent single-asterisk pattern below breaks into literal `$<code>x</code>$` on GitHub (whereas bold `` **$`x`$** `` and punctuation before `*` like `` ... $`x`$.* `` are safe):
+
+```text
+BAD: *$`x`$*   and   1. *$`x`$ ...*
+```
 3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, where `cmark-gfm` strips `\\` -> `\` and `\&` -> `&`, causing MathJax `Misplaced &` errors; and **never indent ` ```math ` inside a list item**, where GitHub fails to convert it into `<math-renderer>` and leaves a raw `<pre lang="math">` code block!).
 4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!** (`cmark-gfm` double-escapes `<`/`>` in backtick inline math as `&amp;lt;`/`&amp;gt;`, which browser DOM `textContent` decodes once into `&lt;`/`&gt;`, triggering MathJax `Misplaced &` errors on GitHub!)
 5. **Strict MathJax v3 TeX hygiene:** Never use `\[...\]`/`\(...\)`, never put `\textbackslash` inside `\text{...}`/`\texttt{...}`, always write `\mathbin{\&}` instead of bare `&`, avoid raw `|` inside GFM table math (`\mid`, `\lvert`/`\rvert`), and stick strictly to GitHub's supported MathJax v3 packages (never `physics`).
@@ -152,7 +156,7 @@ python3 -B scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_de
 ## Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** Pure Wirehair V3 (`WIREHAIR_3.0`, `K = 2..262,144`) — 100% pure-binary `GF(2)` sparse-XOR DSU peeling (`deg = 6` for `K <= 1,024`, `deg = 5` for `K > 1,024`) + 3-bucket tag scatter + `8x8` M4RI bit-panels + adaptive `h in {32, 48}`-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip) across 9 ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+PMULL+SHA3 NEON_SHA3` (isolated `EOR3`), `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, `Scalar`). Legacy Wirehair generations are retired to `archive/wirehair-v1-v2`.
+- **Core Invariants:** Pure Wirehair V3 (`WIREHAIR_3.0`, `K = 2..262,144`) — 100% pure-binary `GF(2)` sparse-XOR DSU peeling (`deg = 6` for `K <= 1,024`, `deg = 5` for `K > 1,024`) + 3-bucket tag scatter + `8x8` M4RI bit-panels + adaptive `h in {32, 48}`-row `GF(2^64)` (`0x1B`) Krylov companion pencil (`<= 3` `VPCLMULQDQ`/64B strip) across 10 ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8+PMULL+SHA3 NEON_SHA3` (isolated `EOR3`), `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, `WASM_SIMD128`, `Scalar`). Legacy Wirehair generations are retired to `archive/wirehair-v1-v2`.
 - **Banned Regressions:** Zero `GF(2^8)`/`GF(2^16)`/`GF(2^32)` math, zero dense `O(h^3)` per-strip `GF(2^64)` matvecs, zero `< 64 B` AVX-512 strips, zero `< 100%` `L99` missing-source support cache caps, zero single-strip `63T` spin barriers, zero ARMv8 Crypto `pmull .1q`/SVE/`eor3` in baseline NEON.
 - **Primary Floors:** `1T` & `MT` encode/decode `>=` frozen historical `1T` `AVX-512+GFNI` incumbent floors across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); exact `26` `WIREHAIR_3.0` ABI exports; `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
 

@@ -155,7 +155,7 @@ Full end-to-end single-core decode throughput across `10%`, `50%`, and `99%` sim
 
 ## 5. Runtime Multi-ISA Dispatch (x86-64 `Scalar` Through `AVX-512+GFNI`)
 
-All nine isolated runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON_SHA3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, and portable C++20 `Scalar`) emit **bit-exact identical wire packets**. Single-thread `S = 1,408 B`, `50%` loss sweep on the pinned **9980X** ([`results/wh3_final_isa_9980x.csv`](results/wh3_final_isa_9980x.csv)):
+All ten isolated runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON_SHA3`, `ARMv8+Crypto NEON_PMULL`, `ARMv8.0-A NEON`, WebAssembly `WASM_SIMD128`, and portable C++20 `Scalar`) emit **bit-exact identical wire packets**. Single-thread `S = 1,408 B`, `50%` loss sweep on the pinned **9980X** ([`results/wh3_final_isa_9980x.csv`](results/wh3_final_isa_9980x.csv)):
 
 ![Wirehair V3 Multi-ISA Speedup](docs/charts/wh3_isa_speedup.png)
 

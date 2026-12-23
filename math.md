@@ -82,7 +82,7 @@ When $`M_{\mathrm{rx}} = K`$ distinct packets arrive, the binary subsystem $`[G_
 
 | Regime | Source Packets $`K`$ | Index Width | Heavy Rows $`h`$ | Exact Packet Degree | Measured 1T Zero-Copy RAM ($`S = 1{,}408`$ B, 32 Extra Slots) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Compact (`Pc16`) | $`2 \le K \le 58{,}368`$ | `uint16_t` (across all admitted $`0 \le E_{\mathrm{extra}} \le 1{,}024`$) | $`32`$ or $`48`$ | $`6`$ ($`K \le 1{,}024`$), $`5`$ ($`K \ge 1{,}025`$) | $`1.082\times\text{–}1.090\times`$ ($`K = 4\text{K}\text{..}58{,}368`$); $`1.125\times\text{–}1.901\times`$ ($`K = 64\text{..}1\text{K}`$) |
+| Compact (`Pc16`) | $`2 \le K \le 58{,}368`$ | `uint16_t` (across all admitted $`0 \le E_{\mathrm{extra}} \le 1{,}024`$) | $`32`$ or $`48`$ | $`6`$ ($`K \le 1{,}024`$), $`5`$ ($`K \ge 1{,}025`$) | $`1.082\times\text{–}1.090\times`$ ($`K = 4\text{K}\text{..}58{,}368`$); $`1.136\times\text{–}2.137\times`$ ($`K = 64\text{..}1\text{K}`$) |
 | Extended (`Pc32`) | $`58{,}369 \le K \le 262{,}144`$ | `uint32_t` (with 16/17-bit packed pivot tape for $`K \le 60{,}000`$) | $`48`$ | $`5`$ | $`1.089\times\text{–}1.095\times`$ ($`\le 1.090\times`$ through $`K = 60{,}000`$; up to $`369\,\text{MB}`$ messages) |
 
 Continue to **[math_details.md](math_details.md)** for complete proofs, bit-level wire equations, and literature references, or inspect **[proofs/wirehair_v3_bounds/](proofs/wirehair_v3_bounds/README.md)** for the 18-theorem Lean 4 formalization.

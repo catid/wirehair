@@ -1437,7 +1437,7 @@ uint64_t wh3_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t msg_le) noexcept {
 // Applying the per-K offset via XOR (rather than replacement) ensures:
 //   1. Default `seed == 0` maps deterministically to the certified `offset(K)`
 //      with 100% worst-case 0-overhead multi-loss solvability across K = 2..262,144
-//      (C_all MDS on 2..27, C8..C3 on 28..8,192, C2 on 8,193..262,144; 980 B .rodata).
+//      (C_all MDS on 2..27, C8..C3 on 28..1,024 & 2,049..8,192, C2 on 1,025..2,048 & 8,193..262,144; 980 B .rodata).
 //   2. Distinct caller `seed` values remain 1-to-1 (zero entropy loss or seed aliasing).
 void wh3_derive_prf_keys_konly(uint64_t profile_id,
                                uint32_t seed,

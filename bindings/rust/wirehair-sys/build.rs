@@ -57,6 +57,12 @@ fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
         b.opt_level(2);
     }
 
+    let target_arch_for_link = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch_for_link == "wasm32" || target_arch_for_link == "wasm64" {
+        // Wirehair V3 is freestanding -fno-exceptions -fno-rtti with zero C++ stdlib runtime dependencies.
+        b.cpp_link_stdlib(None);
+    }
+
     if is_msvc {
         b.flag("/std:c++20")
             .flag("/W4")
@@ -437,6 +443,7 @@ fn main() {
         "include/wirehair/wirehair_v3.h",
         "codec/v3/wh3_internal.hpp",
         "codec/v3/wh3_kernels.hpp",
+        "codec/v3/wh3k002_seed_table.hpp",
         "codec/v3/wh3_c_api.cpp",
         "codec/v3/wh3_prf.cpp",
         "codec/v3/wh3_pencil_solver.cpp",
@@ -453,6 +460,7 @@ fn main() {
         "codec/v3/kernels/wh3_kernels_neon.cpp",
         "codec/v3/kernels/wh3_kernels_neon_pmull.cpp",
         "codec/v3/kernels/wh3_kernels_neon_sha3.cpp",
+        "codec/v3/kernels/wh3_kernels_wasm_simd128.cpp",
     ];
     for rel in watch_files {
         let p = root.join(rel);
@@ -465,6 +473,13 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let probe_compiler = cc::Build::new().cpp(true).get_compiler();
     let is_msvc = target_env == "msvc" || probe_compiler.is_like_msvc();
+
+    let wasm_baseline_flags: Vec<String> =
+        if !is_msvc && (target_arch == "wasm32" || target_arch == "wasm64") {
+            probe_supported_flags(&root, is_msvc, &["-mno-simd128", "-mno-relaxed-simd"])
+        } else {
+            Vec::new()
+        };
 
     let x86_baseline_flags: Vec<String> =
         if !is_msvc && (target_arch == "x86_64" || target_arch == "x86") {
@@ -641,6 +656,28 @@ fn main() {
                 }
             }
         }
+    } else if !is_msvc && (target_arch == "wasm32" || target_arch == "wasm64") {
+        println!("cargo:rerun-if-env-changed=WIREHAIR_ENABLE_WASM_SIMD128");
+        let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let has_simd128_feature = target_features.split(',').any(|f| f.trim() == "simd128");
+        let force_simd128 = match env::var("WIREHAIR_ENABLE_WASM_SIMD128") {
+            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+            Err(_) => has_simd128_feature,
+        };
+        if force_simd128 && all_flags_supported(&root, is_msvc, &["-msimd128"]) {
+            let wasm_leaf_flags: &'static [&'static str] =
+                if all_flags_supported(&root, is_msvc, &["-msimd128", "-mno-relaxed-simd"]) {
+                    &["-msimd128", "-mno-relaxed-simd"]
+                } else {
+                    &["-msimd128"]
+                };
+            active_leaves.push(SimdLeaf {
+                lib_name: "wirehair_v3_isa_wasm_simd128",
+                macro_name: "WH3_COMPILED_WASM_SIMD128",
+                file: "kernels/wh3_kernels_wasm_simd128.cpp",
+                flags: wasm_leaf_flags,
+            });
+        }
     } else if target_arch == "aarch64" {
         if all_flags_supported(&root, is_msvc, &["-mcpu=generic"]) {
             arm64_pmull_base_flags.push("-mcpu=generic");
@@ -704,6 +741,9 @@ fn main() {
         .file(v3_dir.join("wh3_pencil_solver.cpp"))
         .file(v3_dir.join("kernels/wh3_kernels_scalar.cpp"));
 
+    for f in &wasm_baseline_flags {
+        core.flag(f);
+    }
     for f in &x86_baseline_flags {
         core.flag(f);
     }
@@ -740,6 +780,9 @@ fn main() {
     for leaf in &active_leaves {
         let mut lb = base_cpp_build(&root, is_msvc);
         lb.file(v3_dir.join(leaf.file));
+        for f in &wasm_baseline_flags {
+            lb.flag(f);
+        }
         for f in &x86_baseline_flags {
             lb.flag(f);
         }

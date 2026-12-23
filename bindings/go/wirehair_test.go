@@ -3,7 +3,11 @@ package wirehair
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
@@ -746,5 +750,108 @@ func TestBindingEdges(t *testing.T) {
 	}
 	if enc.EmitRange(16, 3, nil, int(^uint(0)>>1)) != ErrInvalidSize {
 		t.Fatal("stride overflow")
+	}
+}
+
+func TestCHeaderEnumAndStatusParity(t *testing.T) {
+	if got := ResultString(int32(ErrUnsupportedISA)); got != "WirehairV3_UnsupportedIsa" {
+		t.Fatalf("ResultString(ErrUnsupportedISA) = %q, want WirehairV3_UnsupportedIsa", got)
+	}
+	if got := ErrUnsupportedISA.Error(); got != "WirehairV3_UnsupportedIsa" {
+		t.Fatalf("ErrUnsupportedISA.Error() = %q, want WirehairV3_UnsupportedIsa", got)
+	}
+	if got := ResultString(-1); got != "WirehairV3_Unknown" {
+		t.Fatalf("ResultString(-1) = %q", got)
+	}
+	if got := ResultString(int32(ErrUnsupportedISA) + 1); got != "WirehairV3_Unknown" {
+		t.Fatalf("ResultString(14) = %q", got)
+	}
+
+	allISAs := []struct {
+		isa    ISAOverride
+		suffix string
+		code   int32
+	}{
+		{ISAAuto, "Auto", 0},
+		{ISAScalar, "Scalar", 1},
+		{ISASSSE3, "SSSE3", 2},
+		{ISAAVX2, "AVX2", 3},
+		{ISAAVX2GFNI, "AVX2_GFNI", 4},
+		{ISAAVX512, "AVX512", 5},
+		{ISAAVX512GFNI, "AVX512_GFNI", 6},
+		{ISANEON, "NEON", 7},
+		{ISANEONPMULL, "NEON_PMULL", 8},
+		{ISANEONSHA3, "NEON_SHA3", 9},
+		{ISAWASMSIMD128, "WASM_SIMD128", 10},
+	}
+	for _, item := range allISAs {
+		if int32(item.isa) != item.code {
+			t.Fatalf("ISA %s = %d, want %d", item.suffix, item.isa, item.code)
+		}
+		name := ActiveISAName(item.isa)
+		plan, err := NewPlan(32, 0, PlanOptions{ISAOverride: item.isa})
+		if plan != nil {
+			_ = plan.Close()
+		}
+		if name != "" {
+			if err != nil {
+				t.Fatalf("ISA %s active (%q) but PlanRequirements failed: %v", item.suffix, name, err)
+			}
+		} else {
+			if err != ErrUnsupportedISA {
+				t.Fatalf("ISA %s inactive but PlanRequirements returned %v, want ErrUnsupportedISA", item.suffix, err)
+			}
+		}
+	}
+
+	hdrPath := filepath.Join("..", "..", "include", "wirehair", "wirehair_v3.h")
+	if data, err := os.ReadFile(hdrPath); err == nil {
+		resultCnt := 0
+		isaCnt := 0
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSuffix(strings.TrimSpace(rawLine), ",")
+			parts := strings.SplitN(line, "=", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			lhs := strings.TrimSpace(parts[0])
+			rhs := strings.TrimSpace(parts[1])
+			if rhs == "0x7fffffff" {
+				continue
+			}
+			if strings.HasPrefix(lhs, "WirehairV3_") && !strings.HasPrefix(lhs, "WirehairV3Regime_") && !strings.HasPrefix(lhs, "WirehairV3Isa_") {
+				v, perr := strconv.Atoi(rhs)
+				if perr != nil {
+					t.Fatalf("parse %s=%s: %v", lhs, rhs, perr)
+				}
+				if got := ResultString(int32(v)); got != lhs {
+					t.Fatalf("ResultString(%d) = %q, want %q", v, got, lhs)
+				}
+				resultCnt++
+			} else if strings.HasPrefix(lhs, "WirehairV3Isa_") {
+				v, perr := strconv.Atoi(rhs)
+				if perr != nil {
+					t.Fatalf("parse %s=%s: %v", lhs, rhs, perr)
+				}
+				suffix := strings.TrimPrefix(lhs, "WirehairV3Isa_")
+				found := false
+				for _, item := range allISAs {
+					if item.suffix == suffix && item.code == int32(v) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("C header %s=%d missing or mismatched in Go ISAOverride", lhs, v)
+				}
+				isaCnt++
+			}
+		}
+		if resultCnt != 14 {
+			t.Fatalf("parsed %d WirehairV3Result enumerators, want 14", resultCnt)
+		}
+		if isaCnt != len(allISAs) {
+			t.Fatalf("parsed %d WirehairV3IsaOverride enumerators, want %d", isaCnt, len(allISAs))
+		}
 	}
 }

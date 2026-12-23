@@ -159,10 +159,10 @@ impl std::error::Error for Error {}
 
 /// Return the static result name string for any raw `WirehairV3Result` code.
 pub fn result_string(code: sys::WirehairV3Result) -> &'static str {
-    if !(sys::WirehairV3_Success..=sys::WirehairV3_NotReady).contains(&code) {
+    if !(sys::WirehairV3_Success..=sys::WirehairV3_UnsupportedIsa).contains(&code) {
         return "WirehairV3_Unknown";
     }
-    // SAFETY: `code` is validated to be a defined `WirehairV3Result` enumerator (`0..=12`),
+    // SAFETY: `code` is validated to be a defined `WirehairV3Result` enumerator (`0..=13`),
     // and `wirehair_v3_result_string` returns a static NUL-terminated ASCII literal.
     let ptr = unsafe { sys::wirehair_v3_result_string(code) };
     if ptr.is_null() {
@@ -215,8 +215,10 @@ pub enum IsaOverride {
     Neon,
     /// ARMv8-A NEON + 64-bit Polynomial Multiply (`PMULL64` / `+aes`).
     NeonPmull,
-    /// ARMv8 NEON with PMULL and SHA3.
+    /// ARMv8 NEON with PMULL and SHA3 (`EOR3`).
     NeonSha3,
+    /// WebAssembly `SIMD128` (`v128`).
+    WasmSimd128,
 }
 
 impl IsaOverride {
@@ -230,8 +232,9 @@ impl IsaOverride {
             Self::Avx512 => sys::WirehairV3Isa_AVX512,
             Self::Avx512Gfni => sys::WirehairV3Isa_AVX512_GFNI,
             Self::Neon => sys::WirehairV3Isa_NEON,
-            Self::NeonSha3 => sys::WirehairV3Isa_NEON_SHA3,
             Self::NeonPmull => sys::WirehairV3Isa_NEON_PMULL,
+            Self::NeonSha3 => sys::WirehairV3Isa_NEON_SHA3,
+            Self::WasmSimd128 => sys::WirehairV3Isa_WASM_SIMD128,
         }
     }
 }
@@ -2255,5 +2258,74 @@ mod tests {
             EncoderPlan::new(48, 7, bad_opts).unwrap_err(),
             Error::InvalidInput
         );
+    }
+
+    #[test]
+    fn c_header_enum_and_status_parity() {
+        assert_eq!(result_string(sys::WirehairV3_UnsupportedIsa), "WirehairV3_UnsupportedIsa");
+        assert_eq!(Error::UnsupportedIsa.as_str(), "WirehairV3_UnsupportedIsa");
+        assert_eq!(format!("{}", Error::UnsupportedIsa), "WirehairV3_UnsupportedIsa");
+        assert_eq!(result_string(-1), "WirehairV3_Unknown");
+        assert_eq!(result_string(sys::WirehairV3_UnsupportedIsa + 1), "WirehairV3_Unknown");
+
+        let all_isas = [
+            (IsaOverride::Auto, "Auto", 0),
+            (IsaOverride::Scalar, "Scalar", 1),
+            (IsaOverride::Ssse3, "SSSE3", 2),
+            (IsaOverride::Avx2, "AVX2", 3),
+            (IsaOverride::Avx2Gfni, "AVX2_GFNI", 4),
+            (IsaOverride::Avx512, "AVX512", 5),
+            (IsaOverride::Avx512Gfni, "AVX512_GFNI", 6),
+            (IsaOverride::Neon, "NEON", 7),
+            (IsaOverride::NeonPmull, "NEON_PMULL", 8),
+            (IsaOverride::NeonSha3, "NEON_SHA3", 9),
+            (IsaOverride::WasmSimd128, "WASM_SIMD128", 10),
+        ];
+        for (isa, c_suffix, expected_val) in all_isas {
+            assert_eq!(isa.to_raw(), expected_val, "IsaOverride::{c_suffix} value mismatch");
+            let opts = PlanOptions::default().with_isa_override(isa);
+            match active_isa_name(isa) {
+                Some(name) => {
+                    assert!(!name.is_empty());
+                    assert!(EncoderPlan::requirements(32, 0, opts).is_ok());
+                }
+                None => {
+                    assert_eq!(
+                        EncoderPlan::requirements(32, 0, opts).unwrap_err(),
+                        Error::UnsupportedIsa
+                    );
+                }
+            }
+        }
+
+        let hdr_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../include/wirehair/wirehair_v3.h");
+        if hdr_path.is_file() {
+            let hdr = std::fs::read_to_string(&hdr_path).expect("read wirehair_v3.h");
+            let mut result_cnt = 0usize;
+            let mut isa_cnt = 0usize;
+            for line in hdr.lines() {
+                let trimmed = line.trim().trim_end_matches(',');
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    let name = lhs.trim();
+                    let val_str = rhs.trim();
+                    if val_str == "0x7fffffff" {
+                        continue;
+                    }
+                    if name.starts_with("WirehairV3_") && !name.starts_with("WirehairV3Regime_") && !name.starts_with("WirehairV3Isa_") {
+                        let code: i32 = val_str.parse().expect("result int");
+                        assert_eq!(result_string(code), name, "result_string({code}) vs C header");
+                        result_cnt += 1;
+                    } else if let Some(suffix) = name.strip_prefix("WirehairV3Isa_") {
+                        let code: i32 = val_str.parse().expect("isa int");
+                        let found = all_isas.iter().find(|(_, s, _)| *s == suffix).expect("missing Rust IsaOverride variant");
+                        assert_eq!(found.2, code, "C header WirehairV3Isa_{suffix} value drift");
+                        isa_cnt += 1;
+                    }
+                }
+            }
+            assert_eq!(result_cnt, 14, "expected 14 WirehairV3Result values (0..=13)");
+            assert_eq!(isa_cnt, all_isas.len(), "WirehairV3IsaOverride count drift");
+        }
     }
 }

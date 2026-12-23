@@ -125,9 +125,9 @@ and authenticated reconstruction, implemented in the open-source Lynx
 C/C++ library (\url{https://github.com/catid/lynx}). We give explicit algorithms,
 conditions for correctness, finite-parameter certificates, and
 reproducible measurement coordinates. The accompanying formalization
-inventory comprises 72 native Lean 4 theorem declarations across
+inventory comprises 82 native Lean 4 theorem declarations across
 three repository proof packages (18 in \code{WirehairV3Bounds},
-35 in \code{TowerLchShardEc}, and 19 in \code{TransposedParityMds}). We distinguish algebraic guarantees, exhaustive
+38 in \code{TowerLchShardEc}, and 26 in \code{TransposedParityMds}). We distinguish algebraic guarantees, exhaustive
 finite checks, statistical models, measured results, and proposed
 generalizations throughout.
 \end{abstract}
@@ -326,8 +326,8 @@ a binary row with
 The extension generator $\theta$ occurs only in the final check layer.
 
 \paragraph{Deterministic packet supports.}
-The standard profile word is $\hex{574856334B303031}$, denoting
-\code{WHV3K001}. The initial SipHash-2-4 key words are the profile
+The standard profile word is $\hex{574856334B303032}$, denoting
+\code{WHV3K002}. The initial SipHash-2-4 key words are the profile
 and $\mathrm{seed}+2^{32}K$. Hash the integer ASCII domain words
 \code{WH3MSTR0} and \code{WH3MSTR1} to derive the master key.
 Under that key hash the paired domains
@@ -799,7 +799,7 @@ $R\binom{M-d}{K-1-d}\le(K+t-1)\binom{M}{K-1}$.
 Simplification gives the result. The remaining case has zero
 left binomial coefficient. (A machine-checked formalization of
 Theorem~\ref{thm:ceiling} resides in the companion streaming proof
-package of Paper~2 outside this paper's 72-declaration inventory.)
+package of Paper~2 outside this paper's 82-declaration inventory.)
 \end{proof}
 
 \begin{theorem}[Pencil nonvanishing and recovery]
@@ -944,7 +944,7 @@ Offsets & Representation & Meaning\\
 \midrule
 0--3 & Four bytes & ASCII \code{WHV3}\\
 4--7 & Unsigned 32-bit & Encoding version 1\\
-8--15 & Unsigned 64-bit & Profile ID $\hex{574856334B303031}$\\
+8--15 & Unsigned 64-bit & Profile ID $\hex{574856334B303032}$\\
 16--23 & Unsigned 64-bit & Message length $B_{\rm msg}$\\
 24--27 & Unsigned 32-bit & Nominal packet length $S$\\
 28--31 & Unsigned 32-bit & Seed\\
@@ -1897,7 +1897,7 @@ The zero-silent-miscorrection guarantee is confined to its
 stated radius.
 
 \paragraph{Complete TowerLchShardEc declaration inventory.}
-All 35 names below are relative to namespace
+All 38 names below are relative to namespace
 \code{TowerLchShardEc}. Their numbering follows the comparator
 manifest.
 
@@ -1954,6 +1954,12 @@ manifest.
 \ledger{C33}{narrow\_prefix\_annihilated\_moments\_and\_hankel}{Cauchy-to-moment conversion, known-erasure annihilation over $t+|I_{\rm er}|<m$, and stacked degree minimality and monic locator uniqueness across all $t+L<2h$ equations for $u_{\rm act}\le h$ injective active roots with nonzero retained-column contributions.}
 \ledger{C34}{multiLane\_adversarial\_fallback\_step\_and\_prefix\_retention}{Strict discovery progress and uniqueness on already verified lanes under support enlargement.}
 \ledger{C35}{char2\_frobenius\_newton\_and\_subfield\_gcd\_split}{Characteristic-two reciprocal doubling, subfield and conjugate root isolation, and bounded basis-trace splitting.}
+
+\smallskip
+\noindent\textbf{Part VII. Closed-form $\GF(16)$ trace repair and finrank cut bounds, three declarations.}
+\ledger{C36}{gf16\_closed\_form\_trace\_repair\_quotient}{Derivative-free $\GF(16)$ multi-erasure trace-repair quotient degree bound, subfield invariance, erasure isolation, and closed-form shortened dual byte recovery whenever $16|E|\le R$.}
+\ledger{C37}{trace\_repair\_redundant\_bit\_finrank\_bound}{Null-erasure subspace dimension bound $\dim_{\F_2}\mathcal{N}\ge d-(p+b_{\rm field})|E|$ and helper transmission dimension ceiling with $960$-bit and $472$-bit specializations.}
+\ledger{C38}{nonvacuous\_gf256\_trace\_repair\_192\_64\_h4\_cut}{Constructive $\GF(256)$ ($192+64$, $h=4$) $96$-dimensional subspace witness achieving $\le 960$ helper bits across every four-erasure pattern.}
 }
 
 For C33, moment weighting of an $m$-row clean Cauchy prefix uses the
@@ -2417,7 +2423,7 @@ $x_{i_{\rm err}}^j\delta$ across $0\le j<5$ (arbitrary independent
 corruption of the five aggregated moments lies outside the theorem).
 
 \paragraph{Complete TransposedParityMds declaration inventory.}
-All 19 names are relative to \code{TransposedParityMds}.
+All 26 names are relative to \code{TransposedParityMds}.
 
 {\footnotesize
 \ledger{L01}{transposed\_parity\_mds\_unique\_recovery}{Finite-field power-of-two dimension ($a=2^d$) uniqueness in Theorem~\ref{thm:transpose} under MDS $V$, unit column sums of $V,U,P$, and $\deg\min_F(\gamma^2)=a$.}
@@ -2439,6 +2445,13 @@ All 19 names are relative to \code{TransposedParityMds}.
 \ledger{L17}{nonvacuous\_flat\_T16\_64\_plus\_16}{Existential $F_8=\GF(256)$ Vandermonde witness satisfying the $64+16$ Flat-T16 MDS, systematic, and flat-repair hypotheses.}
 \ledger{L18}{nonvacuous\_flat\_T8\_64\_plus\_16}{Constructive $\GF(256)$ witness for $64+16$ Flat-T8 with eight omitted foreign helpers per group and invertible projections.}
 \ledger{L19}{nonvacuous\_rack\_T8\_64\_plus\_16}{Constructive balanced $\GF(256)$ Rack-T8 witness with distinct nonzero labels and four-moment repair projections.}
+\ledger{L20}{mr2\_gf8\_mother\_curve\_block\_symmetry\_and\_rank}{Profile~311 ($20+2+3$) involutory shear, block symmetry, $40$-multiply shared-product encoding identity, and $3\times3$ pivot-difference nonsingularity over $\F_{16}\subset\GF(256)$.}
+\ledger{L21}{mr3\_gf8\_coset\_hyperplane\_exclusion\_and\_rank}{Profile~312 ($21+3+3$) index-two hyperplane coset-sum exclusion preventing $(1,1,1)$ three-group tag cancellation alongside $(3,0,0)$ and $(2,1,0)$ nonsingularity.}
+\ledger{L22}{nonvacuous\_mr2\_gf256\_20\_2\_3}{Constructive $\GF(256)$ witness for Profile~311 ($20+2+3$) maximally recoverable LRC hypotheses.}
+\ledger{L23}{nonvacuous\_mr3\_gf256\_21\_3\_3}{Constructive $\GF(256)$ witness for Profile~312 ($21+3+3$) maximally recoverable LRC hypotheses.}
+\ledger{L24}{circular\_interleaved\_burst\_recovery\_bound}{Circular group-interleaved ring maximum-burst admissibility across $25/25$ ($20+2+3$) and $27/27$ ($21+3+3$) starts with matching converse.}
+\ledger{L25}{flat\_t16\_slot\_rotation\_horizon\_bound}{Flat-T16 physical slot-rotation stripe-horizon collision ceiling $\le\lceil W/16\rceil$ and $2495/128\,S$ cycle mean.}
+\ledger{L26}{clay64\_sixty\_six\_runs\_five\_extent\_lower\_bound}{Sixty-four-plane three-axis Clay partial-read minimax lower bound ($\ge 5$ extents) and matching five-extent bijection.}
 }
 
 The three non-vacuity theorems establish feasibility over $\GF(256)$:
@@ -3048,6 +3061,8 @@ Moebius, Forney and degree tests\\
 Symbolic non-vacuity witnesses\\
 \code{TowerLchShardEc} & C23--C35 &13&
 Cauchy, updates, transforms, rank and solvers\\
+\code{TowerLchShardEc} & C36--C38 &3&
+Closed-form $\GF(16)$ trace repair and finrank cut bounds\\
 \code{TransposedParityMds} & L01--L06 &6&
 MDS, systematic encoding and determinant identities\\
 \code{TransposedParityMds} & L07--L10 &4&
@@ -3056,9 +3071,11 @@ Flat repair uniqueness and volumes\\
 Rack repair and remote error conditions\\
 \code{TransposedParityMds} & L17--L19 &3&
 Finite-field existence witnesses\\
+\code{TransposedParityMds} & L20--L26 &7&
+Byte-field MR-LRC mother curves and storage layout bounds\\
 \midrule
-\textbf{Native total}&&\textbf{72}&
-$18+35+19$ advertised declarations\\
+\textbf{Native total}&&\textbf{82}&
+$18+38+26$ advertised declarations\\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -3067,8 +3084,9 @@ The Wirehair package advertises 18 theorems and 17 public
 definitions (16 \code{def} declarations and one \code{abbrev}),
 accompanied by 18 constructive ground witnesses in
 \code{AxiomAudit.lean} and zero \code{native\_decide} dependencies.
-The Cheetah package advertises 35 theorems and provides 12 core
-definitions. The Lynx package advertises 19 theorems.
+The Cheetah package advertises 38 theorems and provides 12 core
+definitions. The Lynx package advertises 26 theorems and provides 23
+public definitions.
 
 Each proof package contains \code{Challenge.lean},
 \code{Solution.lean}, the namespace implementation modules,

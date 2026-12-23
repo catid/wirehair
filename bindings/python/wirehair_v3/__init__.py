@@ -104,6 +104,7 @@ class IsaOverride(IntEnum):
     NEON = 7
     NEON_PMULL = 8
     NEON_SHA3 = 9
+    WASM_SIMD128 = 10
 
 
 def _check_nonbool_int(value: int) -> int:
@@ -121,7 +122,7 @@ def result_string(code: int) -> str:
         ival = idx if type(idx) is int else int.__int__(idx)
     except TypeError:
         return "WirehairV3_Unknown"
-    if ival < int(Result.SUCCESS) or ival > int(Result.NOT_READY):
+    if ival < int(Result.SUCCESS) or ival > int(Result.UNSUPPORTED_ISA):
         return "WirehairV3_Unknown"
     raw = _LIB.wirehair_v3_result_string(ival)
     return raw.decode("ascii") if raw else "WirehairV3_Unknown"
@@ -129,7 +130,7 @@ def result_string(code: int) -> str:
 
 def active_isa_name(isa_override: IsaOverride = IsaOverride.AUTO) -> Optional[str]:
     ival = _check_nonbool_int(isa_override)
-    if ival < int(IsaOverride.AUTO) or ival > int(IsaOverride.NEON_PMULL):
+    if ival < int(IsaOverride.AUTO) or ival > int(IsaOverride.WASM_SIMD128):
         return None
     raw = _LIB.wirehair_v3_active_isa_name(ival)
     return raw.decode("ascii") if raw else None
