@@ -1,2 +1,5 @@
 target/
 Cargo.lock
+LICENSE
+wirehair-sys/LICENSE
+wirehair-sys/_csrc/

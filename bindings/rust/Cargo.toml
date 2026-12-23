@@ -1,12 +1,25 @@
 [package]
-name = "wirehair"
+name = "purrfec-wirehair"
 version = "3.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
-description = "Safe, idiomatic Rust bindings for Wirehair V3 (WIREHAIR_3.0) erasure coding"
+repository = "https://github.com/catid/wirehair"
+homepage = "https://purrfec.com"
+documentation = "https://docs.rs/purrfec-wirehair"
+readme = "README.md"
+description = "Safe, idiomatic Rust bindings for Wirehair V3 (WIREHAIR_3.0) rateless fountain erasure coding"
+keywords = ["fountain-codes", "erasure-coding", "fec", "rateless", "simd"]
+categories = ["algorithms", "encoding", "network-programming", "api-bindings"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "src/**",
+    "examples/**",
+]
 
 [workspace]
 members = ["wirehair-sys"]
 
 [dependencies]
-wirehair-sys = { path = "wirehair-sys" }
+purrfec-wirehair-sys = { version = "3.0.0", path = "wirehair-sys" }

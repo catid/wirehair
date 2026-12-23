@@ -1,4 +1,4 @@
-# Wirehair V3 Rust Bindings (`wirehair` + `wirehair-sys`)
+# Wirehair V3 Rust Bindings (`purrfec-wirehair` + `purrfec-wirehair-sys`)
 
 Zero-CMake, safe, idiomatic Rust bindings for **Wirehair V3 (`WIREHAIR_3.0`)**.
 

@@ -1,11 +1,11 @@
 //! End-to-end Wirehair V3 Rust demo (1T and strip-parallel MT recovery).
 
-use wirehair::{
+use purrfec_wirehair::{
     active_isa_name, DecodeStatus, Decoder, DecoderOptions, Descriptor, Encoder, EncoderOptions,
     IsaOverride, ThreadPool,
 };
 
-fn run_demo(k: u32, block_bytes: u32, workers: u32) -> wirehair::Result<()> {
+fn run_demo(k: u32, block_bytes: u32, workers: u32) -> purrfec_wirehair::Result<()> {
     let message_bytes = u64::from(k) * u64::from(block_bytes) - 17;
     let message: Vec<u8> = (0..message_bytes as usize)
         .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
@@ -75,7 +75,7 @@ fn run_demo(k: u32, block_bytes: u32, workers: u32) -> wirehair::Result<()> {
     Ok(())
 }
 
-fn main() -> wirehair::Result<()> {
+fn main() -> purrfec_wirehair::Result<()> {
     println!(
         "Wirehair V3 Rust demo (active ISA: {})",
         active_isa_name(IsaOverride::Auto).unwrap_or("unknown")
