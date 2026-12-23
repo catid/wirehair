@@ -12,6 +12,8 @@ From a shared session seed and each packet's `32`-bit ID, every repair packet XO
 
 **Why `GF(2⁶⁴)` instead of byte tables?** Standard byte-field (`GF(256)`) fountain codes hit a rank deficit in roughly `1 in 256` (`~0.4%`) exact-`K` decodes, forcing the receiver to wait for extra packets. Wirehair confines dense linear algebra to a tiny `32`- or `48`-row core (even at `K = 262,144`) and solves it as a binary matrix pencil over `GF(2⁶⁴)` with Method-of-Four-Russians (`M4RI`) bit-slicing — dropping exact-`K` rank misses to roughly **1 in 4.5 million** while sustaining multi-GB/s throughput on a single core.
 
+Under the default profile (`seed = 0`), a `980`-byte per-`K` seed exception table goes even further: it guarantees **100% zero-overhead recovery** for every `1`- and `2`-loss pattern across all `K = 2`–`262,144`, every `3`-loss pattern for `K ≤ 1,024` and `2,049`–`8,192`, every `4`- and `5`-loss pattern for `K ≤ 128` and `257`–`512`, and full MDS recovery across all loss patterns for `K ≤ 27`.
+
 ## Wirehair vs. Classical Erasure Codes
 
 | Capability | Wirehair (`WIREHAIR_3.0`) | RFC 6330 RaptorQ | `GF(256)` Reed–Solomon |
@@ -19,7 +21,7 @@ From a shared session seed and each packet's `32`-bit ID, every repair packet XO
 | **Packets per Block (`K`)** | **`2` – `262,144`** | Up to `56,403` | Up to `255` (data + parity) |
 | **Packet / Chunk Size** | **`7 B` – `64 MiB`** | Up to `65,535 B` | Arbitrary |
 | **Repair Packet Supply** | Rateless (on demand) | Rateless (on demand) | Fixed parity count |
-| **Exact-`K` Rank Miss Rate** | **`~1 in 4.5M`** (`GF(2⁶⁴)` pencil) | `~1 in 300` (`GF(256)` core) | `0` (fixed Cauchy/Vandermonde) |
+| **Exact-`K` Rank Miss Rate** | **`0`** (`1`–`2` losses, all `K`); **`~1 in 4.5M`** general | `~1 in 300` (`GF(256)` core) | `0` (fixed Cauchy/Vandermonde) |
 | **1-Core Speed (`1,408 B`, `50%` loss)** | **`~5.2–5.5 GB/s`** | `~1.1–2.4 GB/s` | `N/A` above `255` packets |
 
 ## Performance at a Glance
@@ -62,7 +64,7 @@ int main() {
 
   wirehair::Descriptor desc{};
   if (wirehair_v3_descriptor_init(&desc, WIREHAIR_V3_PROFILE_DEFAULT,
-                                  msg.size(), 1408u, 1u) != WirehairV3_Success) return 1;
+                                  msg.size(), 1408u, 0u) != WirehairV3_Success) return 1;
 
   wirehair::Encoder enc;
   wirehair::Decoder dec;
