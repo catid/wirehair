@@ -13,3 +13,4 @@ wirehair_v3/_slot_buffer*.pyd
 wirehair_v3/_wh3_support*.so
 wirehair_v3/_wh3_support*.dylib
 wirehair_v3/_wh3_support*.pyd
+_csrc/
