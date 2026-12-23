@@ -98,7 +98,7 @@ noncomputable def companionPolyF2 (L : ℕ) (c : Fin (L + 1) → ZMod 2) :
   Polynomial.X ^ (L + 1) + ∑ j : Fin (L + 1), Polynomial.C (c j) * Polynomial.X ^ j.1
 
 /-- Wirehair V3's $L$-shift Horner fold $t_0 = \sum_{j=0}^{L} \theta^j y_j$
-(`codec/v3/wh3_pencil_solver.cpp:4188-4191`). -/
+(`codec/v3/wh3_pencil_solver.cpp:4195-4198`). -/
 def krylovHornerFold {R : Type*} [CommRing R] (θ : R) :
     ∀ {n : ℕ}, (Fin (n + 1) → R) → R
   | 0, y => y 0
@@ -106,7 +106,7 @@ def krylovHornerFold {R : Type*} [CommRing R] (θ : R) :
 
 /-- Wirehair V3's $L$-shift backward companion recurrence
 $x_L = x_{\mathrm{top}}$, $x_j = \theta x_{j+1} + c_{j+1} x_{\mathrm{top}} + y_{j+1}$
-(`codec/v3/wh3_pencil_solver.cpp:4201-4210`). -/
+(`codec/v3/wh3_pencil_solver.cpp:4208-4217`). -/
 def krylovBackwardSolve {R : Type*} [CommRing R] [Algebra (ZMod 2) R] (θ : R) :
     ∀ {n : ℕ}, (Fin (n + 1) → ZMod 2) → (Fin (n + 1) → R) → R → (Fin (n + 1) → R)
   | 0, _, _, xTop => fun _ => xTop
@@ -115,7 +115,7 @@ def krylovBackwardSolve {R : Type*} [CommRing R] [Algebra (ZMod 2) R] (θ : R) :
     Fin.cons (θ * tail 0 + algebraMap (ZMod 2) R (c 1) * xTop + y 1) tail
 
 /-- Multi-chain upper block-triangular Krylov companion matrix on
-$\Sigma_{i : \mathrm{Fin}\,c} \mathrm{Fin}(d_i + 1)$ (`codec/v3/wh3_pencil_solver.cpp:4170-4212`):
+$\Sigma_{i : \mathrm{Fin}\,c} \mathrm{Fin}(d_i + 1)$ (`codec/v3/wh3_pencil_solver.cpp:4177-4218`):
 diagonal block $i$ is `companionMatrixF2 (d i) (coeff i)`, while off-diagonal block $(i_1, i_2)$
 ($i_1 < i_2$) is nonzero exclusively in the final column $j_2 = d_{i_2}$ (`earlier i₁ i₂`). -/
 def upperCompanionChainMatrix {c : ℕ} (d : Fin c → ℕ)
@@ -397,7 +397,7 @@ theorem upper_companion_chain_decomposition_bounds_and_det
 When $p_i(\theta) p_{\mathrm{inv}, i} = 1$ for each chain $0 \le i < c$, the coupled system
 $(\mathrm{upperCompanionChainMatrix}(d, \mathrm{coeff}, \mathrm{earlier}) + \theta I) x = y$ has
 a unique global solution over $R$, characterized by reverse-chain 1-multiply companion solves
-with `earlier` final-column XOR updates (`wh3_pencil_solver.cpp:4170-4212`). -/
+with `earlier` final-column XOR updates (`wh3_pencil_solver.cpp:4177-4218`). -/
 theorem multi_chain_reverse_backsubstitution_equivalence
     {R : Type*} [CommRing R] [Algebra (ZMod 2) R]
     {c : ℕ} (θ : R) (d : Fin c → ℕ)

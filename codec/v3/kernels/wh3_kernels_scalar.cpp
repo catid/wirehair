@@ -2128,16 +2128,18 @@ uint32_t detect_arm64_caps_uncached() noexcept {
     if (elf_aux_info(kAtHwcap, &hwcap, sizeof(hwcap)) == 0) {
         if (hwcap & (1UL << 4)) caps |= kArmPmull;
 #ifdef HWCAP_SHA3
-        if ((caps & kArmPmull) && (hwcap & HWCAP_SHA3)) caps |= kArmSha3;
+        constexpr unsigned long kBsdHwcapSha3 = HWCAP_SHA3;
+#else
+        constexpr unsigned long kBsdHwcapSha3 = (1UL << 17);
 #endif
+        if ((caps & kArmPmull) && (hwcap & kBsdHwcapSha3)) caps |= kArmSha3;
     }
 #elif defined(_WIN32) && !defined(WH3_FREESTANDING_AUDIT) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__)
     constexpr DWORD kPfArmV8Crypto = 30u;
+    constexpr DWORD kPfArmSha3     = 64u;
     if (IsProcessorFeaturePresent(kPfArmV8Crypto)) {
         caps |= kArmPmull | kArmAes;
-#ifdef PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
-        if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)) caps |= kArmSha3;
-#endif
+        if (IsProcessorFeaturePresent(kPfArmSha3)) caps |= kArmSha3;
     }
 #endif
     return caps;
@@ -2154,7 +2156,13 @@ inline uint32_t arm64_caps() noexcept {
     }
     return caps;
 #else
-    return detect_arm64_caps_uncached();
+    static std::atomic<uint32_t> cached{0u};
+    uint32_t caps = cached.load(std::memory_order_relaxed);
+    if (caps == 0u) {
+        caps = detect_arm64_caps_uncached();
+        cached.store(caps, std::memory_order_relaxed);
+    }
+    return caps;
 #endif
 }
 #endif

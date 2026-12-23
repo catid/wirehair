@@ -1534,7 +1534,10 @@ uint64_t wirehair_v3_external_output_bytes(uint64_t message_bytes, uint32_t bloc
     WirehairV3Descriptor desc{};
     if (wirehair_v3_descriptor_init(&desc, 0, message_bytes, block_bytes, 0) != WirehairV3_Success)
         return 0;
-    return ((message_bytes - 1) / block_bytes + 1) * block_bytes;
+    const uint64_t total = ((message_bytes - 1) / block_bytes + 1) * block_bytes;
+    if (total > static_cast<uint64_t>(~size_t{0u}))
+        return 0;
+    return total;
 }
 
 WirehairV3Result wirehair_v3_decoder_requirements(

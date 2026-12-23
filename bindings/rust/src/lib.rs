@@ -563,6 +563,16 @@ impl Drop for AlignedArena {
     }
 }
 
+fn alloc_zeroed_bytes(total: usize, max_bytes: usize) -> Result<Vec<u8>> {
+    if total > max_bytes {
+        return Err(Error::InvalidSize);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| Error::InvalidSize)?;
+    buf.resize(total, 0u8);
+    Ok(buf)
+}
+
 struct WorkState {
     epoch: u64,
     task_count: u32,
@@ -1516,7 +1526,7 @@ impl Decoder {
             let total = (desc.block_count() as usize)
                 .checked_mul(desc.block_bytes() as usize)
                 .ok_or(Error::InvalidSize)?;
-            Some(vec![0u8; total])
+            Some(alloc_zeroed_bytes(total, isize::MAX as usize)?)
         } else {
             None
         };
@@ -1651,7 +1661,7 @@ impl Decoder {
     /// Copy the exact decoded message.
     pub fn recover(&self) -> Result<Vec<u8>> {
         let len = usize::try_from(self.desc.message_bytes()).map_err(|_| Error::InvalidSize)?;
-        let mut out = vec![0u8; len];
+        let mut out = alloc_zeroed_bytes(len, isize::MAX as usize)?;
         let written = self.recover_into(&mut out)?;
         out.truncate(written);
         Ok(out)
@@ -2258,6 +2268,20 @@ mod tests {
             EncoderPlan::new(48, 7, bad_opts).unwrap_err(),
             Error::InvalidInput
         );
+    }
+
+    #[test]
+    fn external_output_alloc_guard_rejects_above_isize_max_without_panic() {
+        assert_eq!(
+            alloc_zeroed_bytes(0x8000_0000usize, 0x7FFF_FFFFusize),
+            Err(Error::InvalidSize)
+        );
+        assert_eq!(
+            alloc_zeroed_bytes(usize::MAX, isize::MAX as usize),
+            Err(Error::InvalidSize)
+        );
+        let ok = alloc_zeroed_bytes(64, 64).expect("64 bytes fits");
+        assert_eq!(ok.len(), 64);
     }
 
     #[test]

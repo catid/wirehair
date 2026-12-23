@@ -124,6 +124,10 @@ export declare class WirehairEncoderPlan {
     readonly handle: number;
     readonly isaOverride: WirehairIsaOverrideCode;
     constructor(wasm: WirehairWasm, options: WirehairPlanOptions);
+    /**
+     * Invalidates `handle` for new `WirehairEncoder` creations immediately and releases the
+     * underlying WASM arena once all attached `WirehairEncoder` instances have been destroyed.
+     */
     destroy(): void;
 }
 

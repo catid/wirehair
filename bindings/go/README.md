@@ -1,6 +1,6 @@
 # Wirehair V3 Go Bindings (`bindings/go`)
 
-Idiomatic cgo bindings for **Wirehair V3 (`WIREHAIR_3.0`)** covering all 26 C99 exports (including reusable $`K`$-only `EncoderPlan` and Direct-Form $`W`$ tiny-$`K`$ emission across supported ISA backends) with zero external Go dependencies, strict per-TU SIMD ISA isolation, `cgocheck=2` compliance, and native C++ POSIX strip-parallel MT execution (`1..63` workers).
+Idiomatic cgo bindings for **Wirehair V3 (`WIREHAIR_3.0`)** covering all 26 C99 exports (including reusable `K`-only `EncoderPlan` and Direct-Form `W` tiny-`K` emission across supported ISA backends) with zero external Go dependencies, strict per-TU SIMD ISA isolation, `cgocheck=2` compliance, and native C++ POSIX strip-parallel MT execution (`1..63` workers).
 
 ## Build, Test & Run
 

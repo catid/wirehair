@@ -73,7 +73,7 @@ FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
     r"^(v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(1|256)[a-z0-9]*|"
     r"pshufb|palignr|pabs[bwd]|pmaddubsw|phadd[wd]|phaddsw|phsub[wd]|phsubsw|psign[bwd]|pmulhrsw|"
     r"lddqu|movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
-    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?p[sd]|ptest|pmuldq|pmulld|"
     r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
     r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
     r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
@@ -84,6 +84,17 @@ FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
     r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
 )
 FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
+# Scalar/integer extensions not checked by SSSE3 (`SSSE3|SSE4.1|PCLMUL`) or AVX2 (`AVX2|PCLMUL[|GFNI]`) dispatch
+# (note: `rep bsf` = `F3 0F BC`, printed as `tzcnt` by objdump, is architectural NOP-prefixed `BSF` on pre-BMI1 CPUs
+# and GCC `-mtune=generic -mno-bmi` emits it only on proven non-zero operands where `BSF == TZCNT`; `lzcnt` is NOT safe!):
+FORBIDDEN_UNCHECKED_X86_SCALAR_EXT = re.compile(
+    r"^(?:popcnt[wlq]?|lzcnt[wlq]?|crc32[bwlq]?|movbe[wlq]?|"
+    r"adcx[lq]?|adox[lq]?|mulx[lq]?|rorx[lq]?|sarx[lq]?|shlx[lq]?|shrx[lq]?|"
+    r"bextr[lq]?|blsi[lq]?|blsmsk[lq]?|blsr[lq]?|andn[lq]?|pdep[lq]?|pext[lq]?|"
+    r"aes[a-z0-9]*|sha(?:1|256)[a-z0-9]*)$"
+)
+# SSE4.2 SIMD mnemonics not checked by SSSE3 (`SSSE3|SSE4.1|PCLMUL`) dispatch:
+FORBIDDEN_SSE42_SIMD_MNEMONIC = re.compile(r"^(?:pcmpgtq|pcmp[ie]str[im])$")
 # Pure-binary Wirehair V3 uses ONLY `vgf2p8affineqb` for 8x8 binary GF(2) bit-panels — ZERO GF(2^8) mul/inv!
 FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8(?:mulb|affineinvqb)$")
 # Note: 128-bit VEX `vpclmul* %xmm` is Sandy-Bridge AVX+PCLMUL (-mavx -mpclmul);
@@ -1438,11 +1449,16 @@ def check_x86_tu_isa_rules(
                 errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
     elif "avx2_gfni" in tu_name:
         bad_vl = next(
-            (m for m in mnemonics if FORBIDDEN_AVX512VL_MNEM.match(m) or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)),
+            (
+                m for m in mnemonics
+                if FORBIDDEN_AVX512VL_MNEM.match(m)
+                or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)
+                or FORBIDDEN_UNCHECKED_X86_SCALAR_EXT.match(m)
+            ),
             None,
         )
         if bad_vl or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-            errors.append(f"{label}: AVX-512/AVX-512VL/opmask leak '{bad_vl or '%zmm/{%k}'}' in AVX2_GFNI TU")
+            errors.append(f"{label}: AVX-512/AVX-512VL/BMI/POPCNT/opmask leak '{bad_vl or '%zmm/{%k}'}' in AVX2_GFNI TU")
         check_no_evex_bytes()
         for line in asm.splitlines():
             if FORBIDDEN_VPCLMUL256_512_RE.match(line):
@@ -1456,11 +1472,12 @@ def check_x86_tu_isa_rules(
                 if FORBIDDEN_GFNI_MNEMONIC.match(m)
                 or FORBIDDEN_AVX512VL_MNEM.match(m)
                 or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)
+                or FORBIDDEN_UNCHECKED_X86_SCALAR_EXT.match(m)
             ),
             None,
         )
         if bad or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-            errors.append(f"{label}: AVX-512/AVX-512VL/GFNI/opmask leak '{bad or '%zmm/{%k}'}' in AVX2 TU")
+            errors.append(f"{label}: AVX-512/AVX-512VL/GFNI/BMI/POPCNT/opmask leak '{bad or '%zmm/{%k}'}' in AVX2 TU")
         check_no_evex_bytes()
         for line in asm.splitlines():
             if FORBIDDEN_VPCLMUL256_512_RE.match(line):
@@ -1472,12 +1489,14 @@ def check_x86_tu_isa_rules(
                 m for m in mnemonics
                 if FORBIDDEN_GFNI_MNEMONIC.match(m)
                 or FORBIDDEN_AVX512_OPMASK_MNEM.match(m)
+                or FORBIDDEN_UNCHECKED_X86_SCALAR_EXT.match(m)
+                or FORBIDDEN_SSE42_SIMD_MNEMONIC.match(m)
                 or m.startswith("v")
             ),
             None,
         )
         if bad or "%ymm" in asm or "%zmm" in asm or AVX512_OPMASK_RE.search(asm):
-            errors.append(f"{label}: AVX/GFNI/opmask leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
+            errors.append(f"{label}: AVX/GFNI/SSE4.2/BMI/POPCNT/opmask leak '{bad or '%ymm/%zmm'}' in SSSE3 TU")
         check_no_evex_bytes()
     else:
         bad = next((m for m in mnemonics if FORBIDDEN_BASELINE_MNEMONIC_X86.match(m)), None)
@@ -2043,8 +2062,25 @@ def run_parser_selftest() -> None:
            "good 2-vpclmulqdq LLVM krylov fixture falsely flagged")
 
     # P2A-P1-27: Baseline SSE3/SSSE3/SSE4, AVX2 unmasked vpternlogd YMM, standalone kmovw/kxorw, EVEX bytes:
-    for m_bad in ("pabsb", "pmaddubsw", "phaddw", "kmovw", "kxorw"):
+    for m_bad in ("pabsb", "pmaddubsw", "phaddw", "kmovw", "kxorw", "blendps", "blendpd", "blendvps", "blendvpd"):
         expect(bool(FORBIDDEN_BASELINE_MNEMONIC_X86.match(m_bad)), f"baseline x86 missed {m_bad}")
+    for m_ext in ("popcntq", "pext", "shlx", "adcx", "crc32q"):
+        expect(
+            bool(check_x86_tu_isa_rules("ssse3_ext", "wh3_kernels_ssse3.cpp.o", [m_ext], m_ext, {})),
+            f"missed unchecked {m_ext} in SSSE3 TU",
+        )
+        expect(
+            bool(check_x86_tu_isa_rules("avx2_ext", "wh3_kernels_avx2.cpp.o", [m_ext], m_ext, {})),
+            f"missed unchecked {m_ext} in AVX2 TU",
+        )
+        expect(
+            bool(check_x86_tu_isa_rules("avx2g_ext", "wh3_kernels_avx2_gfni.cpp.o", [m_ext], m_ext, {})),
+            f"missed unchecked {m_ext} in AVX2_GFNI TU",
+        )
+    expect(
+        bool(check_x86_tu_isa_rules("ssse3_42", "wh3_kernels_ssse3.cpp.o", ["pcmpgtq"], "pcmpgtq %xmm1, %xmm0", {})),
+        "missed SSE4.2 pcmpgtq in SSSE3 TU",
+    )
     expect(not FORBIDDEN_BASELINE_MNEMONIC_X86.match("incw"), "x86 incw falsely matched baseline x86 ban")
     expect(not FORBIDDEN_BASELINE_MNEMONIC_X86.match("decw"), "x86 decw falsely matched baseline x86 ban")
 

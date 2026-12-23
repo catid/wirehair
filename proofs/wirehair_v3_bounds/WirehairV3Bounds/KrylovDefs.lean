@@ -7,7 +7,7 @@ public import WirehairV3Bounds.Defs
 namespace WirehairV3Bounds
 
 /-- Multi-chain upper block-triangular Krylov companion matrix on
-$\Sigma_{i : \mathrm{Fin}\,c} \mathrm{Fin}(d_i + 1)$ (`codec/v3/wh3_pencil_solver.cpp:4170-4212`):
+$\Sigma_{i : \mathrm{Fin}\,c} \mathrm{Fin}(d_i + 1)$ (`codec/v3/wh3_pencil_solver.cpp:4177-4218`):
 diagonal block $i$ is `companionMatrixF2 (d i) (coeff i)`, while off-diagonal block $(i_1, i_2)$
 ($i_1 < i_2$) is nonzero exclusively in the final column $j_2 = d_{i_2}$ (`earlier i₁ i₂`),
 matching `dep_mask & ((1ULL << start_i) - 1)`. -/

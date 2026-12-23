@@ -3,7 +3,7 @@
 Zero-CMake, safe, idiomatic Rust bindings for **Wirehair V3 (`WIREHAIR_3.0`)**.
 
 - **`wirehair-sys`**: Compiles `codec/v3/` directly via `cc` with strict per-TU ISA isolation (`-std=c++20 -fno-exceptions -fno-rtti -fno-lto`) and exposes all 26 `WIREHAIR_3.0` C99 symbols across supported ISA backends (including runtime-gated `NEON_PMULL`).
-- **`wirehair`**: Zero-`unsafe` public API covering `Descriptor`, reusable $`K`$-only `EncoderPlan` (with Direct-Form $`W`$ tiny-$`K`$ fastpath), `Encoder`, shared `Arc<ThreadPool>`, `Decoder`, RAII zero-copy `ReservedSlot<'a>`, external zero-copy output buffers, and built-in synchronous `1T`/`MT` execution (`1..=63` workers).
+- **`wirehair`**: Zero-`unsafe` public API covering `Descriptor`, reusable `K`-only `EncoderPlan` (with Direct-Form `W` tiny-`K` fastpath), `Encoder`, shared `Arc<ThreadPool>`, `Decoder`, RAII zero-copy `ReservedSlot<'a>`, external zero-copy output buffers, and built-in synchronous `1T`/`MT` execution (`1..=63` workers).
 
 ## Build, Test & Run
 

@@ -1214,5 +1214,114 @@ class TestWirehairV3(unittest.TestCase):
             self.assertEqual(py_isas, c_isas)
 
 
+    def test_message_view_finalizer_disables_atexit(self) -> None:
+        """WIREHAIR-R2-009: Decoder.message_view finalizer sets atexit = False (matching ReservedSlot)."""
+        msg = make_payload(16 * 64, 41)
+        desc = wh3.Descriptor(len(msg), 64, seed=41)
+        repairs: list[tuple[int, bytes]] = []
+        with wh3.Encoder(desc, msg) as enc:
+            pkt_buf = bytearray(64)
+            for r in range(20):
+                n = enc.emit_packet_into(16 + r, pkt_buf)
+                repairs.append((16 + r, bytes(pkt_buf[:n])))
+
+        dec = wh3.Decoder(desc)
+        try:
+            for pid, pkt in repairs:
+                if dec.push_packet(pid, pkt):
+                    break
+            mv = dec.message_view()
+            self.assertEqual(bytes(mv), msg)
+
+            matched = [
+                (fin, info)
+                for fin, info in list(weakref.finalize._registry.items())
+                if getattr(info, "func", None) == dec._release_lease_only
+            ]
+            self.assertEqual(len(matched), 1)
+            self.assertFalse(matched[0][0].atexit)
+            self.assertFalse(matched[0][1].atexit)
+
+            del matched
+            mv.release()
+            del mv
+            gc.collect()
+        finally:
+            dec.close()
+
+    def test_writable_buffer_unpinned_on_error_for_resize_retry(self) -> None:
+        """Astra-R2: Failing *_into calls must release PEP-3118 export before unwinding into exc.__traceback__."""
+        msg = make_payload(16 * 64, 77)
+        desc = wh3.Descriptor(len(msg), 64, seed=77)
+        with wh3.Encoder(desc, msg) as enc, wh3.Decoder(desc) as dec:
+            for pid in range(16):
+                self.assertEqual(dec.push_packet(pid, enc.emit_packet(pid)), pid == 15)
+
+            # 1. emit_packet_into: resize inside live `except WirehairError as exc:` block
+            buf = bytearray(8)
+            try:
+                enc.emit_packet_into(0, buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                buf.extend(b"\x00" * 56)
+                self.assertEqual(enc.emit_packet_into(0, buf), 64)
+                self.assertEqual(bytes(buf), msg[:64])
+
+            # 2. emit_repair_into
+            buf = bytearray(8)
+            try:
+                enc.emit_repair_into(16, buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                buf.extend(b"\x00" * 56)
+                self.assertEqual(enc.emit_repair_into(16, buf), 64)
+
+            # 3. emit_range_into
+            buf = bytearray(8)
+            try:
+                enc.emit_range_into(16, 2, buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                buf.extend(b"\x00" * 120)
+                enc.emit_range_into(16, 2, buf)
+
+            # 4. emit_repairs_into
+            ids = array("I", [16, 17])
+            buf = bytearray(8)
+            try:
+                enc.emit_repairs_into(ids, buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                ids.append(18)
+                buf.extend(b"\x00" * (3 * 64 - 8))
+                enc.emit_repairs_into(ids, buf)
+
+            # 5. recover_into
+            buf = bytearray(8)
+            try:
+                dec.recover_into(buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                buf.extend(b"\x00" * (len(msg) - 8))
+                self.assertEqual(dec.recover_into(buf), len(msg))
+                self.assertEqual(bytes(buf), msg)
+
+            # 6. recover_block_into
+            buf = bytearray(8)
+            try:
+                dec.recover_block_into(3, buf)
+                self.fail("expected BUFFER_TOO_SMALL")
+            except wh3.WirehairError as exc:
+                self.assertEqual(exc.result, wh3.Result.BUFFER_TOO_SMALL)
+                buf.extend(b"\x00" * 56)
+                self.assertEqual(dec.recover_block_into(3, buf), 64)
+                self.assertEqual(bytes(buf), msg[3 * 64 : 4 * 64])
+
+
 if __name__ == "__main__":
     unittest.main()

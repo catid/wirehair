@@ -150,6 +150,8 @@ export class WirehairEncoderPlan {
 
         this._ctx = ctx;
         this._arena = null;
+        this._refCount = 1;
+        this._destroyed = false;
         this.handle = 0;
 
         try {
@@ -188,12 +190,28 @@ export class WirehairEncoderPlan {
         }
     }
 
-    destroy() {
-        if (this._arena) {
-            this._arena.free();
-            this._arena = null;
+    _retain() {
+        if (this._destroyed || !this.handle) {
+            throw new TypeError('plan must be a live WirehairEncoderPlan');
         }
+        this._refCount += 1;
+    }
+
+    _release() {
+        if (this._refCount > 0) {
+            this._refCount -= 1;
+            if (this._refCount === 0 && this._arena) {
+                this._arena.free();
+                this._arena = null;
+            }
+        }
+    }
+
+    destroy() {
+        if (this._destroyed) return;
+        this._destroyed = true;
         this.handle = 0;
+        this._release();
     }
 }
 
@@ -217,6 +235,7 @@ export class WirehairEncoder {
         this._arena = null;
         this._outBuf = null;
         this._idsBuf = null;
+        this._plan = null;
         this._batchCap = 0;
         this.handle = 0;
 
@@ -225,21 +244,44 @@ export class WirehairEncoder {
             if (message !== undefined && !(message instanceof Uint8Array)) {
                 throw new TypeError('message must be a Uint8Array when provided');
             }
+            if (message && message.buffer && message.buffer.detached === true) {
+                throw new TypeError('message ArrayBuffer is detached');
+            }
             const srcPtrIn = assertU32(messagePtr, 'messagePtr');
             if (!message && srcPtrIn === 0) {
                 throw new TypeError('WirehairEncoder requires either message (Uint8Array) or non-zero messagePtr');
             }
+            if (message && srcPtrIn !== 0) {
+                throw new TypeError('WirehairEncoder accepts either message or messagePtr, not both');
+            }
+            // WIREHAIR-R2-005: Capture WASM-backed message offset/length BEFORE any allocAligned()
+            // call can grow `ctx.memory` and detach `message.buffer`.
+            const msgIsOwnWasm = Boolean(message && message.buffer === ctx.memory.buffer);
+            const msgOwnOffset = msgIsOwnWasm ? (message.byteOffset >>> 0) : 0;
+            const msgOwnLength = msgIsOwnWasm ? (message.byteLength >>> 0) : 0;
             const msgLenBig = message ? BigInt(message.byteLength) : assertU64BigInt(messageBytes, 'messageBytes');
+            if (srcPtrIn !== 0) {
+                const memBytes = BigInt(ctx.memory.buffer.byteLength);
+                if (msgLenBig <= 0n || BigInt(srcPtrIn) + msgLenBig > memBytes) {
+                    throw new RangeError(
+                        `messagePtr (${srcPtrIn}) + messageBytes (${String(msgLenBig)}) exceeds WASM linear memory (${String(memBytes)})`
+                    );
+                }
+            }
             const blockBytesU32 = assertU32(blockBytes, 'blockBytes');
             const seedU32 = assertU32(seed, 'seed');
             const profU64 = assertU64BigInt(profileId, 'profileId');
             const isaU32 = assertU32(isaOverride, 'isaOverride');
             const batchCapIn = assertU32(maxBatchPackets, 'maxBatchPackets');
 
+            let planHandle = 0;
             if (plan !== null) {
-                if (!(plan instanceof WirehairEncoderPlan) || !plan.handle) {
-                    throw new TypeError('plan must be a live WirehairEncoderPlan');
+                if (!(plan instanceof WirehairEncoderPlan) || plan._ctx !== ctx || !plan.handle || plan._destroyed) {
+                    throw new TypeError('plan must be a live WirehairEncoderPlan from the same WirehairWasm instance');
                 }
+                planHandle = plan.handle;
+                plan._retain();
+                this._plan = plan;
             }
 
             this._desc = ctx.allocAligned(WIREHAIR_DESCRIPTOR_BYTES, 16);
@@ -252,8 +294,8 @@ export class WirehairEncoder {
             ctx.writeEncoderOptions(ctx.OFF_OPTS, isaU32);
 
             let rc;
-            if (plan) {
-                rc = ctx.ex.wirehair_v3_encoder_requirements_with_plan(plan.handle, this._desc.ptr, ctx.OFF_OPTS, ctx.OFF_REQ);
+            if (planHandle) {
+                rc = ctx.ex.wirehair_v3_encoder_requirements_with_plan(planHandle, this._desc.ptr, ctx.OFF_OPTS, ctx.OFF_REQ);
                 checkStatus(ctx.ex, ctx.memory, rc, 'wirehair_v3_encoder_requirements_with_plan');
             } else {
                 rc = ctx.ex.wirehair_v3_encoder_requirements(this._desc.ptr, ctx.OFF_OPTS, ctx.OFF_REQ);
@@ -267,14 +309,24 @@ export class WirehairEncoder {
             this._arena = ctx.allocAligned(this.requirements.arenaBytes, this.requirements.arenaAlignment);
             let srcPtr = srcPtrIn;
             if (srcPtr === 0) {
-                tempMsg = ctx.allocAligned(message.byteLength, 64);
-                tempMsg.view().set(message);
-                srcPtr = tempMsg.ptr;
+                if (msgIsOwnWasm) {
+                    if (msgOwnOffset !== 0) {
+                        srcPtr = msgOwnOffset;
+                    } else {
+                        tempMsg = ctx.allocAligned(msgOwnLength, 64);
+                        tempMsg.view().set(new Uint8Array(ctx.memory.buffer, 0, msgOwnLength));
+                        srcPtr = tempMsg.ptr;
+                    }
+                } else {
+                    tempMsg = ctx.allocAligned(message.byteLength, 64);
+                    tempMsg.view().set(message);
+                    srcPtr = tempMsg.ptr;
+                }
             }
 
-            if (plan) {
+            if (planHandle) {
                 rc = ctx.ex.wirehair_v3_encoder_init_with_plan(
-                    plan.handle,
+                    planHandle,
                     this._desc.ptr,
                     srcPtr,
                     ctx.OFF_OPTS,
@@ -435,6 +487,11 @@ export class WirehairEncoder {
         if (this._outBuf) { this._outBuf.free(); this._outBuf = null; }
         if (this._arena)  { this._arena.free();  this._arena = null; }
         if (this._desc)   { this._desc.free();   this._desc = null; }
+        if (this._plan)   {
+            const p = this._plan;
+            this._plan = null;
+            p._release();
+        }
         this._batchCap = 0;
         this.handle = 0;
     }
