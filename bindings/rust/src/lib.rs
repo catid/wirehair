@@ -7,7 +7,7 @@
 //!
 //! # Quick Start
 //! ```
-//! use wirehair::{DecodeStatus, Decoder, DecoderOptions, Descriptor, Encoder, EncoderOptions};
+//! use purrfec_wirehair::{DecodeStatus, Decoder, DecoderOptions, Descriptor, Encoder, EncoderOptions};
 //!
 //! let message: Vec<u8> = (0..16_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
 //! let desc = Descriptor::new(message.len() as u64, 1000, 1)?;
@@ -28,7 +28,7 @@
 //!
 //! let recovered = decoder.recover()?;
 //! assert_eq!(recovered, message);
-//! # Ok::<(), wirehair::Error>(())
+//! # Ok::<(), purrfec_wirehair::Error>(())
 //! ```
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-pub use wirehair_sys as sys;
+pub use purrfec_wirehair_sys as sys;
 
 /// Minimum supported source block size in bytes (`7`).
 pub const MIN_BLOCK_BYTES: u32 = sys::WIREHAIR_V3_MIN_BLOCK_BYTES;

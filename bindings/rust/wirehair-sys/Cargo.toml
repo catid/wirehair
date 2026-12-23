@@ -1,11 +1,25 @@
 [package]
-name = "wirehair-sys"
+name = "purrfec-wirehair-sys"
 version = "3.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
+repository = "https://github.com/catid/wirehair"
+homepage = "https://purrfec.com"
+documentation = "https://docs.rs/purrfec-wirehair-sys"
+readme = "README.md"
 links = "wirehair_v3"
 build = "build.rs"
-description = "Low-level C99 FFI bindings for Wirehair V3 (WIREHAIR_3.0), compiled from source without CMake"
+description = "Low-level C99 FFI bindings for Wirehair V3 (WIREHAIR_3.0), compiled from bundled C++20 sources without CMake"
+keywords = ["fountain-codes", "erasure-coding", "fec", "rateless", "simd"]
+categories = ["external-ffi-bindings", "algorithms", "encoding"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "build.rs",
+    "src/**",
+    "_csrc/**",
+]
 
 [build-dependencies]
 cc = "1"
