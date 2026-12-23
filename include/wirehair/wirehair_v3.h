@@ -93,11 +93,12 @@ extern "C" {
 #define WIREHAIR_V3_MAX_BLOCKS         262144u
 #define WIREHAIR_V3_MAX_WORKERS        63u
 
-/* Standard certified V3.0 wire profile ("WHV3K001": injective K-only PRF key packing
+/* Standard certified V3.0 wire profile ("WHV3K002": injective K-only PRF key packing
    over all valid (profile_id, seed, K) with 2 <= K <= 262,144 < 2^32 via
-   m0 = profile_id, m1 = (uint64_t)seed | ((uint64_t)K << 32), enabling reusable
-   per-K WirehairV3EncoderPlan across arbitrary message_bytes & block_bytes). */
-#define WIREHAIR_V3_PROFILE_DEFAULT ((uint64_t)0x574856334B303031ULL)
+   effective_seed = seed ^ wh3_default_seed_offset(K), m0 = profile_id,
+   m1 = (uint64_t)effective_seed | ((uint64_t)K << 32), with h = 48 in Regime D-lo
+   and certified 0-overhead 0/1/2-loss (& small-K 3/4-loss) seed table). */
+#define WIREHAIR_V3_PROFILE_DEFAULT ((uint64_t)0x574856334B303032ULL)
 
 /*----------------------------------------------------------------------------*/
 /* Result, Regime & Policy Enumerations (32-bit fixed width)                  */

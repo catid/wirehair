@@ -35,11 +35,11 @@ where $`G_{\mathrm{rx}} \in \mathbb{F}_2^{M_{\mathrm{rx}} \times N}`$, $`H_{\mat
 
 ## 1.2 Domain-Separated SipHash-2-4 Key Schedule
 
-Under the certified `"WHV3K001"` profile (`0x574856334B303031`), all graph edges derive deterministically from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ alone ($`K = \lceil B_{\mathrm{msg}} / S \rceil`$) via a bijective 128-bit input packing into SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)). Setting
+Under the certified `"WHV3K002"` profile (`0x574856334B303032`, retiring `"WHV3K001"`), all graph edges derive deterministically from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ alone ($`K = \lceil B_{\mathrm{msg}} / S \rceil`$) via a bijective per-$`K`$ XOR seed-offset involution $`c(K) = \mathrm{wh3\_default\_seed\_offset}(K)`$ packed into 128-bit SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)):
 
 ```math
 m_0 = \mathrm{profile\_id}, \qquad
-m_1 = \mathrm{seed} \mid \big(K \cdot 2^{32}\big),
+m_1 = \big(\mathrm{seed} \oplus c(K)\big) \mid \big(K \cdot 2^{32}\big),
 ```
 
 a two-level key derivation evaluates 64-bit-word SipHash-2-4 on eight fixed 64-bit big-endian-ASCII integer constants (passed directly as `uint64_t` words, not byte-swapped ASCII strings):
@@ -51,6 +51,8 @@ a two-level key derivation evaluates 64-bit-word SipHash-2-4 on eight fixed 64-b
    - $`(k_{\mathrm{tag},0}, k_{\mathrm{tag},1})`$ at `0x5748335441474B30` / `...31` (`"WH3TAGK0/1"`) — heavy-pencil buckets and tags.
 
 Because $`(m_0, m_1)`$ maps $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ bijectively into $`\{0, 1\}^{128}`$ without mixing $`B_{\mathrm{msg}}`$ or $`S`$, one `PROT_READ`-immutable `WirehairV3EncoderPlan` compiled for $`(K, \mathrm{seed})`$ can encode arbitrary message and block sizes satisfying $`\lceil B_{\mathrm{msg}} / S \rceil = K`$, while encoder and decoder generate bit-identical graphs across all CPU architectures, ISA backends, and thread counts. (Callers carry `profile_id`, `message_bytes`, `block_bytes`, `seed`, and packet payloads inside an authenticated or integrity-checked transport frame.)
+
+For default `seed == 0`, the compact `980 B` `.rodata` table $`c(K) = \mathrm{wh3\_default\_seed\_offset}(K)`$ (`486 / 262,143` non-zero offsets, $`c(K) \le 7`$) exhaustively certifies 100% deterministic `0`-overhead solvability across all $`K \in [2, 262{,}144]`$: full MDS across all $`2^K - 1`$ loss subsets on $`2 \le K \le 27`$, exact $`0..8`$ through $`0..3`$-loss at prefix repairs on $`28 \le K \le 8{,}192`$, and exact $`0..2`$-loss across $`8{,}193 \le K \le 262{,}144`$, while `seed ^ c(K)` preserves full 32-bit seed entropy without aliasing.
 
 ---
 
@@ -127,7 +129,7 @@ Wirehair V3 uses **`Pc16`** (16-bit internal indices, $`2 \le K \le 58{,}368`$, 
 | $`513\text{..}1{,}024`$ | $`32`$ | $`64\text{..}72`$ ($`64`$ at $`513`$, $`A_4(64 + \lfloor 8(K-512)/512 \rfloor)`$) | $`80\text{..}88`$ ($`A_4(80 + \lfloor 8(K-512)/512 \rfloor)`$) | $`31`$ | $`6 / 20`$ | $`2+4 / 3+3 / 6+0`$ | $`16, 22`$ |
 | $`1{,}025\text{..}2{,}048`$ | $`32`$ | $`72\text{..}168`$ ($`A_4(72 + \lfloor 96(K-1024)/1024 \rfloor)`$) | $`128\text{..}176`$ ($`A_4(128 + \lfloor 48(K-1024)/1024 \rfloor)`$) | $`31`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`14, 21`$ |
 | $`2{,}049\text{..}4{,}096`$ | $`48`$ | $`200\text{..}392`$ ($`A_8(\lceil 96K/1024 \rceil) + 8\mathbf{1}_{K \gt 3840}`$) | $`184\text{..}224`$ ($`A_8(180 + \lfloor 44(K-2048)/2048 \rfloor)`$) | $`47`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
-| $`4{,}097\text{..}16{,}384`$ | $`32`$ | $`408\text{..}1{,}664`$ ($`A_8(408 + \lfloor 1256(K-4096)/12288 \rfloor)`$) | $`192\text{..}256`$ ($`A_8(192 + \lfloor 64(K-4096)/12288 \rfloor)`$) | $`47/55`$ ($`K \ge 6{,}145`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
+| $`4{,}097\text{..}16{,}384`$ | $`48`$ | $`408\text{..}1{,}664`$ ($`A_8(408 + \lfloor 1256(K-4096)/12288 \rfloor)`$) | $`192\text{..}256`$ ($`A_8(192 + \lfloor 64(K-4096)/12288 \rfloor)`$) | $`47/55`$ ($`K \ge 6{,}145`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
 | $`16{,}385\text{..}58{,}368`$ | $`48`$ | $`1{,}696\text{..}5{,}952`$ ($`A_{32}(\lceil 104K/1024 \rceil)`$) | $`256`$ | $`80/87`$ ($`K \ge 32{,}769`$) | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
 | $`58{,}369\text{..}262{,}144`$ | $`48`$ | $`5{,}952\text{..}26{,}624`$ ($`A_{64}(\lceil 104K/1024 \rceil)`$) | $`256`$ ($`\le 131072`$), $`320`$ ($`\gt 131072`$) | $`87`$ | $`5 / 24`$ | $`2+3 / 3+2 / 5+0`$ | $`17, 22`$ |
 

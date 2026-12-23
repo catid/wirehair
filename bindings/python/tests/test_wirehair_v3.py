@@ -179,8 +179,8 @@ class TestWirehairV3(unittest.TestCase):
                 )
 
     def test_binding_edges(self):
-        bad = wh3.Descriptor(1024, 64, seed=5451127)
-        for build in (lambda: wh3.Encoder(bad, bytes(1024)), lambda: wh3.EncoderPlan(16, 5451127)):
+        bad = wh3.Descriptor(1024, 64, seed=1241082)
+        for build in (lambda: wh3.Encoder(bad, bytes(1024)), lambda: wh3.EncoderPlan(16, 1241082)):
             with self.assertRaises(wh3.WirehairError) as exc:
                 build()
             self.assertEqual(exc.exception.result, wh3.Result.BAD_SEED)
@@ -750,7 +750,7 @@ class TestWirehairV3(unittest.TestCase):
         self.assertEqual(cm.exception.result, wh3.Result.INVALID_INPUT)
 
     def test_encoder_plan_direct_w_and_early_plan_close_safety(self) -> None:
-        self.assertEqual(wh3.PROFILE_DEFAULT, 0x574856334B303031)
+        self.assertEqual(wh3.PROFILE_DEFAULT, 0x574856334B303032)
         for k in (2, 16, 32, 64):
             seed = 0x3377 ^ k
             plan = wh3.EncoderPlan(k, seed=seed)

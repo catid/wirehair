@@ -130,9 +130,12 @@ async function main() {
         { k: 64,   blockBytes: 1408, messageBytes: 64 * 1408,   lossPct: 50, seed: 37, usePlan: false },
         { k: 100,  blockBytes: 137,  messageBytes: 13619,       lossPct: 50, seed: 53, usePlan: true  },
         { k: 256,  blockBytes: 1408, messageBytes: 256 * 1408,  lossPct: 50, seed: 71, usePlan: true  },
+        { k: 1024, blockBytes: 1415, messageBytes: 1023 * 1415 + 37, lossPct: 1, seed: 83, usePlan: false },
+        { k: 1024, blockBytes: 256,  messageBytes: 1024 * 256,  lossPct: 2,  seed: 85, usePlan: false },
         { k: 1024, blockBytes: 1408, messageBytes: 1024 * 1408, lossPct: 10, seed: 89, usePlan: false },
         { k: 1024, blockBytes: 1408, messageBytes: 1024 * 1408, lossPct: 50, seed: 97, usePlan: true  },
         { k: 1024, blockBytes: 1408, messageBytes: 1024 * 1408, lossPct: 99, seed: 101, usePlan: false },
+        { k: 4096, blockBytes: 1408, messageBytes: 4096 * 1408, lossPct: 2,  seed: 127, usePlan: false },
         { k: 4096, blockBytes: 1408, messageBytes: 4096 * 1408, lossPct: 50, seed: 131, usePlan: false },
         { k: 58369, blockBytes: 64,   messageBytes: 58369 * 64,  lossPct: 10, seed: 157, usePlan: false },
     ];

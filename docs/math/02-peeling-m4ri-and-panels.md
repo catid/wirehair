@@ -13,8 +13,8 @@ Let $`M_{\mathrm{bin}} \in \mathbb{F}_2^{M_{\mathrm{rows}} \times N}`$ stack the
    - In `Pc32` ($`N \le 288{,}816 \lt 2^{20}`$): upper 12 bits store `deg` (enforcing a 12-bit cap that rejects rows with degree $`\ge 4{,}094`$), lower 20 bits store `xor_sum`.
    Removing an active column $`v`$ from row $`r`$ updates `rs_hot[r]` via one subtraction-and-XOR (`rs_hot[r] = (rs_hot[r] - OneDeg) ^ v`), directly exposing the sole remaining column index in the low bits whenever `deg` reaches $`1`$, with zero auxiliary row-touch arrays.
 2. **Degree-1 peeling cascade:** Any row with active degree $`1`$ has unique active column $`v = \mathrm{rs\_hot}[r] \mathbin{\&} \mathrm{XorMask}`$. Row $`r`$ becomes pivot row $`O[k]`$ for column $`C[k] = v`$ ($`k = 0, \dots, P_0 - 1`$), retiring $`v`$ from all incident rows. Packet degree-1 rows are popped **FIFO** strictly ahead of precode degree-1 rows (popped **LIFO**) to curb downstream fill-in.
-3. **DSU bit-length bucket & fallback inactivation:** When both degree-1 queues empty while active columns remain, active degree-2 rows are tracked as edges of a disjoint-set-union (DSU) forest grouped by component-size **bit-length bucket**:
-   - If a nonempty degree-2 component bucket exists, the solver picks the most recent valid root from the highest nonempty bit-length bucket and inactivates one column from that component, triggering a degree-1 cascade across its degree-2 edges.
+3. **DSU `64`-head exact-small bucket & fallback inactivation:** When both degree-1 queues empty while active columns remain, active degree-2 rows are tracked as edges of a disjoint-set-union (DSU) forest grouped into `64` component-size buckets — **exact size** $`b = s`$ for $`1 \le s \le 47`$, and logarithmic $`b = \min(63,\; 42 + \lfloor \log_2 s \rfloor + 1)`$ for $`s \ge 48`$:
+   - If a nonempty degree-2 component bucket exists, the solver picks the most recent valid root from the highest nonempty bucket and inactivates one column from that component, breaking ties strictly in favor of larger degree-2 trees ($`s \le 47`$) and shrinking the inactive core $`u`$ without altering single-RHS peeling tapes.
    - If no active degree-2 row remains, the solver falls back to a minimum-active-degree row (stable-sorted by original CSR degree), selects its lowest-degree column as the pivot, and **inactivates all remaining active columns of that row simultaneously**.
 
 When peeling terminates, $`P_0 = N - u`$ active columns have been ordered into $`C[0..P_0 - 1]`$ with pivot rows $`O[0..P_0 - 1]`$, leaving $`u \ge p`$ inactive columns $`U = C[P_0..N - 1]`$ and $`q = M_{\mathrm{rows}} - P_0`$ residual rows $`O[P_0..M_{\mathrm{rows}} - 1]`$. Under this permutation, the binary system takes exact block lower-triangular form:
@@ -116,6 +116,20 @@ Each binary projection matrix is tiled into **`8x8` bit-blocks** applied to 8-ro
 1. **8x64 bit-transpose:** Every group of 8 rows is bit-transposed within each byte column so byte $`b`$ packs vertical bits $`(v_{0, b}, \dots, v_{7, b})`$.
 2. **GFNI `8x8` affine multiply:** Each `8x8` binary submatrix packs into one `uint64_t`. Multiplying a transposed `8 x 64 B` (`512 B`) input block by an `8x8` submatrix executes **8 `VGF2P8AFFINEQB` instructions** on `AVX-512+GFNI` (64 B/insn) or **16 instructions** on `AVX2+GFNI` (32 B/insn).
 3. **Opportunistic 4-bit nibble-LUT fallback (non-GFNI SIMD):** On `AVX-512`, `AVX2`, `SSSE3`, `NEON_SHA3`, `NEON_PMULL`, and baseline `ARMv8.0-A` `NEON`, when strip count, arena slack, and a `64 KiB` cache cap permit, `8x8` blocks precompile into pairs of 16-byte nibble lookup tables (`lo_lut[16]`, `hi_lut[16]`, `32 B` per block), executing via `VPSHUFB` / `VQTBL1Q_U8` shuffles + XOR with zero byte-field arithmetic.
+
+---
+
+## 2.6 Post-Compaction Adaptive Last-Pass Output Projection
+
+During decoding at low-to-moderate erasure counts ($`m_{\mathrm{miss}} \le 8 h_{2,\mathrm{blk}} \le 96`$, $`S \ge 256`$ B), materializing all $`N`$ intermediate symbols via the $`P_0`$-step Pass-2 sparse pivot replay is wasteful when only $`m_{\mathrm{miss}} \ll K`$ systematic blocks are missing. After Step 9 compacts solver slots into $`[0..P_0 - 1 \mid P_0..P_0 + r - 1 \mid P_0 + r..P_0 + r + f - 1]`$, Pass 1 ($`D_U = 0`$) already materializes homogeneous peeled symbols $`D_P^0 = L_{PP}^{-1} Y_P`$ while leaving $`D^0[\ge P_0] \equiv 0`$ (preserving in-place $`w`$ aliasing at `d_stripe + 64 * P_0` with `+0 B` arena growth).
+
+By the Transposition Principle (Proposition 2.1), seeding an $`m_{\mathrm{miss}}`$-bit reverse adjoint $`A[0..N-1]`$ with the compacted supports of the $`m_{\mathrm{miss}}`$ missing systematic rows and sweeping $`k = P_0 - 1`$ down to $`0`$ yields exact inactive projection panels $`[M_p \mid M_f] \in \mathbb{F}_2^{m_{\mathrm{miss}} \times (r + f)}`$ at $`A[P_0 .. P_0 + r + f - 1]`$:
+
+```math
+Y_{\mathrm{miss}} = S_{\mathrm{peeled}} D_P^0 \oplus M_p (w \oplus U_p D_{\mathrm{free}}) \oplus M_f D_{\mathrm{free}}.
+```
+
+When $`m_{\mathrm{miss}} \le 64`$, $`f \le 64`$, and $`m_{\mathrm{miss}} \lt 2 L_{\mathrm{strips}}`$, a 1-word compile-time fold $`M_{\mathrm{fold}} = M_f \oplus M_p U_p`$ skips per-strip `Y_panels` back-substitution altogether ($`Y_{\mathrm{miss}} = S_{\mathrm{peeled}} D_P^0 \oplus M_p w \oplus M_{\mathrm{fold}} D_{\mathrm{free}}`$). When projected `8x8` panel cost plus amortized reverse-adjoint setup is below Pass-2 replay cost, `solve_strip_64` (and `S-TAIL`) evaluates $`P_{\mathrm{inact}}`$ directly inside `ab_buf` and stores $`P_{\mathrm{inact}}[0..m_{\mathrm{miss}}-1]`$ at `d_stripe[P_0 .. P_0 + m_miss - 1]` (with a zero sentinel at `P_0 + m_miss`), folding $`S_{\mathrm{peeled}} D_P^0 \oplus P_{\mathrm{inact}}`$ into the existing sparse emitter.
 
 ---
 

@@ -17,7 +17,7 @@ pub const WIREHAIR_V3_MIN_BLOCKS: u32 = 2;
 pub const WIREHAIR_V3_MAX_BLOCKS: u32 = 262_144;
 pub const WIREHAIR_V3_MAX_WORKERS: u32 = 63;
 
-pub const WIREHAIR_V3_PROFILE_DEFAULT: u64 = 0x5748_5633_4B30_3031;
+pub const WIREHAIR_V3_PROFILE_DEFAULT: u64 = 0x5748_5633_4B30_3032;
 
 /// Fixed-width 32-bit result enum (`WirehairV3Result`).
 pub type WirehairV3Result = i32;

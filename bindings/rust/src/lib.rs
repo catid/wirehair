@@ -62,7 +62,7 @@ pub const MAX_WORKERS: u32 = sys::WIREHAIR_V3_MAX_WORKERS;
 pub const DESCRIPTOR_BYTES: usize = sys::WIREHAIR_V3_DESCRIPTOR_BYTES;
 /// Required arena alignment in bytes (`64`).
 pub const ARENA_ALIGNMENT: usize = sys::WIREHAIR_V3_ARENA_ALIGNMENT;
-/// Standard certified V3.0 K-only profile identifier (`"WHV3K001"`).
+/// Standard certified V3.0 K-only profile identifier (`"WHV3K002"`).
 pub const PROFILE_DEFAULT: u64 = sys::WIREHAIR_V3_PROFILE_DEFAULT;
 
 /// Convenience `Result` alias for Wirehair V3 operations.
@@ -1890,13 +1890,13 @@ mod tests {
 
     #[test]
     fn binding_edges() {
-        let bad = Descriptor::new(1024, 64, 5451127).unwrap();
+        let bad = Descriptor::new(1024, 64, 1241082).unwrap();
         assert_eq!(
             Encoder::new(bad, &[0; 1024], EncoderOptions::default()).unwrap_err(),
             Error::BadSeed
         );
         assert_eq!(
-            EncoderPlan::new(16, 5451127, PlanOptions::default()).unwrap_err(),
+            EncoderPlan::new(16, 1241082, PlanOptions::default()).unwrap_err(),
             Error::BadSeed
         );
         let desc = Descriptor::new(1024, 64, 3).unwrap();

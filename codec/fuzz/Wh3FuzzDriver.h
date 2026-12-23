@@ -7,10 +7,10 @@
 namespace wirehair_v3 {
 namespace fuzz {
 
-static const size_t kMaxFuzzInputBytes =
+inline constexpr size_t kMaxFuzzInputBytes =
     (size_t)64u * 1024u * 1024u;
-static const size_t kMaxDeterministicMutationBytes = 64u * 1024u;
-static const size_t kMaxCorpusArtifactBytes =
+inline constexpr size_t kMaxDeterministicMutationBytes = 64u * 1024u;
+inline constexpr size_t kMaxCorpusArtifactBytes =
     (size_t)5u * 1024u * 1024u;
 
 typedef bool (*FuzzCaseFunction)(

@@ -1688,6 +1688,38 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         return false;
     }
     if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (plan->free_f > 0u) {
+            const size_t f_bytes  = static_cast<size_t>(plan->free_f) * 64u;
+            const size_t f_padded = static_cast<size_t>(plan->f_blk) * 512u;
+            std::memcpy(shared_stage, if_buf, f_bytes);
+            if (f_bytes < f_padded) {
+                std::memset(shared_stage + f_bytes, 0, f_padded - f_bytes);
+            }
+            for (uint32_t bj = 0u; bj < plan->f_blk; ++bj) {
+                scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+            }
+            if (!proj->folded && plan->rank_r > 0u) {
+                scalar_panel_matvec_impl(w_dst, shared_stage, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+            }
+        }
+        if (plan->r_blk > 0u) {
+            scalar_panel_matvec_impl(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk, false);
+            if (plan->f_blk > 0u) {
+                scalar_panel_matvec_impl(ab_buf, shared_stage, proj->M_f_panels, proj->m_blk, plan->f_blk, true);
+            }
+        } else if (plan->f_blk > 0u) {
+            scalar_panel_matvec_impl(ab_buf, shared_stage, proj->M_f_panels, proj->m_blk, plan->f_blk, false);
+        } else {
+            std::memset(ab_buf, 0, static_cast<size_t>(proj->m_blk) * 512u);
+        }
+        for (uint32_t bi = 0u; bi < proj->m_blk; ++bi) {
+            scalar_transpose_8x64(ab_buf + static_cast<size_t>(bi) * 512u);
+        }
+        std::memcpy(d_piv_base, ab_buf, static_cast<size_t>(proj->m_rows) * 64u);
+        std::memset(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, 0, 64u);
+        return true;
+    }
 
     if (reidx) {
         if (plan->free_f > 0u) {

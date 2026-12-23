@@ -2125,14 +2125,33 @@ bool wasm_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         strip64_storeu(rh_buf + static_cast<size_t>(r) * 64u, strip64_xor(ra, wasm_gf64_xt_strip(rb)));
     }
 
-    uint8_t* x_out_buf = (reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
-    uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
+    uint8_t* x_out_buf = (plan->out_proj == nullptr && reidx && !w_overlaps_x) ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
+    uint8_t* x_t_keep  = ((plan->rank_r > 0u || plan->out_proj != nullptr) && plan->free_f > 0u) ? shared_stage : nullptr;
     if (!wasm_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                             plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
                                             shared_stage, x_t_keep, plan->pencil_lut32)) {
         return false;
     }
     if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (!proj->folded && plan->rank_r > 0u && plan->free_f > 0u) {
+            wasm_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+        }
+        if (plan->r_blk > 0u) {
+            wasm_panel_matvec_impl(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk, false, proj->M_p_lut32);
+            if (plan->f_blk > 0u) {
+                wasm_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, true, proj->M_f_lut32);
+            }
+        } else if (plan->f_blk > 0u) {
+            wasm_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, false, proj->M_f_lut32);
+        } else {
+            wasm_zero_strips_64(ab_buf, static_cast<size_t>(proj->m_blk) * 8u);
+        }
+        wasm_transpose_8x64_blocks(ab_buf, proj->m_blk);
+        wasm_copy_strips_64(d_piv_base, ab_buf, proj->m_rows);
+        wasm_zero_strips_64(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, 1u);
+        return true;
+    }
 
     if (plan->rank_r > 0u) {
         if (plan->free_f > 0u) {

@@ -25,7 +25,7 @@ partitioned into $`a = N - p`$ **active columns** $`[0, a)`$ and $`p \in [20, 32
 Y_i = \bigoplus_{j \in \mathrm{supp}(i)} D_j, \qquad \lvert \mathrm{supp}(i) \rvert = \begin{cases} 6 & (K \le 1{,}024), \\ 5 & (K \ge 1{,}025), \end{cases}
 ```
 
-where $`\mathrm{supp}(i)`$ is drawn deterministically from a domain-separated $`K`$-only SipHash-2-4 key schedule (`"WHV3K001"`, `0x574856334B303031`) whose 128-bit master-key input packs $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ bijectively. Stacking $`M_{\mathrm{rx}} \ge K`$ distinct received packets above two zero-valued precode blocks yields:
+where $`\mathrm{supp}(i)`$ is drawn deterministically from a domain-separated $`K`$-only SipHash-2-4 key schedule (`"WHV3K002"`, `0x574856334B303032`) whose 128-bit master-key input packs $`(\mathrm{profile\_id}, \mathrm{seed} \oplus c(K), K)`$ bijectively via the certified per-$`K`$ seed-offset involution $`c(K)`$. Stacking $`M_{\mathrm{rx}} \ge K`$ distinct received packets above two zero-valued precode blocks yields:
 
 ```math
 \begin{pmatrix} G_{\mathrm{rx}} \\ H_{\mathrm{LDPC}} \\ A_{\mathrm{heavy}} \oplus \theta B_{\mathrm{heavy}} \end{pmatrix} D = \begin{pmatrix} Y_{\mathrm{rx}} \\ 0 \\ 0 \end{pmatrix}.
@@ -54,7 +54,7 @@ On the standard scatter path, accumulating all $`2h \le 96`$ heavy projections o
 
 ## 3. Five-Step Pure-Binary Reduction & Krylov Matrix-Pencil Finish
 
-Because `"WHV3K001"` derives graph keys solely from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$, symbolic graph compilation is completely independent of both payload values and packet length $`S`$ — allowing one `PROT_READ`-immutable `WirehairV3EncoderPlan` to serve arbitrary $`S \in [7\,\text{B}, 64\,\text{MiB}]`$ (and precompute Direct-Form $`W \in \mathbb{F}_{2^{64}}^{N \times K}`$ for $`K \le 32`$):
+Because `"WHV3K002"` derives graph keys solely from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$, symbolic graph compilation is completely independent of both payload values and packet length $`S`$ — allowing one `PROT_READ`-immutable `WirehairV3EncoderPlan` to serve arbitrary $`S \in [7\,\text{B}, 64\,\text{MiB}]`$ (and precompute Direct-Form $`W \in \mathbb{F}_{2^{64}}^{N \times K}`$ for $`K \le 32`$):
 
 1. **Flat-CSR + DSU Inactivation Peeling:** Permanently inactivates the $`p`$ hub columns, peels degree-1 packet (FIFO) and precode (LIFO) rows into a unit lower-triangular factor $`L_{PP}`$, and uses a disjoint-set-union (DSU) bit-length bucket heuristic (falling back to min-active-degree rows) to move a small set $`U`$ ($`p \le u \ll N`$) of columns into the inactive set.
 2. **Sequential Slabbed Propagation & M4RI RREF:** Propagates inactive dependence bits across $`L_{PP}`$ in sequential power-of-2 slabs ($`1, 2, 4`$, or $`8`$ 64-bit words, reusing one $`F_{\mathrm{slab}}`$ buffer of at most $`32 N\text{–}64 N`$ bytes) to form the word-aligned augmented matrix $`[H_{\mathrm{res}} \mid I_q]`$. Small instances use `F64`, `F128` or 32-byte-aligned `F192` SWAR RREF according to $`\max(u,q)`$ (up to 64, 128 or 192 bits). Larger instances run Method of Four Russians (`M4RI`) Gray-code elimination up to **8 pivots (`256` entries)**, yielding rank $`r`$, $`f = u - r`$ free variables $`D_{\mathrm{free}}`$, pivot expressions $`D_{\mathrm{piv}} = U_p D_{\mathrm{free}} \oplus Q_{\mathrm{top}} Y_{\mathrm{res}}`$, and $`q_{\mathrm{chk}} = q - r`$ binary checks $`Q_{\mathrm{bot}} Y_{\mathrm{res}} = 0`$. If the rank guard $`f \le h`$ fails, the decoder returns `WirehairV3_NeedMore` without mutating staged slots.

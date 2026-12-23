@@ -2149,15 +2149,34 @@ bool avx2_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         strip64_storeu(rh_buf + static_cast<size_t>(r) * 64u, strip64_xor(ra, avx2_gf64_xt_strip(rb, vz, v1b)));
     }
 
-    uint8_t* x_out_buf = (reidx && !w_overlaps_x)
+    uint8_t* x_out_buf = (plan->out_proj == nullptr && reidx && !w_overlaps_x)
         ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
-    uint8_t* x_t_keep  = (plan->rank_r > 0u && plan->free_f > 0u) ? shared_stage : nullptr;
+    uint8_t* x_t_keep  = ((plan->rank_r > 0u || plan->out_proj != nullptr) && plan->free_f > 0u) ? shared_stage : nullptr;
     if (!avx2_gfni_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
                                                  plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
                                                  shared_stage, x_t_keep)) {
         return false;
     }
     if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (!proj->folded && plan->rank_r > 0u && plan->free_f > 0u) {
+            avx2_gfni_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true);
+        }
+        if (plan->r_blk > 0u) {
+            avx2_gfni_panel_matvec_impl(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk, false);
+            if (plan->f_blk > 0u) {
+                avx2_gfni_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, true);
+            }
+        } else if (plan->f_blk > 0u) {
+            avx2_gfni_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, false);
+        } else {
+            std::memset(ab_buf, 0, static_cast<size_t>(proj->m_blk) * 512u);
+        }
+        avx2_gfni_priv_inv_blocks(ab_buf, proj->m_blk);
+        std::memcpy(d_piv_base, ab_buf, static_cast<size_t>(proj->m_rows) * 64u);
+        std::memset(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, 0, 64u);
+        return true;
+    }
 
     if (plan->rank_r > 0u) {
         if (plan->free_f > 0u) {

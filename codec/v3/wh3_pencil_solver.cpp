@@ -1238,7 +1238,8 @@ inline void peel_kill_col(PeelCtxT<ColIdx>* ctx, uint32_t v) noexcept {
                 dsu_p[ra] = static_cast<SignedIdx>(dsu_p[ra] + dsu_p[rb]);
                 dsu_p[rb] = static_cast<SignedIdx>(ra);
                 const uint32_t comp_sz = static_cast<uint32_t>(-static_cast<int32_t>(dsu_p[ra]));
-                const uint32_t bh      = wh3_bit_length64(comp_sz);
+                const uint32_t raw_bh  = (comp_sz < 48u) ? comp_sz : (42u + wh3_bit_length64(comp_sz));
+                const uint32_t bh      = (raw_bh < 64u) ? raw_bh : 63u;
                 const uint32_t node    = ctx->dsu_pool_top++;
                 ctx->dsu_val[node]     = static_cast<ColIdx>(ra);
                 ctx->dsu_next[node]    = ctx->bucket_head[bh];
@@ -1485,8 +1486,8 @@ bool run_inactivation_peel(const PeelInputT<ColIdx>& in,
     }
     col_head[0] = 0u;
 
-    SignedIdx bucket_head[24];
-    for (uint32_t bh = 0u; bh < 24u; ++bh) bucket_head[bh] = -1;
+    SignedIdx bucket_head[64];
+    for (uint32_t bh = 0u; bh < 64u; ++bh) bucket_head[bh] = -1;
 
     PeelCtxT<ColIdx> ctx{
         &in, col_head, col_rows, rs_hot, deg1_stack,
@@ -1724,7 +1725,7 @@ inline Wh3SparseStripPlanT<ColIdx> make_strip_plan(const Wh3PcParams& pm,
         sys.Q_bot_panels, sys.Q_top_panels, sys.Y_panels, sys.U_p_panels, sys.R_panels,
         sys.pencil, pen_ptr, sys.orig_A, sys.orig_B,
         sys.piv5_cols, sys.res6_cols, sys.composed_W_panels, sys.composed_Z_panels,
-        sys.R_lut32, sys.Y_lut32, sys.pencil_lut32, nullptr
+        sys.R_lut32, sys.Y_lut32, sys.pencil_lut32, nullptr, nullptr
     };
 }
 
@@ -4491,6 +4492,27 @@ bool solve_tail_lane_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         return false;
     }
     if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        const size_t f_padded = static_cast<size_t>(plan->f_blk) * 8u;
+        for (size_t z = plan->free_f; z < f_padded; ++z) if_buf[z] = Wh3U128::zero();
+        if (!proj->folded && plan->rank_r > 0u && plan->free_f > 0u) {
+            tail_panel_matvec(w_tail, if_buf, plan->Y_panels, plan->r_blk, plan->f_blk, true);
+        }
+        Wh3U128* proj_tail = ab_tail + 96u;
+        if (plan->r_blk > 0u) {
+            tail_panel_matvec(proj_tail, w_tail, proj->M_p_panels, proj->m_blk, plan->r_blk, false);
+            if (plan->f_blk > 0u) {
+                tail_panel_matvec(proj_tail, if_buf, proj->M_f_panels, proj->m_blk, plan->f_blk, true);
+            }
+        } else if (plan->f_blk > 0u) {
+            tail_panel_matvec(proj_tail, if_buf, proj->M_f_panels, proj->m_blk, plan->f_blk, false);
+        } else {
+            for (uint32_t zi = 0u; zi < proj->m_rows; ++zi) proj_tail[zi] = Wh3U128::zero();
+        }
+        std::memcpy(d_tail + p0, proj_tail, static_cast<size_t>(proj->m_rows) * sizeof(Wh3U128));
+        d_tail[p0 + proj->m_rows] = Wh3U128::zero();
+        return true;
+    }
 
     if (plan->rank_r > 0u && plan->free_f > 0u) {
         const size_t f_padded = static_cast<size_t>(plan->f_blk) * 8u;
@@ -5521,20 +5543,58 @@ enum class MissCacheMode : uint8_t {
     kPacked19U32 = 3u  // PackedEmit5    (3 x 32b, Tier B/C)
 };
 
-struct MissCacheView {
-    MissCacheMode       mode           = MissCacheMode::kFlatCols;
-    uint32_t            lo_cnt         = 0u;
-    const uint16_t*     u16_lo         = nullptr;
-    const uint16_t*     u16_hi         = nullptr;
-    const uint32_t*     u32_flat       = nullptr;
-    const uint64_t*     pack_lo64_lo   = nullptr;
-    const uint64_t*     pack_lo64_hi   = nullptr;
-    const uint64_t*     pack_hi1_bits  = nullptr;
-    const uint8_t*      pack_hi6       = nullptr;
-    const PackedEmit5*  pack_u32       = nullptr;
-    const uint16_t*     miss_ids_u16   = nullptr;
-    const uint32_t*     miss_ids_u32   = nullptr;
+struct Wh3ProjExtraRow {
+    uint32_t orig_id;
+    uint16_t miss_idx;
+    uint16_t pad;
 };
+
+struct MissCacheView {
+    MissCacheMode          mode             = MissCacheMode::kFlatCols;
+    uint32_t               lo_cnt           = 0u;
+    const uint16_t*        u16_lo           = nullptr;
+    const uint16_t*        u16_hi           = nullptr;
+    const uint32_t*        u32_flat         = nullptr;
+    const uint64_t*        pack_lo64_lo     = nullptr;
+    const uint64_t*        pack_lo64_hi     = nullptr;
+    const uint64_t*        pack_hi1_bits    = nullptr;
+    const uint8_t*         pack_hi6         = nullptr;
+    const PackedEmit5*     pack_u32         = nullptr;
+    const uint16_t*        miss_ids_u16     = nullptr;
+    const uint32_t*        miss_ids_u32     = nullptr;
+    const Wh3ProjExtraRow* proj_extra_rows  = nullptr;
+    uint32_t               proj_extra_count = 0u;
+    uint32_t               proj_p0          = 0u;
+};
+
+inline void apply_proj_extra_for_lane(const Wh3KernelTable& kt,
+                                      const MissCacheView& mv,
+                                      const uint8_t* d_stripe,
+                                      const Wh3U128* d_tail,
+                                      uint8_t* output_blocks,
+                                      size_t block_bytes,
+                                      size_t off,
+                                      size_t sl_or_tail,
+                                      bool is_tail) noexcept {
+    if (mv.proj_extra_count == 0u) return;
+    const uint32_t p0 = mv.proj_p0;
+    if (is_tail) {
+        const auto tb = static_cast<uint32_t>(sl_or_tail);
+        for (uint32_t e = 0u; e < mv.proj_extra_count; ++e) {
+            const Wh3ProjExtraRow ex = mv.proj_extra_rows[e];
+            uint8_t* dst = output_blocks + static_cast<size_t>(ex.orig_id) * block_bytes + off;
+            const Wh3U128 cur = wh3_tail_load(dst, tb);
+            wh3_tail_store(dst, cur ^ d_tail[p0 + ex.miss_idx], tb);
+        }
+        return;
+    }
+    for (uint32_t e = 0u; e < mv.proj_extra_count; ++e) {
+        const Wh3ProjExtraRow ex = mv.proj_extra_rows[e];
+        kt.xor_row(output_blocks + static_cast<size_t>(ex.orig_id) * block_bytes + off,
+                   d_stripe + static_cast<size_t>(p0 + ex.miss_idx) * 64u,
+                   sl_or_tail);
+    }
+}
 
 template <typename ColIdx>
 struct DecodeStripWorkerCtx {
@@ -5567,7 +5627,7 @@ struct DecodeStripWorkerCtx {
 };
 
 template <typename ColIdx>
-bool emit_missing_blocks_for_lane(const Wh3PcParams& pm,
+bool emit_missing_blocks_for_lane_core(const Wh3PcParams& pm,
                                   const Wh3PrfKeys& keys,
                                   const Wh3KernelTable& kt,
                                   const ColIdx* c2s,
@@ -5832,6 +5892,32 @@ bool emit_missing_blocks_for_lane(const Wh3PcParams& pm,
 }
 
 template <typename ColIdx>
+bool emit_missing_blocks_for_lane(const Wh3PcParams& pm,
+                                  const Wh3PrfKeys& keys,
+                                  const Wh3KernelTable& kt,
+                                  const ColIdx* c2s,
+                                  const uint64_t* sys_received_bits,
+                                  uint32_t k,
+                                  uint32_t cached_miss,
+                                  const MissCacheView& mv,
+                                  const uint8_t* d_stripe,
+                                  const Wh3U128* d_tail,
+                                  uint8_t* output_blocks,
+                                  size_t block_bytes,
+                                  size_t off,
+                                  size_t sl_or_tail,
+                                  bool is_tail,
+                                  bool allow_nt = true) noexcept {
+    if (!emit_missing_blocks_for_lane_core<ColIdx>(
+            pm, keys, kt, c2s, sys_received_bits, k, cached_miss, mv,
+            d_stripe, d_tail, output_blocks, block_bytes, off, sl_or_tail, is_tail, allow_nt)) {
+        return false;
+    }
+    apply_proj_extra_for_lane(kt, mv, d_stripe, d_tail, output_blocks, block_bytes, off, sl_or_tail, is_tail);
+    return true;
+}
+
+template <typename ColIdx>
 WH3_NOINLINE bool decode_worker_tail(const DecodeStripWorkerCtx<ColIdx>& ctx,
                                      uint8_t* base, uint32_t bytes) noexcept {
     const size_t db = ctx.d_stripe_bytes, wb = ctx.w_buf_bytes, sb = ctx.shared_bytes;
@@ -5863,7 +5949,9 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
     const uint32_t s_end = strip_boundary(ctx->num_strips_64, worker_idx + 1u, ctx->num_workers, tail != 0u);
 
     // Use the same store policy for grouped and single-stripe recovery.
-    const bool allow_nt =
+    // Disable NT streaming when post-compaction output projection is active (`m <= 96` fits in L3
+    // and `proj_extra_rows` may perform an in-cache XOR pass over pure-peeled missing blocks).
+    const bool allow_nt = (ctx->plan->out_proj == nullptr) &&
 #if defined(__aarch64__) || defined(_M_ARM64)
         // Keep single-worker NEON recovery in cache on every ARM64 platform.
         (ctx->num_workers > 1u || !isa_is_arm_neon(ctx->kt->isa_id)) &&
@@ -6036,6 +6124,16 @@ WH3_NOINLINE void decode_strip_worker(void* raw_ctx, uint32_t worker_idx) noexce
                                         cnt, deg_arg, tile_ptrs, nullptr, 0u, off, sl);
                                 }
                             }
+                        }
+                    }
+                    if (ctx->miss_view->proj_extra_count > 0u) {
+                        for (uint32_t g = 0u; g < gc; ++g) {
+                            const size_t off = static_cast<size_t>(s + g) * 64u;
+                            const size_t rem = static_cast<size_t>(ctx->total_u64_bytes) - off;
+                            const size_t sl  = (rem < 64u) ? rem : 64u;
+                            const uint8_t* dg = base + static_cast<size_t>(g) * ctx->d_stripe_bytes;
+                            apply_proj_extra_for_lane(*ctx->kt, *ctx->miss_view, dg, nullptr,
+                                                      ctx->output_blocks, ctx->block_bytes, off, sl, false);
                         }
                     }
                 } else {
@@ -7368,6 +7466,403 @@ inline void build_decoder_input_ptrs(const Wh3DecoderBase* dec,
     }
 }
 
+// ============================================================================
+// Post-Compaction Unified Adaptive Last-Pass Output Projection
+// ============================================================================
+//
+// 3-Space Coordinate Map & Zero-Scratch `direct_w` Invariant:
+//
+//   (1) Wire Source IDs : orig_id in [0 .. K - 1]
+//              |  support sampler + post-Step-9 `c2s` map (`col_to_slot`)
+//              v
+//   (2) Compacted Slots : [0 ............ p0 - 1] | [p0 .... p0 + r - 1] | [p0 + r .. p0 + r + f - 1]
+//                         |<--- Peeled Pivots -->| |<-- Dense Pivots -->| |<--- Dense Free Vars --->|
+//   (3) Dense `u`-Space :      (eliminated)           piv_cols[0..r-1]         free_cols[0..f-1]
+//                                                  (already compacted to     (already compacted to
+//                                                   [0..r-1] in Step 9!)      [r..r+f-1] in Step 9!)
+//
+//   Pass 1 (`f = 0`):
+//     - Materializes homogeneous `D^0[0 .. p0 - 1]` along the forward peeling tape (incl. `GroupFour`).
+//     - Leaves `D^0[p0 .. p0 + u - 1] == 0`, so `W` stays aliased in-place at `d_stripe + p0 * 64`
+//       (`direct_w == true`, `+0 B` `decoder_workspace_bytes()` and `+0 B` per-worker `W4` scratch!).
+//
+//   Post-Compaction Reverse-Adjoint Projection (`m = miss_cnt <= h2_blk * 8 <= 96`):
+//     - Because Step 9 has ALREADY compacted `piv4`/`piv5`/`precode_cols` and `mv` supports into
+//       contiguous `[0..p0-1 | p0..p0+r-1 | p0+r..p0+r+f-1]` slot coordinates, a single `p0`-step
+//       backward adjoint walk `adj[0..n-1]` (staged inside idle `worker_full_base`, `+0 B` arena)
+//       extracts `[M_p | M_f]` directly at `adj[p0 .. p0 + r + f - 1]` with ZERO `_pext_u64` or
+//       non-monotone pivot-ordering permutations across all 10 ISAs.
+//     - Universal Ordinary Spine (`m > 64` or `m >= 2 * L`):
+//         per strip: `W ^= Y * f`, then `P_inact = M_p * W ^ M_f * f` (inside `ab_buf`),
+//         `Missing[0..m-1] = S_peeled * D^0[0..p0-1] ^ P_inact[0..m-1]`.
+//     - Conditional 1-Word Compile-Time Fold (`f <= 64 && m <= 64 && m < 2 * L`):
+//         at compile time: `M_fold = M_f ^ M_p * Y` (via 16-entry nibble LUT, `0` `Y_panels` touch),
+//         per strip: skip `pivot_backsub`, `P_inact = M_p * W ^ M_fold * f`.
+template <typename ColIdx>
+WH3_NOINLINE bool build_post_compaction_output_proj(const Wh3PcParams& pm,
+                                                    const Wh3KernelTable& kt,
+                                                    const CompiledSystemT<ColIdx>& sys,
+                                                    const uint64_t* sys_received_bits,
+                                                    uint32_t k_blocks,
+                                                    uint32_t m_miss,
+                                                    uint32_t num_strips_64,
+                                                    uint32_t block_bytes,
+                                                    size_t h2_blk,
+                                                    size_t workers_total_b,
+                                                    uint8_t* worker_full_base,
+                                                    MissCacheView* mv,
+                                                    Wh3BumpArena* arena,
+                                                    Wh3OutputProjPlan* out_plan) noexcept {
+    if (m_miss == 0u || block_bytes < 256u || num_strips_64 < 4u) return false;
+    if (sys.reindexed_d_stripe == 0u || sys.composed_Z_panels != nullptr) return false;
+    if (!sys.has_piv4_tape() && sys.piv5_cols == nullptr) return false;
+    if (mv->mode != MissCacheMode::kFlatCols) return false;
+
+    const uint32_t m_blk = (m_miss + 7u) / 8u;
+    if (m_blk > h2_blk || m_miss > 96u) return false;
+    if (m_miss + 1u > sys.u + 8u) return false;
+    if constexpr (sizeof(ColIdx) == 2u) {
+        if (sys.p0 + m_miss >= 0xFFFFu) return false; // preserve 0xFFFF deg-6 sentinel
+    }
+    const size_t adj_elem_b = (m_miss <= 64u) ? sizeof(uint64_t) : sizeof(Wh3Tag96);
+    if (static_cast<size_t>(pm.n) * adj_elem_b > workers_total_b) return false;
+
+    uint32_t total_pkt_pivs = 0u;
+    for (uint32_t r_idx = 0u; r_idx < sys.num_piv_runs; ++r_idx) {
+        total_pkt_pivs += sys.piv_run_lens[r_idx];
+    }
+    const uint32_t pre_pivs = (sys.num_piv_runs > 0u) ? (sys.num_piv_runs - 1u) : 0u;
+    if (total_pkt_pivs + pre_pivs != sys.p0) return false;
+
+    const size_t mp_cells    = static_cast<size_t>(m_blk) * sys.r_blk;
+    const size_t mf_cells    = static_cast<size_t>(m_blk) * sys.f_blk;
+    const size_t mp_pan_b    = (mp_cells > 0u) ? wh3_align_up_64(mp_cells * sizeof(uint64_t)) : 0u;
+    const size_t mf_pan_b    = (mf_cells > 0u) ? wh3_align_up_64(mf_cells * sizeof(uint64_t)) : 0u;
+    const size_t extra_max_b = wh3_align_up_64(static_cast<size_t>(m_miss) * sizeof(Wh3ProjExtraRow));
+    const size_t base_need_b = mp_pan_b + mf_pan_b + extra_max_b;
+    if (arena->remaining() < base_need_b) return false;
+
+    const bool has_gfni = (kt.isa_id == WirehairV3Isa_AVX2_GFNI) ||
+                          (kt.isa_id == WirehairV3Isa_AVX512_GFNI);
+    const bool want_lut = isa_wants_panel_lut32(kt.isa_id);
+    const size_t mp_lut_b = (want_lut && mp_cells > 0u) ? wh3_align_up_64(mp_cells * 32u) : 0u;
+    const size_t mf_lut_b = (want_lut && mf_cells > 0u) ? wh3_align_up_64(mf_cells * 32u) : 0u;
+    const size_t lut_b    = mp_lut_b + mf_lut_b;
+    const bool have_lut   = want_lut && (lut_b <= 65536u) && (arena->remaining() >= base_need_b + lut_b);
+
+    const uint64_t blk_cost = has_gfni ? 16ULL : (have_lut ? 24ULL : 36ULL);
+    const uint64_t proj_ops = blk_cost * (mp_cells + mf_cells) + (sys.p0 / num_strips_64);
+    if (proj_ops >= 4ULL * sys.p0) return false;
+
+    const size_t mark_before = arena->mark();
+    uint64_t* mp_pan = (mp_cells > 0u) ? arena->alloc<uint64_t>(mp_cells) : nullptr;
+    uint64_t* mf_pan = (mf_cells > 0u) ? arena->alloc<uint64_t>(mf_cells) : nullptr;
+    auto* extra_rows = arena->alloc<Wh3ProjExtraRow>(m_miss);
+    uint8_t* mp_lut  = (have_lut && mp_cells > 0u) ? arena->alloc<uint8_t>(mp_cells * 32u) : nullptr;
+    uint8_t* mf_lut  = (have_lut && mf_cells > 0u) ? arena->alloc<uint8_t>(mf_cells * 32u) : nullptr;
+    if ((mp_cells > 0u && mp_pan == nullptr) ||
+        (mf_cells > 0u && mf_pan == nullptr) ||
+        extra_rows == nullptr ||
+        (have_lut && mp_cells > 0u && mp_lut == nullptr) ||
+        (have_lut && mf_cells > 0u && mf_lut == nullptr)) {
+        arena->rewind(mark_before);
+        return false;
+    }
+
+    const uint32_t deg = pm.rule.max_supp_deg;
+    const uint32_t p0  = sys.p0;
+    const ColIdx zero_slot = static_cast<ColIdx>(p0 + m_miss);
+
+    auto get_mut_row = [&](uint32_t idx) noexcept -> ColIdx* {
+        if constexpr (sizeof(ColIdx) == 4u) {
+            return const_cast<ColIdx*>(mv->u32_flat) + static_cast<size_t>(idx) * deg;
+        } else {
+            if (idx < mv->lo_cnt) {
+                return const_cast<ColIdx*>(mv->u16_lo) + static_cast<size_t>(idx) * deg;
+            }
+            return const_cast<ColIdx*>(mv->u16_hi) + static_cast<size_t>(idx - mv->lo_cnt) * deg;
+        }
+    };
+
+    uint32_t bit_w = 0u;
+    uint64_t bit_cur = (k_blocks > 0u) ? ~sys_received_bits[0] : 0ULL;
+    auto next_orig_id = [&](uint32_t idx) noexcept -> uint32_t {
+        if (mv->miss_ids_u32 != nullptr) return mv->miss_ids_u32[idx];
+        if (mv->miss_ids_u16 != nullptr) return mv->miss_ids_u16[idx];
+        while (bit_cur == 0ULL) {
+            ++bit_w;
+            bit_cur = ~sys_received_bits[bit_w];
+        }
+        const uint32_t id = bit_w * 64u + wh3_ctz64(bit_cur);
+        bit_cur &= (bit_cur - 1ULL);
+        return id;
+    };
+
+    uint32_t n_extra = 0u;
+    const bool do_fold = (m_miss <= 64u) && (sys.free_f <= 64u) && (m_miss < 2u * num_strips_64);
+
+    if (m_miss <= 64u) {
+        uint64_t* adj = start_trivial_array<uint64_t>(worker_full_base, pm.n);
+        std::memset(adj, 0, static_cast<size_t>(pm.n) * sizeof(uint64_t));
+
+        for (uint32_t i = 0u; i < m_miss; ++i) {
+            const uint32_t orig_id = next_orig_id(i);
+            ColIdx* row            = get_mut_row(i);
+            const uint64_t bit     = uint64_t{1u} << i;
+            ColIdx peeled[6];
+            uint32_t kp = 0u;
+            for (uint32_t t = 0u; t < deg; ++t) {
+                const ColIdx slot = row[t];
+                if (deg == 6u && slot == col_sentinel<ColIdx>()) break;
+                adj[slot] ^= bit;
+                if (slot < p0) peeled[kp++] = slot;
+            }
+            if (kp < deg) {
+                for (uint32_t t = 0u; t < kp; ++t) row[t] = peeled[t];
+                row[kp] = static_cast<ColIdx>(p0 + i);
+                for (uint32_t t = kp + 1u; t < deg; ++t) row[t] = zero_slot;
+            } else {
+                extra_rows[n_extra++] = Wh3ProjExtraRow{orig_id, static_cast<uint16_t>(i), 0u};
+            }
+        }
+
+        uint32_t step    = p0;
+        uint32_t pkt_idx = total_pkt_pivs;
+        for (uint32_t r_rem = sys.num_piv_runs; r_rem > 0u; --r_rem) {
+            const uint32_t r_idx = r_rem - 1u;
+            const uint32_t rlen  = sys.piv_run_lens[r_idx];
+            if (sys.piv5_cols != nullptr) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const uint64_t a = adj[step];
+                    if (a == 0ULL) continue;
+                    const ColIdx* c = sys.piv5_cols + static_cast<size_t>(pkt_idx) * 5u;
+                    adj[c[0]] ^= a; adj[c[1]] ^= a; adj[c[2]] ^= a; adj[c[3]] ^= a; adj[c[4]] ^= a;
+                }
+            } else if (sys.piv4_cols != nullptr) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const uint64_t a = adj[step];
+                    if (a == 0ULL) continue;
+                    const ColIdx* c = sys.piv4_cols + static_cast<size_t>(pkt_idx) * 4u;
+                    adj[c[0]] ^= a; adj[c[1]] ^= a; adj[c[2]] ^= a; adj[c[3]] ^= a;
+                }
+            } else if constexpr (sizeof(ColIdx) == 4u) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const uint64_t a = adj[step];
+                    if (a == 0ULL) continue;
+                    const uint16_t* lo = sys.piv4_lo16 + static_cast<size_t>(pkt_idx) * 4u;
+                    uint32_t c0 = lo[0], c1 = lo[1], c2 = lo[2], c3 = lo[3];
+                    if (sys.piv4_hi4 != nullptr) {
+                        const uint32_t h = sys.piv4_hi4[pkt_idx];
+                        if (h != 0u) [[unlikely]] {
+                            c0 |= (h & 1u) << 16u;
+                            c1 |= (h & 2u) << 15u;
+                            c2 |= (h & 4u) << 14u;
+                            c3 |= (h & 8u) << 13u;
+                        }
+                    }
+                    adj[c0] ^= a; adj[c1] ^= a; adj[c2] ^= a; adj[c3] ^= a;
+                }
+            }
+            if (r_idx > 0u) {
+                --step;
+                const uint64_t a = adj[step];
+                if (a != 0ULL) {
+                    const uint32_t pr  = static_cast<uint32_t>(sys.O[step]) - sys.pkt_count;
+                    const uint32_t beg = sys.precode_offsets[pr];
+                    const uint32_t end = sys.precode_offsets[pr + 1u];
+                    for (uint32_t j = beg; j + 1u < end; ++j) {
+                        adj[sys.precode_cols[j]] ^= a;
+                    }
+                }
+            }
+        }
+
+        // 1-word compile-time fold M_fold = M_f ^ M_p * Y (f <= 64, m <= 64, m < 2 * L):
+        if (do_fold && sys.rank_r > 0u && sys.free_f > 0u) {
+            uint64_t mf_pad[64]{};
+            for (uint32_t c = 0u; c < sys.free_f; ++c) mf_pad[c] = adj[p0 + sys.rank_r + c];
+            uint64_t lut_lo[16];
+            uint64_t lut_hi[16];
+            for (uint32_t bi = 0u; bi < sys.r_blk; ++bi) {
+                const uint32_t r_base = bi * 8u;
+                const uint32_t r_lim  = (r_base + 8u <= sys.rank_r) ? 8u : (sys.rank_r - r_base);
+                lut_lo[0] = 0ULL;
+                lut_hi[0] = 0ULL;
+                const uint32_t lim_lo = (r_lim < 4u) ? r_lim : 4u;
+                for (uint32_t b = 0u; b < lim_lo; ++b) {
+                    const uint32_t base = 1u << b;
+                    const uint64_t mv_col = adj[p0 + r_base + b];
+                    for (uint32_t m = 0u; m < base; ++m) lut_lo[base | m] = lut_lo[m] ^ mv_col;
+                }
+                for (uint32_t m = (1u << lim_lo); m < 16u; ++m) lut_lo[m] = lut_lo[m & ((1u << lim_lo) - 1u)];
+                const uint32_t lim_hi = (r_lim > 4u) ? (r_lim - 4u) : 0u;
+                for (uint32_t b = 0u; b < lim_hi; ++b) {
+                    const uint32_t base = 1u << b;
+                    const uint64_t mv_col = adj[p0 + r_base + 4u + b];
+                    for (uint32_t m = 0u; m < base; ++m) lut_hi[base | m] = lut_hi[m] ^ mv_col;
+                }
+                for (uint32_t m = (1u << lim_hi); m < 16u; ++m) lut_hi[m] = lut_hi[m & ((1u << lim_hi) - 1u)];
+
+                const uint64_t* y_row = sys.Y_panels + static_cast<size_t>(bi) * sys.f_blk;
+                for (uint32_t bj = 0u; bj < sys.f_blk; ++bj) {
+                    const uint64_t mat = y_row[bj];
+                    if (mat == 0ULL) continue;
+                    const uint64_t col_masks = unpack_8x8_col_bytes_from_gfni(mat);
+                    const uint32_t c_base    = bj * 8u;
+                    for (uint32_t cj = 0u; cj < 8u; ++cj) {
+                        const uint32_t cmask = static_cast<uint32_t>((col_masks >> (cj * 8u)) & 0xFFu);
+                        mf_pad[c_base + cj] ^= (lut_lo[cmask & 0xFu] ^ lut_hi[cmask >> 4u]);
+                    }
+                }
+            }
+            for (uint32_t c = 0u; c < sys.free_f; ++c) adj[p0 + sys.rank_r + c] = mf_pad[c];
+        }
+
+        auto pack_cols_64 = [&](const uint64_t* src_cols, uint32_t n_cols, uint32_t n_cblk, uint64_t* dst_pan) noexcept {
+            for (uint32_t bj = 0u; bj < n_cblk; ++bj) {
+                const uint32_t c_base = bj * 8u;
+                const uint32_t c_lim  = (c_base + 8u <= n_cols) ? 8u : (n_cols - c_base);
+                uint64_t col_w[8];
+                for (uint32_t cj = 0u; cj < 8u; ++cj) {
+                    col_w[cj] = (cj < c_lim) ? src_cols[c_base + cj] : 0ULL;
+                }
+                transpose_8x8_bytes_u64(col_w);
+                for (uint32_t bi = 0u; bi < m_blk; ++bi) {
+                    dst_pan[static_cast<size_t>(bi) * n_cblk + bj] = pack_8x8_gfni_from_col_bytes(col_w[bi]);
+                }
+            }
+        };
+        if (mp_cells > 0u) pack_cols_64(adj + p0, sys.rank_r, sys.r_blk, mp_pan);
+        if (mf_cells > 0u) pack_cols_64(adj + p0 + sys.rank_r, sys.free_f, sys.f_blk, mf_pan);
+    } else {
+        // 64 < m_miss <= 96 (Ordinary Projection spine: 2-word reverse adjoint, per-strip W ^= Y * f)
+        Wh3Tag96* adj = start_trivial_array<Wh3Tag96>(worker_full_base, pm.n);
+        std::memset(adj, 0, static_cast<size_t>(pm.n) * sizeof(Wh3Tag96));
+
+        for (uint32_t i = 0u; i < m_miss; ++i) {
+            const uint32_t orig_id = next_orig_id(i);
+            ColIdx* row            = get_mut_row(i);
+            const uint64_t b_lo    = (i < 64u) ? (uint64_t{1u} << i) : 0ULL;
+            const uint64_t b_hi    = (i >= 64u) ? (uint64_t{1u} << (i - 64u)) : 0ULL;
+            ColIdx peeled[6];
+            uint32_t kp = 0u;
+            for (uint32_t t = 0u; t < deg; ++t) {
+                const ColIdx slot = row[t];
+                if (deg == 6u && slot == col_sentinel<ColIdx>()) break;
+                adj[slot].a ^= b_lo;
+                adj[slot].b ^= b_hi;
+                if (slot < p0) peeled[kp++] = slot;
+            }
+            if (kp < deg) {
+                for (uint32_t t = 0u; t < kp; ++t) row[t] = peeled[t];
+                row[kp] = static_cast<ColIdx>(p0 + i);
+                for (uint32_t t = kp + 1u; t < deg; ++t) row[t] = zero_slot;
+            } else {
+                extra_rows[n_extra++] = Wh3ProjExtraRow{orig_id, static_cast<uint16_t>(i), 0u};
+            }
+        }
+
+        uint32_t step    = p0;
+        uint32_t pkt_idx = total_pkt_pivs;
+        for (uint32_t r_rem = sys.num_piv_runs; r_rem > 0u; --r_rem) {
+            const uint32_t r_idx = r_rem - 1u;
+            const uint32_t rlen  = sys.piv_run_lens[r_idx];
+            if (sys.piv5_cols != nullptr) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const Wh3Tag96 a = adj[step];
+                    if ((a.a | a.b) == 0ULL) continue;
+                    const ColIdx* c = sys.piv5_cols + static_cast<size_t>(pkt_idx) * 5u;
+                    for (uint32_t t = 0u; t < 5u; ++t) { adj[c[t]].a ^= a.a; adj[c[t]].b ^= a.b; }
+                }
+            } else if (sys.piv4_cols != nullptr) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const Wh3Tag96 a = adj[step];
+                    if ((a.a | a.b) == 0ULL) continue;
+                    const ColIdx* c = sys.piv4_cols + static_cast<size_t>(pkt_idx) * 4u;
+                    for (uint32_t t = 0u; t < 4u; ++t) { adj[c[t]].a ^= a.a; adj[c[t]].b ^= a.b; }
+                }
+            } else if constexpr (sizeof(ColIdx) == 4u) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    --step; --pkt_idx;
+                    const Wh3Tag96 a = adj[step];
+                    if ((a.a | a.b) == 0ULL) continue;
+                    const uint16_t* lo = sys.piv4_lo16 + static_cast<size_t>(pkt_idx) * 4u;
+                    uint32_t cs[4] = {lo[0], lo[1], lo[2], lo[3]};
+                    if (sys.piv4_hi4 != nullptr) {
+                        const uint32_t h = sys.piv4_hi4[pkt_idx];
+                        if (h != 0u) [[unlikely]] {
+                            cs[0] |= (h & 1u) << 16u;
+                            cs[1] |= (h & 2u) << 15u;
+                            cs[2] |= (h & 4u) << 14u;
+                            cs[3] |= (h & 8u) << 13u;
+                        }
+                    }
+                    for (uint32_t t = 0u; t < 4u; ++t) { adj[cs[t]].a ^= a.a; adj[cs[t]].b ^= a.b; }
+                }
+            }
+            if (r_idx > 0u) {
+                --step;
+                const Wh3Tag96 a = adj[step];
+                if ((a.a | a.b) != 0ULL) {
+                    const uint32_t pr  = static_cast<uint32_t>(sys.O[step]) - sys.pkt_count;
+                    const uint32_t beg = sys.precode_offsets[pr];
+                    const uint32_t end = sys.precode_offsets[pr + 1u];
+                    for (uint32_t j = beg; j + 1u < end; ++j) {
+                        const ColIdx dst = sys.precode_cols[j];
+                        adj[dst].a ^= a.a;
+                        adj[dst].b ^= a.b;
+                    }
+                }
+            }
+        }
+
+        auto pack_cols_96 = [&](const Wh3Tag96* src_cols, uint32_t n_cols, uint32_t n_cblk, uint64_t* dst_pan) noexcept {
+            for (uint32_t bj = 0u; bj < n_cblk; ++bj) {
+                const uint32_t c_base = bj * 8u;
+                const uint32_t c_lim  = (c_base + 8u <= n_cols) ? 8u : (n_cols - c_base);
+                uint64_t col_lo[8];
+                uint64_t col_hi[8];
+                for (uint32_t cj = 0u; cj < 8u; ++cj) {
+                    col_lo[cj] = (cj < c_lim) ? src_cols[c_base + cj].a : 0ULL;
+                    col_hi[cj] = (cj < c_lim) ? src_cols[c_base + cj].b : 0ULL;
+                }
+                transpose_8x8_bytes_u64(col_lo);
+                transpose_8x8_bytes_u64(col_hi);
+                for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                    dst_pan[static_cast<size_t>(bi) * n_cblk + bj] = pack_8x8_gfni_from_col_bytes(col_lo[bi]);
+                }
+                for (uint32_t bi = 8u; bi < m_blk; ++bi) {
+                    dst_pan[static_cast<size_t>(bi) * n_cblk + bj] = pack_8x8_gfni_from_col_bytes(col_hi[bi - 8u]);
+                }
+            }
+        };
+        if (mp_cells > 0u) pack_cols_96(adj + p0, sys.rank_r, sys.r_blk, mp_pan);
+        if (mf_cells > 0u) pack_cols_96(adj + p0 + sys.rank_r, sys.free_f, sys.f_blk, mf_pan);
+    }
+
+    if (have_lut) {
+        if (mp_cells > 0u) pack_gfni_panel_to_lut32(mp_pan, mp_cells, mp_lut);
+        if (mf_cells > 0u) pack_gfni_panel_to_lut32(mf_pan, mf_cells, mf_lut);
+    }
+
+    out_plan->M_p_panels = mp_pan;
+    out_plan->M_f_panels = mf_pan;
+    out_plan->M_p_lut32  = mp_lut;
+    out_plan->M_f_lut32  = mf_lut;
+    out_plan->m_rows     = m_miss;
+    out_plan->m_blk      = m_blk;
+    out_plan->folded     = static_cast<uint8_t>(do_fold ? 1u : 0u);
+    mv->proj_extra_rows  = extra_rows;
+    mv->proj_extra_count = n_extra;
+    mv->proj_p0          = p0;
+    return true;
+}
+
 template <typename ColIdx>
 WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
                                                       CompiledSystemT<ColIdx>* sys,
@@ -8119,6 +8614,14 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_core(Wh3DecoderBase* dec,
     auto sp = make_strip_plan<ColIdx>(pm, *sys);
     if (compact) sp.slot_inputs = &inputs;
 
+    Wh3OutputProjPlan out_proj_plan{};
+    if (build_post_compaction_output_proj<ColIdx>(
+            pm, kt, *sys, dec->sys_received_bits, dec->K, cached_miss,
+            num_strips_64, dec->block_bytes, h2_blk, workers_total_b,
+            worker_full_base, &mv, arena, &out_proj_plan)) {
+        sp.out_proj = &out_proj_plan;
+    }
+
     const uint8_t** staged_dec_ptrs = nullptr;
     if (!compact && !isa_direct_indices(kt.isa_id) && dec_strip_grp == 4u && (sys->has_piv4_tape() || sys->piv5_cols != nullptr) &&
         sys->composed_Z_panels == nullptr && sys->pkt_row_perm == nullptr &&
@@ -8393,8 +8896,9 @@ WH3_NOINLINE WirehairV3Result run_decoder_phase4_stack(Wh3DecoderBase* dec,
             break;
         case Wh3Preval_Shared:
             if constexpr (sizeof(ColIdx) == 2u) {
+                const size_t ab_off = (dec->pm.h <= 32u) ? 4096u : 6144u;
                 return pc_decoder_prevalidate_core<ColIdx>(
-                    dec, sys, base, base + 4096u, 18432u, nullptr, 0u, nullptr);
+                    dec, sys, base, base + ab_off, 18432u, nullptr, 0u, nullptr);
             }
             break;
         case Wh3Preval_C2S:
@@ -8988,7 +9492,7 @@ bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
     // Prevalidate workspace (`WH3_PH_SOLVE_PREVAL`, disjoint from `rx_ids` / `rx_slots`):
     const bool preval_small_ptrs      = (is_1t && max_pkts <= kStackInputPtrsCap);
     const bool preval_shared_on_stack = (!use_u32) && !preval_small_ptrs &&
-                                        (pm.h <= 32u && pm.n <= 9216u && bud.shared_bytes <= 18432u);
+                                        (pm.h <= 48u && pm.n <= 9216u && bud.shared_bytes <= 18432u);
     const bool preval_c2s_on_stack    = (!use_u32) && !preval_shared_on_stack &&
                                         (preval_small_ptrs ? (pm.n <= 1280u) : (pm.n <= 8192u));
     const Wh3PrevalStackMode preval_mode = preval_small_ptrs
@@ -9047,7 +9551,8 @@ bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
     // These aligned tails replace the two large automatic arrays. The same
     // memory can be used by compilation, prevalidation and execution in turn.
     const size_t pre_scratch = preval_small_ptrs ? 17152u :
-        ((preval_shared_on_stack || preval_c2s_on_stack) ? 22528u : 6144u);
+        (preval_shared_on_stack ? ((pm.h <= 32u ? 4096u : 6144u) + 18432u)
+                                : (preval_c2s_on_stack ? 22528u : 6144u));
     const size_t exec_scratch = !is_1t ? 0u :
         (preval_small_ptrs ? 4352u : (use_u32 ? 6144u : 22528u));
 

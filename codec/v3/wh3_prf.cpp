@@ -11,6 +11,7 @@
 //   - ZERO heap allocations, ZERO .init_array.
 
 #include "wh3_internal.hpp"
+#include "wh3k002_seed_table.hpp"
 
 namespace wirehair {
 namespace v3 {
@@ -1329,17 +1330,22 @@ bool wh3_get_pc_params(uint32_t k, Wh3PcParams* out) noexcept {
         p.rule.sel_t1       = 22u; p.rule.d1_a = 3u; p.rule.d1_p = 2u;
         p.rule.d2_a         = 5u;  p.rule.pad0 = 0u;
     } else if (k <= 16384u) {
-        // Regime D-lo: Mid-Large Pc16 K in [4,097 .. 16,384] (h = 32, monotonic s = 408..1664 -> n(4097)=4537 >= 4536,
-        // p = 192..256 (+80-col ucap slack -> 0/600K L100 NeedMore) & <= 1.0898x 1T RAM across ALL K=4,097..16,384 E=32, P_lb <= 2.18e-7)
-        p.h            = 32u;
+        // Regime D-lo (WHV3K002): Mid-Large Pc16 K in [4,097 .. 16,384] with h = 48.
+        // Why h = 48 instead of 32: over GF(2^64) = GF(2)[theta]/(p(theta)), every entry of the
+        // h x h binary pencil M(theta) = A + theta*B has degree <= 1 in theta, so det M(theta)
+        // has degree <= h < 64 in GF(2)[theta] (zero reduction mod theta^64 + ...). Consequently,
+        // 0-overhead 2-loss birthday collisions across C(K, 2) source pairs scale as C(K, 2) * 2^{-h}
+        // (not 2^{-64}): raising h from 32 -> 48 (+16 default_ucap, still <= 1.0900x 1T RAM at E=32)
+        // collapses all 2,054 Regime D-lo 0-overhead 1/2-loss exceptions to 0!
+        p.h            = 48u;
         p.s            = align_up(408u + static_cast<uint32_t>((static_cast<uint64_t>(k - 4096u) * 1256u) / 12288u), 8u);
         p.p            = align_up(192u + ((k - 4096u) * 64u) / 12288u, 8u);
         p.tag_m        = (k <= 6144u) ? 47u : 55u;
         p.c0           = 2u;
         p.c1           = 1u;
-        p.default_ucap = (k <= 4352u)
+        p.default_ucap = 16u + ((k <= 4352u)
             ? 272u
-            : align_up(272u + static_cast<uint32_t>((static_cast<uint64_t>(k - 4352u) * 304u) / 12032u), 16u);
+            : align_up(272u + static_cast<uint32_t>((static_cast<uint64_t>(k - 4352u) * 304u) / 12032u), 16u));
 
         p.rule.draw_w       = 24u;
         p.rule.max_supp_deg = 5u;
@@ -1415,13 +1421,32 @@ uint64_t wh3_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t msg_le) noexcept {
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
+// WHV3K002 Bijective Seed-Offset Key Derivation:
+//
+//   Caller (profile_id, seed, K)
+//         |
+//         v  involution on uint32_t: seed |-> seed ^ wh3_default_seed_offset(K)
+//   +-----------------------------------------------------------------------+
+//   | m0 = profile_id ("WHV3K002" = 0x574856334B303032)                     |
+//   | m1 = (uint64_t)(seed ^ offset(K)) | ((uint64_t)K << 32)               |
+//   +-----------------------------------------------------------------------+
+//         |  SipHash-2-4("WH3MSTR0/1") -> SipHash-2-4("WH3{SUP,CHK,TAG}K0/1")
+//         v
+//   {sup_k0, sup_k1, chk_k0, chk_k1, tag_k0, tag_k1}
+//
+// Applying the per-K offset via XOR (rather than replacement) ensures:
+//   1. Default `seed == 0` maps deterministically to the certified `offset(K)`
+//      with 100% worst-case 0-overhead multi-loss solvability across K = 2..262,144
+//      (C_all MDS on 2..27, C8..C3 on 28..8,192, C2 on 8,193..262,144; 980 B .rodata).
+//   2. Distinct caller `seed` values remain 1-to-1 (zero entropy loss or seed aliasing).
 void wh3_derive_prf_keys_konly(uint64_t profile_id,
                                uint32_t seed,
                                uint32_t k,
                                const Wh3KernelTable& kt,
                                Wh3PrfKeys* out) noexcept {
+    const uint32_t effective_seed = seed ^ wh3_default_seed_offset(k);
     const uint64_t m0 = profile_id;
-    const uint64_t m1 = static_cast<uint64_t>(seed) | (static_cast<uint64_t>(k) << 32u);
+    const uint64_t m1 = static_cast<uint64_t>(effective_seed) | (static_cast<uint64_t>(k) << 32u);
     static constexpr uint64_t kMasterDomains[2] = {
         0x5748334D53545230ULL, // "WH3MSTR0"
         0x5748334D53545231ULL  // "WH3MSTR1"

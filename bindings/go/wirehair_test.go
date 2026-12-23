@@ -708,11 +708,11 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 }
 
 func TestBindingEdges(t *testing.T) {
-	bad, _ := NewDescriptor(1024, 64, 5451127)
+	bad, _ := NewDescriptor(1024, 64, 1241082)
 	if _, err := NewEncoder(bad, make([]byte, 1024), EncoderOptions{}); err != ErrBadSeed {
 		t.Fatal(err)
 	}
-	if _, err := NewPlan(16, 5451127, PlanOptions{}); err != ErrBadSeed {
+	if _, err := NewPlan(16, 1241082, PlanOptions{}); err != ErrBadSeed {
 		t.Fatal(err)
 	}
 	d, _ := NewDescriptor(1024, 64, 3)

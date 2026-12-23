@@ -123,6 +123,22 @@ struct Wh3SlotInputs {
     }
 };
 
+// Post-compaction adaptive last-pass output projection descriptor (nullptr when inactive).
+// Projects inactive variables [W ; f] directly onto the m = m_rows <= 96 missing systematic
+// rows inside `ab_buf` (`<= h2_blk * 512 B`, +0 B worker scratch) and stores the untransposed
+// m_rows 64-byte projected rows into `d_stripe[p0 .. p0 + m_rows - 1]` (with zero sentinel at
+// `d_stripe[p0 + m_rows]`), eliminating the p0-step Pass-2 sparse pivot replay completely.
+struct Wh3OutputProjPlan {
+    const uint64_t* M_p_panels;  // m_blk x r_blk canonical 8x8 GFNI blocks
+    const uint64_t* M_f_panels;  // m_blk x f_blk canonical 8x8 GFNI blocks (M_f ^ M_p*Y when folded!=0)
+    const uint8_t*  M_p_lut32;   // optional 32 B/block nibble LUTs for non-GFNI SIMD ISAs
+    const uint8_t*  M_f_lut32;   // optional 32 B/block nibble LUTs for non-GFNI SIMD ISAs
+    uint32_t        m_rows;      // exact missing source block count m (1 <= m <= h2_blk * 8)
+    uint32_t        m_blk;       // (m_rows + 7) / 8 <= h2_blk
+    uint8_t         folded;      // 1 if M_f_panels already folded M_p * Y; 0 if W ^= Y * f runs per strip
+    uint8_t         pad[7];
+};
+
 // Pass a single pointer through the strip kernels, just like the direct table.
 // Copying all six fields across every pivot call forces vector spills on GCC.
 struct Wh3InputView {
@@ -209,7 +225,8 @@ struct Wh3SparseStripPlanT {
     const uint8_t*  R_lut32;
     const uint8_t*  Y_lut32;
     const uint8_t*  pencil_lut32;
-    const Wh3SlotInputs* slot_inputs;
+    const Wh3SlotInputs*     slot_inputs;
+    const Wh3OutputProjPlan* out_proj;
 
     constexpr bool has_piv4_tape() const noexcept {
         if constexpr (sizeof(ColIdx) == 4u) {
@@ -293,10 +310,10 @@ struct Wh3Piv4Cursor<uint32_t> {
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 static constexpr size_t kExpectedWh3StripPlanBytes =
-    (sizeof(void*) == 8u) ? 328u : (84u + 30u * sizeof(void*));
+    (sizeof(void*) == 8u) ? 336u : (84u + 31u * sizeof(void*));
 static_assert(sizeof(Wh3SparseStripPlanU16) == kExpectedWh3StripPlanBytes &&
               sizeof(Wh3SparseStripPlanU32) == kExpectedWh3StripPlanBytes,
-              "Wh3SparseStripPlanT must remain fixed size (328 B on 64-bit, 204 B on 32-bit)");
+              "Wh3SparseStripPlanT must remain fixed size (336 B on 64-bit, 208 B on 32-bit)");
 static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3SparseStripPlanU32>,
               "Wh3SparseStripPlanT must remain trivial POD");
 
