@@ -1,15 +1,50 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "wirehair-v3"
+name = "purrfec-wirehair"
 version = "3.0.0"
-description = "Python bindings for Wirehair V3 (WIREHAIR_3.0) rateless erasure coding"
+description = "Zero-allocation rateless fountain erasure coding over GF(2) and GF(2^16) (WIREHAIR_3.0)"
 readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-license = { text = "BSD-3-Clause" }
+authors = [
+    { name = "Christopher A. Taylor" },
+]
+keywords = [
+    "wirehair",
+    "fountain-codes",
+    "rateless",
+    "erasure-coding",
+    "fec",
+    "forward-error-correction",
+    "simd",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Networking",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://purrfec.com"
+Repository = "https://github.com/catid/wirehair"
+Issues = "https://github.com/catid/wirehair/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

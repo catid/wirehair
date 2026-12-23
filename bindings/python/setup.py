@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.sdist import sdist as _sdist
 
 
 def find_wirehair_root() -> Path:
@@ -31,7 +33,7 @@ def find_wirehair_root() -> Path:
         )
 
     here = Path(__file__).resolve().parent
-    for parent in (here.parent.parent, here.parent, here):
+    for parent in (here / "_csrc", here.parent.parent, here.parent, here):
         if (parent / "include/wirehair/wirehair_v3.h").is_file() and (
             parent / "codec/v3/wh3_c_api.cpp"
         ).is_file():
@@ -103,6 +105,8 @@ def detect_target_arch_and_ptr_bits(cxx: str) -> tuple[str, int]:
 class WirehairV3BuildExt(build_ext):
     def build_extension(self, ext: Extension) -> None:
         if ext.name != "wirehair_v3._libwirehair_v3":
+            if ext.name == "wirehair_v3._wh3_support":
+                ext.include_dirs = [str(find_wirehair_root() / "include")]
             super().build_extension(ext)
             return
 
@@ -357,7 +361,11 @@ class WirehairV3BuildExt(build_ext):
             subprocess.run(cmd, check=True)
             return obj
 
-        max_workers = min(16, max(1, os.cpu_count() or 1), len(compile_jobs))
+        try:
+            avail_cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            avail_cpus = os.cpu_count() or 1
+        max_workers = min(16, max(1, avail_cpus), len(compile_jobs))
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             objs = list(ex.map(run_compile, compile_jobs))
 
@@ -367,12 +375,42 @@ class WirehairV3BuildExt(build_ext):
         subprocess.run(link_cmd, check=True)
 
 
+def _stage_wirehair_csrc(src_root: Path, stage_dir: Path) -> None:
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns("*.o", "*.obj", "*.a", "*.so", "*.dylib", "*.dll", "*.pyd", "*.pyc", "__pycache__")
+    shutil.copytree(src_root / "include" / "wirehair", stage_dir / "include" / "wirehair", ignore=ignore)
+    shutil.copytree(src_root / "codec" / "v3", stage_dir / "codec" / "v3", ignore=ignore)
+    abi_map = src_root / "abi" / "wirehair.map"
+    if abi_map.is_file():
+        (stage_dir / "abi").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(abi_map, stage_dir / "abi" / "wirehair.map")
+
+
+class WirehairV3Sdist(_sdist):
+    def run(self) -> None:
+        here = Path(__file__).resolve().parent
+        stage_dir = here / "_csrc"
+        created = False
+        if not (stage_dir / "include" / "wirehair" / "wirehair_v3.h").is_file():
+            root = find_wirehair_root()
+            if root != stage_dir:
+                _stage_wirehair_csrc(root, stage_dir)
+                created = True
+        try:
+            super().run()
+        finally:
+            if created and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 setup(
     ext_modules=[
         Extension("wirehair_v3._libwirehair_v3", sources=[]),
         Extension("wirehair_v3._wh3_support",
                   sources=["native_src/wh3_py_helper.cpp"],
-                  include_dirs=[str(find_wirehair_root() / "include")],
+                  include_dirs=[],
                   define_macros=[("WIREHAIR_BUILDING", "1")],
                   extra_compile_args=["-std=c++20", "-fno-exceptions", "-fno-rtti",
                                       "-fno-lto", "-fvisibility=hidden"],
@@ -382,5 +420,5 @@ setup(
             sources=["native_src/wh3_slot_buffer.c"],
         ),
     ],
-    cmdclass={"build_ext": WirehairV3BuildExt},
+    cmdclass={"build_ext": WirehairV3BuildExt, "sdist": WirehairV3Sdist},
 )
