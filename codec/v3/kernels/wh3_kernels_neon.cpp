@@ -2277,11 +2277,120 @@ WH3_NEON_ALWAYS_INLINE void neon_prefetch_input(Inputs input_ptrs,
 #endif
 }
 
+
+#if defined(_MSC_VER)
+#define WH3_UNPEEL_NOINLINE __declspec(noinline)
+#else
+#define WH3_UNPEEL_NOINLINE __attribute__((noinline))
+#endif
+
+// Restores ds[0..p0-1] = L * y = b in-place inside L3 while ds[p0..n-1] == 0 (+0 B RAM).
+template <typename ColIdx>
+static WH3_UNPEEL_NOINLINE void strip64_unpeel_inplace_backward(const Wh3SparseStripPlanT<ColIdx>& plan,
+                                                         uint8_t* WH3_RESTRICT ds) noexcept {
+    const uint32_t p0 = plan.p0;
+    const uint32_t pkt_count = plan.pkt_count;
+    const uint32_t num_runs = plan.num_piv_runs;
+    const uint32_t* WH3_RESTRICT runs = plan.piv_run_lens;
+    const ColIdx* WH3_RESTRICT O = plan.O;
+    const Strip64 vzero = strip64_zero();
+
+    uint32_t step = 0u;
+    uint32_t pkt  = 0u;
+    for (uint32_t r = 0u; r < num_runs; ++r) {
+        step += runs[r];
+        pkt  += runs[r];
+        if (step < p0) ++step;
+    }
+
+    if (plan.has_piv4_tape()) {
+        auto walk_back_piv4 = [&](auto get4_fn) noexcept {
+            for (uint32_t r = num_runs; r > 0u; --r) {
+                while (step > pkt && static_cast<uint32_t>(O[step - 1u]) >= pkt_count) {
+                    --step;
+                    strip64_storeu(ds + static_cast<size_t>(step) * 64u, vzero);
+                }
+                const uint32_t cnt = runs[r - 1u];
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    --step;
+                    --pkt;
+                    uint32_t c0, c1, c2, c3;
+                    get4_fn(pkt, c0, c1, c2, c3);
+                    Strip64 acc = strip64_loadu(ds + static_cast<size_t>(step) * 64u);
+                    acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(c0) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(c1) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(c2) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(c3) * 64u));
+                    strip64_storeu(ds + static_cast<size_t>(step) * 64u, acc);
+                }
+            }
+        };
+        if constexpr (sizeof(ColIdx) == 4u) {
+            if (plan.piv4_lo16 != nullptr) {
+                if (plan.piv4_hi4 == nullptr) {
+                    const uint16_t* WH3_RESTRICT p4_lo = plan.piv4_lo16;
+                    walk_back_piv4([&](uint32_t idx, uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+                        const uint16_t* p = p4_lo + static_cast<size_t>(idx) * 4u;
+                        c0 = p[0]; c1 = p[1]; c2 = p[2]; c3 = p[3];
+                    });
+                    return;
+                }
+                const uint16_t* WH3_RESTRICT p4_lo = plan.piv4_lo16;
+                const uint8_t*  WH3_RESTRICT p4_hi = plan.piv4_hi4;
+                walk_back_piv4([&](uint32_t idx, uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+                    const uint16_t* p = p4_lo + static_cast<size_t>(idx) * 4u;
+                    const uint32_t h  = p4_hi[idx];
+                    c0 = p[0]; c1 = p[1]; c2 = p[2]; c3 = p[3];
+                    if (h != 0u) [[unlikely]] {
+                        c0 |= (h & 1u) << 16u;
+                        c1 |= (h & 2u) << 15u;
+                        c2 |= (h & 4u) << 14u;
+                        c3 |= (h & 8u) << 13u;
+                    }
+                });
+                return;
+            }
+        }
+        const ColIdx* WH3_RESTRICT p4_raw = plan.piv4_cols;
+        walk_back_piv4([&](uint32_t idx, uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3) noexcept {
+            const ColIdx* p = p4_raw + static_cast<size_t>(idx) * 4u;
+            c0 = p[0]; c1 = p[1]; c2 = p[2]; c3 = p[3];
+        });
+        return;
+    }
+
+    if (plan.piv5_cols != nullptr) {
+        const ColIdx* WH3_RESTRICT p5_base = plan.piv5_cols;
+        for (uint32_t r = num_runs; r > 0u; --r) {
+            while (step > pkt && static_cast<uint32_t>(O[step - 1u]) >= pkt_count) {
+                --step;
+                strip64_storeu(ds + static_cast<size_t>(step) * 64u, vzero);
+            }
+            const uint32_t cnt = runs[r - 1u];
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                --step;
+                --pkt;
+                const ColIdx* p5 = p5_base + static_cast<size_t>(pkt) * 5u;
+                Strip64 acc = strip64_loadu(ds + static_cast<size_t>(step) * 64u);
+                acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(p5[0]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(p5[1]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(p5[2]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(p5[3]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(ds + static_cast<size_t>(p5[4]) * 64u));
+                strip64_storeu(ds + static_cast<size_t>(step) * 64u, acc);
+            }
+        }
+    }
+}
+
+#undef WH3_UNPEEL_NOINLINE
+
 template <typename ColIdx, typename Inputs>
 void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                             Inputs input_ptrs,
                             size_t off, size_t strip_len,
-                            uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt) noexcept {
+                            uint8_t* WH3_RESTRICT d_stripe, uint8_t* buckets_opt,
+                            bool in_l3_repeel = false) noexcept {
     const uint32_t p0 = plan.p0, pkt_count = plan.pkt_count;
     // Staged strips already stream at cache-line stride. Sampling the first
     // pair is only a prefetch hint: all loads still follow the pivot order,
@@ -2303,6 +2412,79 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
         const uint32_t* WH3_RESTRICT const pre_offsets = plan.pre_offsets;
         const ColIdx* WH3_RESTRICT const pre_cols = plan.pre_cols;
 
+        if (buckets_opt != nullptr && (plan.pad_reidx & WH3_STRIP_FLAG_PREGATHERED) != 0u) {
+            const uint8_t* WH3_RESTRICT tc_ptr = tag_coords_3;
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < num_runs; ++run) {
+                const uint32_t end_step = step + runs[run];
+                for (; step < end_step; ++step) {
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
+                    Strip64 acc = strip64_loadu(d_stripe + static_cast<size_t>(step) * 64u);
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c0) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c1) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c2) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c3) * 64u));
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                    uint8_t* p0_b = b0 + static_cast<size_t>(tc_ptr[0]) * 64u;
+                    uint8_t* p1_b = b1 + static_cast<size_t>(tc_ptr[1]) * 64u;
+                    uint8_t* p2_b = b2 + static_cast<size_t>(tc_ptr[2]) * 64u;
+                    tc_ptr += 3u;
+                    strip64_storeu(p0_b, strip64_xor(strip64_loadu(p0_b), acc));
+                    strip64_storeu(p1_b, strip64_xor(strip64_loadu(p1_b), acc));
+                    strip64_storeu(p2_b, strip64_xor(strip64_loadu(p2_b), acc));
+                }
+                if (step < p0) {
+                    const uint32_t pr = static_cast<uint32_t>(O[step]) - pkt_count;
+                    const uint32_t beg = pre_offsets[pr], end = pre_offsets[pr + 1u];
+                    Strip64 acc = strip64_zero();
+                    if (end > beg) {
+                        for (uint32_t idx = beg; idx + 1u < end; ++idx) {
+                            acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(pre_cols[idx]) * 64u));
+                        }
+                    }
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                    uint8_t* p0_b = b0 + static_cast<size_t>(tc_ptr[0]) * 64u;
+                    uint8_t* p1_b = b1 + static_cast<size_t>(tc_ptr[1]) * 64u;
+                    uint8_t* p2_b = b2 + static_cast<size_t>(tc_ptr[2]) * 64u;
+                    tc_ptr += 3u;
+                    strip64_storeu(p0_b, strip64_xor(strip64_loadu(p0_b), acc));
+                    strip64_storeu(p1_b, strip64_xor(strip64_loadu(p1_b), acc));
+                    strip64_storeu(p2_b, strip64_xor(strip64_loadu(p2_b), acc));
+                    ++step;
+                }
+            }
+            return;
+        }
+        if (buckets_opt == nullptr && (in_l3_repeel || (plan.pad_reidx & WH3_STRIP_FLAG_IN_L3_REPEEL) != 0u)) {
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < num_runs; ++run) {
+                const uint32_t end_step = step + runs[run];
+                for (; step < end_step; ++step) {
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
+                    Strip64 acc = strip64_loadu(d_stripe + static_cast<size_t>(step) * 64u);
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c0) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c1) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c2) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(c3) * 64u));
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                }
+                if (step < p0) {
+                    const uint32_t pr = static_cast<uint32_t>(O[step]) - pkt_count;
+                    const uint32_t beg = pre_offsets[pr], end = pre_offsets[pr + 1u];
+                    Strip64 acc = strip64_zero();
+                    if (end > beg) {
+                        for (uint32_t idx = beg; idx + 1u < end; ++idx) {
+                            acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(pre_cols[idx]) * 64u));
+                        }
+                    }
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                    ++step;
+                }
+            }
+            return;
+        }
         if (buckets_opt != nullptr) {
             const uint8_t* WH3_RESTRICT tc_ptr = tag_coords_3;
             uint32_t step = 0u;
@@ -2433,6 +2615,88 @@ void neon_run_sparse_pivots(const Wh3SparseStripPlanT<ColIdx>& plan,
                     strip64_storeu(p1_b, strip64_xor(strip64_loadu(p1_b), acc));
                     strip64_storeu(p2_b, strip64_xor(strip64_loadu(p2_b), acc));
                 }
+                ++step;
+            }
+        }
+        return;
+    }
+
+    if (plan.piv5_cols != nullptr && strip_len == 64u && reidx &&
+        ((buckets_opt != nullptr && (plan.pad_reidx & WH3_STRIP_FLAG_PREGATHERED) != 0u) ||
+         (buckets_opt == nullptr && (in_l3_repeel || (plan.pad_reidx & WH3_STRIP_FLAG_IN_L3_REPEEL) != 0u)))) {
+        const ColIdx* WH3_RESTRICT p5 = plan.piv5_cols;
+        const uint32_t* WH3_RESTRICT const runs = plan.piv_run_lens;
+        const uint32_t num_runs = plan.num_piv_runs;
+        const ColIdx* WH3_RESTRICT const O = plan.O;
+        const uint32_t* WH3_RESTRICT const pre_offsets = plan.pre_offsets;
+        const ColIdx* WH3_RESTRICT const pre_cols = plan.pre_cols;
+        if (buckets_opt != nullptr) {
+            const uint8_t* WH3_RESTRICT tc_ptr = tag_coords_3;
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < num_runs; ++run) {
+                const uint32_t end_step = step + runs[run];
+                for (; step < end_step; ++step) {
+                    Strip64 acc = strip64_loadu(d_stripe + static_cast<size_t>(step) * 64u);
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[0]) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[1]) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[2]) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[3]) * 64u));
+                    acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[4]) * 64u));
+                    p5 += 5u;
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                    uint8_t* p0_b = b0 + static_cast<size_t>(tc_ptr[0]) * 64u;
+                    uint8_t* p1_b = b1 + static_cast<size_t>(tc_ptr[1]) * 64u;
+                    uint8_t* p2_b = b2 + static_cast<size_t>(tc_ptr[2]) * 64u;
+                    tc_ptr += 3u;
+                    strip64_storeu(p0_b, strip64_xor(strip64_loadu(p0_b), acc));
+                    strip64_storeu(p1_b, strip64_xor(strip64_loadu(p1_b), acc));
+                    strip64_storeu(p2_b, strip64_xor(strip64_loadu(p2_b), acc));
+                }
+                if (step < p0) {
+                    const uint32_t pr = static_cast<uint32_t>(O[step]) - pkt_count;
+                    const uint32_t beg = pre_offsets[pr], end = pre_offsets[pr + 1u];
+                    Strip64 acc = strip64_zero();
+                    if (end > beg) {
+                        for (uint32_t idx = beg; idx + 1u < end; ++idx) {
+                            acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(pre_cols[idx]) * 64u));
+                        }
+                    }
+                    strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+                    uint8_t* p0_b = b0 + static_cast<size_t>(tc_ptr[0]) * 64u;
+                    uint8_t* p1_b = b1 + static_cast<size_t>(tc_ptr[1]) * 64u;
+                    uint8_t* p2_b = b2 + static_cast<size_t>(tc_ptr[2]) * 64u;
+                    tc_ptr += 3u;
+                    strip64_storeu(p0_b, strip64_xor(strip64_loadu(p0_b), acc));
+                    strip64_storeu(p1_b, strip64_xor(strip64_loadu(p1_b), acc));
+                    strip64_storeu(p2_b, strip64_xor(strip64_loadu(p2_b), acc));
+                    ++step;
+                }
+            }
+            return;
+        }
+        uint32_t step = 0u;
+        for (uint32_t run = 0u; run < num_runs; ++run) {
+            const uint32_t end_step = step + runs[run];
+            for (; step < end_step; ++step) {
+                Strip64 acc = strip64_loadu(d_stripe + static_cast<size_t>(step) * 64u);
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[0]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[1]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[2]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[3]) * 64u));
+                acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(p5[4]) * 64u));
+                p5 += 5u;
+                strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
+            }
+            if (step < p0) {
+                const uint32_t pr = static_cast<uint32_t>(O[step]) - pkt_count;
+                const uint32_t beg = pre_offsets[pr], end = pre_offsets[pr + 1u];
+                Strip64 acc = strip64_zero();
+                if (end > beg) {
+                    for (uint32_t idx = beg; idx + 1u < end; ++idx) {
+                        acc = strip64_xor(acc, strip64_loadu(d_stripe + static_cast<size_t>(pre_cols[idx]) * 64u));
+                    }
+                }
+                strip64_storeu(d_stripe + static_cast<size_t>(step) * 64u, acc);
                 ++step;
             }
         }
@@ -2703,9 +2967,20 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                     return false;
                 }
             }
+            if ((plan->group_four == 0u) && reidx && strip_len == 64u &&
+                plan->checks_only == 0u && plan->out_proj == nullptr && plan->u > 0u &&
+                ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+                (plan->has_piv4_tape() || plan->piv5_cols != nullptr)) {
+                strip64_unpeel_inplace_backward(*plan, d_stripe);
+            }
             if (plan->r_blk > 0u) {
                 neon_panel_matvec_impl(w_dst, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
             }
+        } else if ((plan->group_four == 0u) && reidx && strip_len == 64u &&
+                   plan->checks_only == 0u && plan->out_proj == nullptr && plan->u > 0u &&
+                   ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+                   (plan->has_piv4_tape() || plan->piv5_cols != nullptr)) {
+            strip64_unpeel_inplace_backward(*plan, d_stripe);
         }
 
         if (plan->r_blk > 0u) neon_panel_matvec_impl(ab_buf, w_dst, plan->U_p_panels, h2_blk, plan->r_blk, true);
@@ -2774,7 +3049,18 @@ bool neon_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                            strip64_loadu(if_buf + static_cast<size_t>(c) * 64u));
         }
     }
-    if (!plan->group_four) neon_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+    if (!plan->group_four) {
+        if (!use_composed_rhs && reidx && plan->u == 0u && (plan->has_piv4_tape() || plan->piv5_cols != nullptr)) {
+            return true;
+        }
+        if (!use_composed_rhs && reidx && strip_len == 64u && plan->out_proj == nullptr && plan->u > 0u &&
+            ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+            (plan->has_piv4_tape() || plan->piv5_cols != nullptr)) {
+            neon_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr, true);
+            return true;
+        }
+        neon_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+    }
     return true;
 }
 

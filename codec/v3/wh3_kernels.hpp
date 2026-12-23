@@ -347,6 +347,43 @@ static_assert(sizeof(Wh3SparseStripPlanU16) == kExpectedWh3StripPlanBytes &&
 static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3SparseStripPlanU32>,
               "Wh3SparseStripPlanT must remain trivial POD");
 
+// ----------------------------------------------------------------------------
+// Wh3SparseStripPlanT::pad_reidx control bitflags (preserves exact 336 B POD):
+//
+// +--------------------------------------------------------------------------+
+// | Zero-Allocation In-L3 Backward-Unpeel & Forward-Repeel (b = L * y)       |
+// +--------------------------------------------------------------------------+
+// | Peeling permutes active rows [0..p0-1] and columns [0..n-1] into:        |
+// |                                                                          |
+// |     [  L     U_top ] [ d_peel ]   [ b ]    0 .. p0-1  (peeled pivots)    |
+// |     [ R_bot  M_bot ] [   w    ] = [ e ]   p0 .. M-1   (dense pencil)     |
+// |       0..p0  p0..n                                                       |
+// |                                                                          |
+// | where L is unit lower-triangular over GF(2): every non-pivot tap c of    |
+// | peeled row t satisfies c < t (already peeled) or c >= p0 (inactivated),  |
+// | and precode rows (O[t] >= pkt_count) have homogeneous RHS b[t] = 0.      |
+// |                                                                          |
+// | Timeline inside L3-resident d_stripe[0 .. n-1] (+0 B extra workspace):   |
+// |  1. Entry:       ds[p0 .. n-1] <- 0                                      |
+// |  2. Pass 1:      ds[0 .. p0-1] <- y = L^{-1} b   (forward: 0 -> p0-1)    |
+// |  3. Residual:    e <- e_raw ^ R_bot * y          (reads ds[0 .. p0-1])   |
+// |  4. Unpeel:      for t = p0 - 1 down to 0:       (while ds[p0..n] == 0!) |
+// |                    if O[t] >= pkt_count: ds[t] <- 0                      |
+// |                    else: ds[t] ^= XOR_{c in Supp(t)\{t}} ds[c]           |
+// |                  Because c < t still holds y[c] and c >= p0 holds 0,     |
+// |                  backward induction restores ds[t] = y[t] ^ (L_t y) = b_t|
+// |                  ==> ds[0 .. p0-1] == L * y == b  (exact in-place!)      |
+// |  5. Dense solve: ds[p0 .. n-1] <- w              (Q_top + GF(2) pencil)  |
+// |  6. In-L3 Pass2: for t = 0 to p0 - 1:            (0 DRAM/STLB reads!)    |
+// |                    ds[t] = b[t] ^ XOR_{c in Supp(t)\{t}} ds[c]           |
+// |                  ==> ds[0 .. p0-1] == L^{-1}(b ^ U_top w) == d_peel      |
+// +--------------------------------------------------------------------------+
+inline constexpr uint8_t WH3_STRIP_FLAG_PREGATHERED  = 0x01u; // ds[0..p0-1] pre-gathered to b in Sub-phase A
+inline constexpr uint8_t WH3_STRIP_FLAG_IN_L3_REPEEL = 0x02u; // ds[0..p0-1] holds unpeeled b = L*y for Pass 2
+inline constexpr uint8_t WH3_STRIP_FLAG_WANT_UNPEEL  = 0x04u; // large-K (+0 B) backward-unpeel + far prefetch
+inline constexpr uint8_t WH3_STRIP_FLAG_UNPEEL_MASK  =
+    static_cast<uint8_t>(WH3_STRIP_FLAG_PREGATHERED | WH3_STRIP_FLAG_WANT_UNPEEL);
+
 // High-bit flag OR'd into `max_supp_deg` of `emit_sparse_64_u{16,32}` ONLY on cold,
 // write-once aligned batch output buffers (full 64-byte strips and large batches).
 // Kernels strip `max_supp_deg & 0xFFu` and use aligned 64B streaming stores + sfence
@@ -607,6 +644,12 @@ void wh3_emit_four_wasm_simd128(const uint64_t* w, const uint8_t* const* src, ui
 // Sparse degree-six bulk emission, four full 64-byte stripes per step.
 void wh3_emit_four_stripes_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
                                       uint32_t count, uint8_t* out, size_t stride, size_t bytes) noexcept;
+void wh3_emit_multi_stripes_deg5_u16_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                                 uint32_t count, uint8_t* out, size_t stride,
+                                                 size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_deg5_u32_avx512_gfni(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                                 uint32_t count, uint8_t* out, size_t stride,
+                                                 size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
 
 void wh3_emit_direct_w_scalar(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_ssse3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;

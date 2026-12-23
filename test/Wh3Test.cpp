@@ -6623,6 +6623,121 @@ void test_wave6_wh3k002_and_projection_regressions(bool fast_mode) {
             WH3_REQUIRE(std::memcmp(ext.ptr, msg.ptr, msg.len) == 0);
         }
     }
+    // 4. L3-Tiled Monotonic Multi-Strip Slab + Zero-Alloc In-L3 Backward-Unpeel (b = L*y)
+    //    Cross-ISA Differential Parity (1T & 4T, full 64B strips + short final strip + odd tail + short final block,
+    //    plus K=65,536 piv4_lo16/hi4 backward-unpeel & wave-shared 4-strip emit_range)!
+    {
+        SimpleThreadPool pool4(4u);
+        const WirehairV3Exec ex4 = pool4.make_exec();
+
+        const WirehairV3IsaOverride isas[] = {
+            WirehairV3Isa_Scalar,
+            WirehairV3Isa_SSSE3,
+            WirehairV3Isa_AVX2,
+            WirehairV3Isa_AVX2_GFNI,
+            WirehairV3Isa_AVX512,
+            WirehairV3Isa_AVX512_GFNI,
+            WirehairV3Isa_NEON,
+            WirehairV3Isa_NEON_PMULL,
+            WirehairV3Isa_NEON_SHA3,
+            WirehairV3Isa_WASM_SIMD128,
+        };
+
+        struct L3Case {
+            uint32_t K;
+            uint32_t S;
+            uint32_t final_b;
+            bool     mt;
+            bool     slow;
+        };
+        const L3Case cases[] = {
+            {4096u,  4096u, 4096u, false, false}, // 1T G=16 L3-slab
+            {4096u,  4107u,   73u, true,  false}, // 4T G=16 L3-slab + short final strip (8 B) + 3 B tail + short final block
+            {16384u, 1408u, 1408u, false, false}, // 1T +0 B WANT_UNPEEL single-strip backward-unpeel (b = L*y)
+            {16384u, 4096u, 4096u, true,  false}, // 4T G=8 L3-slab + wave-shared 4-strip emit_range
+            {65536u, 1408u, 1408u, true,  true},  // 4T K=65,536 ColIdx=u32 piv4_lo16/piv4_hi4 backward-unpeel + G=4 L3-slab
+        };
+
+        for (const auto& c : cases) {
+            if (c.slow && fast_mode) continue;
+            const uint64_t mb = static_cast<uint64_t>(c.K - 1u) * c.S + c.final_b;
+            AlignedBuf msg(static_cast<size_t>(mb));
+            fill_pattern(msg.ptr, msg.len, (static_cast<uint64_t>(c.K) << 16u) ^ c.S ^ (c.mt ? 0x44u : 0x11u));
+
+            WirehairV3Descriptor desc{};
+            WH3_REQUIRE(wirehair_v3_descriptor_init(&desc, 0ULL, mb, c.S, 0x51ABu + c.K) == WirehairV3_Success);
+
+            const uint32_t n_loss = (c.K >= 16384u) ? 512u : 256u; // > 96 => out_proj == nullptr => full Pass 1 + Unpeel + Pass 2!
+            AlignedBuf ref_repairs(static_cast<size_t>(n_loss) * c.S);
+            bool have_ref = false;
+
+            for (WirehairV3IsaOverride ov : isas) {
+                if (wirehair_v3_active_isa_name(ov) == nullptr) continue;
+                // Keep large K=65536 fast by testing Scalar vs Auto-selected top SIMD ISA + AVX2/NEON tiers
+                if (c.K >= 65536u && ov != WirehairV3Isa_Scalar &&
+                    ov != WirehairV3Isa_AVX512_GFNI && ov != WirehairV3Isa_AVX2_GFNI &&
+                    ov != WirehairV3Isa_NEON_SHA3 && ov != WirehairV3Isa_NEON_PMULL && ov != WirehairV3Isa_NEON) {
+                    continue;
+                }
+
+                WirehairV3EncoderOptions eop{};
+                eop.isa_override = static_cast<size_t>(ov);
+                if (c.mt) eop.exec = ex4;
+                WirehairV3Requirements ereq{};
+                WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &eop, &ereq) == WirehairV3_Success);
+                AlignedBuf ea(static_cast<size_t>(ereq.arena_bytes));
+                WirehairV3Encoder* enc = nullptr;
+                WH3_REQUIRE(wirehair_v3_encoder_init(&desc, msg.ptr, &eop, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+
+                AlignedBuf cur_repairs(static_cast<size_t>(n_loss) * c.S);
+                WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc, c.K, n_loss, cur_repairs.ptr, c.S) == WirehairV3_Success);
+                if (!have_ref) {
+                    std::memcpy(ref_repairs.ptr, cur_repairs.ptr, cur_repairs.len);
+                    have_ref = true;
+                } else {
+                    WH3_REQUIRE(std::memcmp(ref_repairs.ptr, cur_repairs.ptr, cur_repairs.len) == 0);
+                }
+
+                AlignedBuf ext_out(static_cast<size_t>(c.K) * c.S);
+                WirehairV3DecoderOptions dop{};
+                dop.isa_override          = ov;
+                dop.external_output_buf   = ext_out.ptr;
+                dop.external_output_bytes = ext_out.len;
+                dop.max_extra_repairs     = 32u;
+                if (c.mt) dop.exec = ex4;
+                WirehairV3Requirements dreq{};
+                WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_Success);
+                AlignedBuf da(static_cast<size_t>(dreq.arena_bytes));
+                WirehairV3Decoder* dec = nullptr;
+                WH3_REQUIRE(wirehair_v3_decoder_init(&desc, &dop, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+                // Drop first (n_loss - 1) blocks and final block (K - 1), stage remaining via zero-copy reserve_slot!
+                for (uint32_t i = n_loss - 1u; i + 1u < c.K; ++i) {
+                    uint32_t sl = 0u, cap = 0u; void* sp = nullptr;
+                    WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl, &sp, &cap) == WirehairV3_Success);
+                    std::memcpy(sp, msg.ptr + static_cast<size_t>(i) * c.S, c.S);
+                    WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl, i, c.S) == WirehairV3_NeedMore);
+                }
+                WirehairV3Result last_rc = WirehairV3_NeedMore;
+                for (uint32_t r = 0u; r < n_loss + 8u && last_rc == WirehairV3_NeedMore; ++r) {
+                    uint32_t sl = 0u, cap = 0u; void* sp = nullptr;
+                    WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &sl, &sp, &cap) == WirehairV3_Success);
+                    if (r < n_loss) {
+                        std::memcpy(sp, cur_repairs.ptr + static_cast<size_t>(r) * c.S, c.S);
+                    } else {
+                        WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, c.K + r, sp, c.S, nullptr) == WirehairV3_Success);
+                    }
+                    WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, sl, c.K + r, c.S) == WirehairV3_NeedMore);
+                    if (r + 1u >= n_loss) {
+                        last_rc = wirehair_v3_decoder_try_decode(dec);
+                        WH3_REQUIRE(last_rc == WirehairV3_NeedMore || last_rc == WirehairV3_Success);
+                    }
+                }
+                WH3_REQUIRE(last_rc == WirehairV3_Success);
+                WH3_REQUIRE(std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
+            }
+        }
+    }
 }
 
 // Optional --mc100k Gate: 100,000+-Trial Exact-(K+0) Monte Carlo Across All 13 K
