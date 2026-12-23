@@ -89,7 +89,7 @@ For example, $`S=9`$ gives only a tail, $`S=63`$ gives a 56-byte main strip and 
 The caller supplies a synchronous `parallel_for` with 1–63 workers. A null callback with `max_workers` set to zero or one selects serial execution. `effective_strip_workers` returns one for at most one main strip or one available worker. Otherwise it starts with $`w=\min(L,\mathrm{max\_workers})`$ and applies these limits.
 
 - For $`K\le1{,}024`$ on encode or $`K\le4{,}096`$ on decode, cap $`w`$ at 8 when $`L\le32`$, and at $`\lceil L/4\rceil`$ otherwise.
-- For decode with $`K\gt65{,}536`$ and $`L\le32`$, cap $`w`$ at $`\lceil L/2\rceil`$ to bound concurrent stripe storage.
+- For decode with $`K\gt65{,}536`$ and $`L\le32`$, cap $`w`$ at $`\lceil L/2\rceil`$ only when per-worker workspaces are used; whenever the L3-tiled multi-strip slab activates ($`K\ge4{,}096`$, $`S\gt2{,}048`$, $`D=64N\le24\,\mathrm{MiB}`$, and on multithreaded calls $`K\le65{,}536`$, $`S\lt32{,}768`$, and $`M_{\mathrm{slab}}\ge w_{\max}`$), up to $`M_{\mathrm{slab}}\in[2,16]`$ full strips share one L3 slab across the active workers.
 - Compute $`v=\lceil L/w\rceil`$ and use $`\lceil L/v\rceil`$ workers. This removes workers without increasing the number of rounds. At 22 strips the three possible limits with a large enough pool give 8, 22 or 11 workers.
 
 A short final main strip stays in its worker partition. With multiple workers and a separate tail, the last worker solves the tail first while the others process main strips. Boundary $`i`$ is $`\min(L,\lfloor (L+4)i/w\rfloor)`$ with the final worker count $`w`$, giving the tail the weight of four strips. A packet shorter than 64 bytes has at most one main strip and uses the serial path. During wide encoding with at least eight workers, $`K\gt4{,}096`$, $`S\ge32{,}768`$ and $`4096\mid S`$, worker $`i`$ solves strips $`i,i+w,\ldots`$ to avoid simultaneous accesses at the same page offset.
@@ -106,7 +106,7 @@ Worker frames stay below 12 KiB (`12,288 B`) and the decoder’s strip-dispatch 
 
 Both `Pc16` and `Pc32` use the same tiling tests. `wh3_use_u32_indices` selects `Pc32` if $`K\gt58{,}368`$, $`N\gt65{,}533`$ or $`K+S_{\mathrm{LDPC}}+E_{\mathrm{extra}}\gt65{,}533`$. The extra count is zero for encoders. Otherwise the indices are 16 bits.
 
-The four-stripe `AVX512_GFNI` emitter runs first for 16-bit indices, degree 6, $`K\le128`$, at least eight packets, $`S\ge8192`$ and $`256\mid S`$. It processes four adjacent full strips together.
+The four-stripe `AVX512_GFNI` emitter runs first either for 16-bit degree-6 supports ($`K\le128`$, at least eight packets, $`S\ge8192`$, $`256\mid S`$) or for degree-5 large-table batches ($`K\ge1{,}025`$, $`256\mid S`$, $`D\gt1\,\mathrm{MiB}`$, $`24\,\mathrm{MiB}\lt LD\le96\,\mathrm{MiB}`$), processing four adjacent full strips per packet to amortize support loads and page-table walks by $`4\times`$.
 
 For the other batches, `stream_nt_1t` requires **all four** conditions.
 
@@ -121,6 +121,12 @@ The smallest eligible packet is 128 bytes. A 72-byte packet spans two strips but
 - $`1\,\mathrm{MiB}\lt D\le24\,\mathrm{MiB}`$ and $`LD\gt32\,\mathrm{MiB}`$. This test is independent of the streaming flag.
 
 Each stripe then serves tiles of up to 512 packets. Full strips request non-temporal stores when `stream_nt_1t` holds or when $`64\mid S`$ and $`S\ge32{,}768`$. Intermediate tiles defer the fence until the final tile of the last strip. Otherwise the ordinary packet-outer loop requests streaming only for `stream_nt_1t`. Kernels check destination alignment before streaming. Linux ARM64 NEON recovery uses cached stores with a single worker, including indexed destinations.
+
+#### Zero-alloc In-L3 backward-unpeel and L3-tiled multi-strip slab
+
+On large-$`K`$ decodes where the packet footprint exceeds L3 but the active stripe working set fits in L3, re-gathering `input_ptrs[O[t]]` during Pass-2 forward repeeling would incur $`P_0`$ random DRAM/STLB misses per strip. Because Pass-1 forward peeling computes $`y = L_{PP}^{-1} b`$ in `d_stripe`[$`0 \dots P_0 - 1`$] while `d_stripe`[$`P_0 \dots N - 1`$] remains identically zero prior to `Q_top_panels` writing `w_dst`, every non-pivot column $`c`$ of row $`t`$ satisfies $`c \lt t`$ (still holding $`y_c`$ during a reverse sweep) or $`c \ge P_0`$ (still zero), and precode rows ($`O[t] \ge M_{\mathrm{rx}}`$) satisfy $`b_t = 0`$. Walking the `piv4`/`piv5` tape backward ($`t = P_0 - 1 \to 0`$) therefore evaluates $`b = L_{PP}\, y`$ in-place inside L3 with **`+0 B` extra workspace** across all x86-64 (`AVX512_GFNI`, `AVX512`, `AVX2_GFNI`, `AVX2`) and ARM64 (`NEON_SHA3`, `NEON_PMULL`, `NEON`) backends; subsequent Pass-2 repeeling runs 100% inside L3 (and is skipped altogether when $`u = 0`$, since $`y = D_{\mathrm{peel}}`$).
+
+For wide packets ($`K \ge 4{,}096`$, $`S \gt 2{,}048`$, $`L_{\mathrm{full}} \ge 4`$, $`D = 64 N \le 24\,\mathrm{MiB}`$), full 64-byte strips execute in waves of $`M_{\mathrm{slab}} = \min(L_{\mathrm{full}}, 16, \lfloor 24\,\mathrm{MiB} / D \rfloor)`$ strips inside one shared L3 slab via three subphases: (A) monotonic slot-order gather copying $`64 M_{\mathrm{slab}}`$ contiguous bytes per received packet into `d_stripe[slot_to_peel_pos[slot]]`, (B) cooperative In-L3 strip solves across workers using `WH3_STRIP_FLAG_PREGATHERED`, and (C) 32-block L1-DTLB tiled scatter writing $`64 M_{\mathrm{slab}}`$ contiguous bytes per missing systematic block (`+0 B` `1T` RAM growth at $`S \le 2{,}048\,\text{B}`$, while multithreaded calls with $`S \ge 32{,}768\,\text{B}`$ or $`M_{\mathrm{slab}} \lt w_{\max}`$ stay on independent strip-owned workers to avoid cross-CCD barriers).
 
 ### 2. Runtime 5-Phase Arena Planner (`Wh3LayoutPlanner`)
 
