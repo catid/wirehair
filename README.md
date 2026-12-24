@@ -12,7 +12,7 @@ From a shared session seed and each packet's `32`-bit ID, every repair packet XO
 
 **Why `GF(2⁶⁴)` instead of byte tables?** Standard byte-field (`GF(256)`) fountain codes hit a rank deficit in roughly `1 in 256` (`~0.4%`) exact-`K` decodes, forcing the receiver to wait for extra packets. Wirehair confines dense linear algebra to a tiny `32`- or `48`-row core (even at `K = 262,144`) and solves it as a binary matrix pencil over `GF(2⁶⁴)` with Method-of-Four-Russians (`M4RI`) bit-slicing — dropping exact-`K` rank misses to roughly **1 in 4.5 million** while sustaining multi-GB/s throughput on a single core.
 
-Under the default profile (`seed = 0`) using consecutive prefix repairs (`K .. K + L - 1`), a `980`-byte per-`K` seed exception table goes even further: it guarantees **100% zero-overhead recovery** for every `1`- and `2`-loss pattern across all `K = 2`–`262,144`, every `3`-loss pattern for `K ≤ 1,024` and `2,049`–`8,192`, every `4`- and `5`-loss pattern for `K ≤ 128` and `257`–`512`, and full MDS recovery across all loss patterns for `K ≤ 27`.
+Under the default profile (`seed = 0`) using consecutive prefix repairs (`K .. K + L - 1`), a seed table goes even further: it guarantees **100% zero-overhead recovery** for every `1`- and `2`-loss pattern across all `K = 2`–`262,144`, every `3`-loss pattern for `K ≤ 1,024` and `2,049`–`8,192`, every `4`- and `5`-loss pattern for `K ≤ 128` and `257`–`512`, and full MDS recovery across all loss patterns for `K ≤ 27`.
 
 ## Wirehair vs. Classical Erasure Codes
 
