@@ -115,7 +115,6 @@ WIREHAIR_V3_EXPORT void* wh3_py_aligned_alloc(size_t alignment, size_t size) {
     if (posix_memalign(&ptr, alignment, size) != 0) {
         return nullptr;
     }
-    std::memset(ptr, 0, size);
     return ptr;
 }
 

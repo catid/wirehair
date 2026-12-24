@@ -35,7 +35,7 @@
 #![deny(missing_debug_implementations)]
 #![warn(missing_docs)]
 
-use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::alloc::{alloc, dealloc, Layout};
 use std::cell::Cell;
 use std::ffi::{c_void, CStr};
 use std::fmt;
@@ -64,6 +64,15 @@ pub const DESCRIPTOR_BYTES: usize = sys::WIREHAIR_V3_DESCRIPTOR_BYTES;
 pub const ARENA_ALIGNMENT: usize = sys::WIREHAIR_V3_ARENA_ALIGNMENT;
 /// Standard certified V3.0 K-only profile identifier (`"WHV3K002"`).
 pub const PROFILE_DEFAULT: u64 = sys::WIREHAIR_V3_PROFILE_DEFAULT;
+
+/// Default per-decoder memory ceiling (`4 GiB` on 64-bit targets, `1 GiB` on 32-bit targets)
+/// guarding against untrusted oversized wire descriptors.
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_MAX_DECODER_MEMORY_BYTES: usize = 1usize << 32;
+/// Default per-decoder memory ceiling (`4 GiB` on 64-bit targets, `1 GiB` on 32-bit targets)
+/// guarding against untrusted oversized wire descriptors.
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_MAX_DECODER_MEMORY_BYTES: usize = 1usize << 30;
 
 /// Convenience `Result` alias for Wirehair V3 operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -97,6 +106,8 @@ pub enum Error {
     BadSeed,
     /// Handle is not in the required state (e.g. decoder not decoded yet, or reserved slot open).
     NotReady,
+    /// Host memory allocation or worker-thread creation failed.
+    ResourceExhausted,
     /// Unrecognized numeric result code from the C library.
     Unknown(i32),
 }
@@ -139,13 +150,17 @@ impl Error {
             Self::DuplicateConflict => sys::WirehairV3_DuplicateConflict,
             Self::BadSeed => sys::WirehairV3_BadSeed,
             Self::NotReady => sys::WirehairV3_NotReady,
+            Self::ResourceExhausted => -1,
             Self::Unknown(code) => code,
         }
     }
 
     /// Return the canonical C result string from `wirehair_v3_result_string`.
     pub fn as_str(self) -> &'static str {
-        result_string(self.raw_code())
+        match self {
+            Self::ResourceExhausted => "WirehairV3_ResourceExhausted",
+            other => result_string(other.raw_code()),
+        }
     }
 }
 
@@ -474,6 +489,9 @@ pub struct DecoderOptions {
     /// When `true`, callers can extract the decoded message zero-copy via
     /// [`Decoder::into_external_output`].
     pub use_external_output: bool,
+    /// Maximum combined arena + external-output bytes allowed for [`Decoder::new`]
+    /// (default: [`DEFAULT_MAX_DECODER_MEMORY_BYTES`]; pass `usize::MAX` to disable cap).
+    pub max_memory_bytes: usize,
 }
 
 impl Default for DecoderOptions {
@@ -484,6 +502,7 @@ impl Default for DecoderOptions {
             pool: None,
             workers: 1,
             use_external_output: false,
+            max_memory_bytes: DEFAULT_MAX_DECODER_MEMORY_BYTES,
         }
     }
 }
@@ -519,6 +538,12 @@ impl DecoderOptions {
         self.use_external_output = use_external_output;
         self
     }
+
+    /// Set the maximum combined arena + external-output bytes allowed for [`Decoder::new`].
+    pub fn with_max_memory_bytes(mut self, max_memory_bytes: usize) -> Self {
+        self.max_memory_bytes = max_memory_bytes;
+        self
+    }
 }
 
 /// Owned 64-byte-aligned arena allocation for Wirehair V3 handles.
@@ -540,10 +565,8 @@ impl AlignedArena {
         }
         let layout = Layout::from_size_align(size, align).map_err(|_| Error::InvalidSize)?;
         // SAFETY: layout has non-zero size and power-of-two alignment.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            handle_alloc_error(layout);
-        };
+        let raw = unsafe { alloc(layout) };
+        let ptr = NonNull::new(raw).ok_or(Error::ResourceExhausted)?;
         Ok(Self { ptr, layout })
     }
 
@@ -563,13 +586,13 @@ impl Drop for AlignedArena {
     }
 }
 
-fn alloc_zeroed_bytes(total: usize, max_bytes: usize) -> Result<Vec<u8>> {
+fn alloc_uninit_bytes(total: usize, max_bytes: usize) -> Result<Vec<u8>> {
     if total > max_bytes {
         return Err(Error::InvalidSize);
     }
     let mut buf = Vec::new();
-    buf.try_reserve_exact(total).map_err(|_| Error::InvalidSize)?;
-    buf.resize(total, 0u8);
+    buf.try_reserve_exact(total)
+        .map_err(|_| Error::ResourceExhausted)?;
     Ok(buf)
 }
 
@@ -700,7 +723,7 @@ impl ThreadPool {
                         }
                     }
                 })
-                .map_err(|_| Error::InvalidInput)?;
+                .map_err(|_| Error::ResourceExhausted)?;
             spawn_guard.workers.push(h);
         }
 
@@ -1520,23 +1543,19 @@ impl Decoder {
 
     /// Create a Wirehair V3 decoder for `desc`.
     pub fn new(desc: Descriptor, options: DecoderOptions) -> Result<Self> {
+        let max_memory_bytes = options.max_memory_bytes;
+        let use_external = options.use_external_output;
         let pool = ThreadPool::bind(options.workers, options.pool.as_ref())?;
 
-        let mut external_output = if options.use_external_output {
-            let total = (desc.block_count() as usize)
+        let ext_total = if use_external {
+            (desc.block_count() as usize)
                 .checked_mul(desc.block_bytes() as usize)
-                .ok_or(Error::InvalidSize)?;
-            Some(alloc_zeroed_bytes(total, isize::MAX as usize)?)
+                .ok_or(Error::InvalidSize)?
         } else {
-            None
+            0
         };
 
-        let (ext_ptr, ext_bytes) = match external_output.as_mut() {
-            Some(v) => (v.as_mut_ptr().cast::<c_void>(), v.len() as u64),
-            None => (std::ptr::null_mut(), 0),
-        };
-
-        let raw_opts = build_raw_decoder_options(options, pool.as_ref(), ext_ptr, ext_bytes)?;
+        let mut raw_opts = build_raw_decoder_options(options, pool.as_ref(), std::ptr::null_mut(), 0)?;
         let mut raw_req = sys::WirehairV3Requirements::default();
         // SAFETY: Valid pointers for requirements query.
         let rc = unsafe {
@@ -1546,6 +1565,23 @@ impl Decoder {
         let req = Requirements::from_raw(raw_req)?;
 
         let arena_bytes = usize::try_from(req.arena_bytes).map_err(|_| Error::InvalidSize)?;
+        let total_mem = arena_bytes
+            .checked_add(ext_total)
+            .ok_or(Error::InvalidSize)?;
+        if total_mem > max_memory_bytes {
+            return Err(Error::InvalidSize);
+        }
+
+        let mut external_output = if use_external {
+            Some(alloc_uninit_bytes(ext_total, isize::MAX as usize)?)
+        } else {
+            None
+        };
+        if let Some(v) = external_output.as_mut() {
+            raw_opts.external_output_buf = v.as_mut_ptr().cast::<c_void>();
+            raw_opts.external_output_bytes = ext_total as u64;
+        }
+
         let mut arena = AlignedArena::new(arena_bytes, req.arena_alignment as usize)?;
 
         let mut raw_dec: *mut sys::WirehairV3Decoder = std::ptr::null_mut();
@@ -1661,9 +1697,24 @@ impl Decoder {
     /// Copy the exact decoded message.
     pub fn recover(&self) -> Result<Vec<u8>> {
         let len = usize::try_from(self.desc.message_bytes()).map_err(|_| Error::InvalidSize)?;
-        let mut out = alloc_zeroed_bytes(len, isize::MAX as usize)?;
-        let written = self.recover_into(&mut out)?;
-        out.truncate(written);
+        let mut out = alloc_uninit_bytes(len, isize::MAX as usize)?;
+        let mut written = 0u64;
+        // SAFETY: `self.raw` is valid and `out` has reserved capacity `len`.
+        let rc = unsafe {
+            sys::wirehair_v3_decoder_recover(
+                self.raw.as_ptr(),
+                out.as_mut_ptr().cast::<c_void>(),
+                len as u64,
+                &mut written,
+            )
+        };
+        Error::from_raw(rc)?;
+        let written = usize::try_from(written).map_err(|_| Error::InvalidSize)?;
+        if written > out.capacity() {
+            return Err(Error::InvalidSize);
+        }
+        // SAFETY: `wirehair_v3_decoder_recover` initialized `0..written`.
+        unsafe { out.set_len(written) };
         Ok(out)
     }
 
@@ -1690,9 +1741,26 @@ impl Decoder {
         } else {
             self.req.block_bytes as usize
         };
-        let mut out = vec![0u8; cap];
-        let written = self.recover_block_into(block_id, &mut out)?;
-        out.truncate(written);
+        let mut out = alloc_uninit_bytes(cap, isize::MAX as usize)?;
+        let cap_u32 = u32::try_from(cap).unwrap_or(u32::MAX);
+        let mut written = 0u32;
+        // SAFETY: `self.raw` is valid and `out` has reserved capacity `cap`.
+        let rc = unsafe {
+            sys::wirehair_v3_decoder_recover_block(
+                self.raw.as_ptr(),
+                block_id,
+                out.as_mut_ptr().cast::<c_void>(),
+                cap_u32,
+                &mut written,
+            )
+        };
+        Error::from_raw(rc)?;
+        let written = written as usize;
+        if written > out.capacity() {
+            return Err(Error::InvalidSize);
+        }
+        // SAFETY: `wirehair_v3_decoder_recover_block` initialized `0..written`.
+        unsafe { out.set_len(written) };
         Ok(out)
     }
 
@@ -1721,6 +1789,7 @@ impl Decoder {
     /// [`Error::NotReady`] if decoding has not finished.
     pub fn into_external_output(mut self) -> Result<Vec<u8>> {
         let ext = self.external_output.as_mut().ok_or(Error::InvalidInput)?;
+        let ext_cap = ext.capacity();
         let mut bytes_out = 0u64;
         // SAFETY: Passing the decoder's own `external_output_buf` verifies `decoded_ready` and
         // `reserved_sys_count == 0` with zero memcpy in C (`message_out == dec->output_blocks`).
@@ -1728,14 +1797,18 @@ impl Decoder {
             sys::wirehair_v3_decoder_recover(
                 self.raw.as_ptr(),
                 ext.as_mut_ptr().cast::<c_void>(),
-                ext.len() as u64,
+                ext_cap as u64,
                 &mut bytes_out,
             )
         };
         Error::from_raw(rc)?;
         let len = usize::try_from(bytes_out).map_err(|_| Error::InvalidSize)?;
         let mut vec = self.external_output.take().ok_or(Error::InvalidInput)?;
-        vec.truncate(len);
+        if len > vec.capacity() {
+            return Err(Error::InvalidSize);
+        }
+        // SAFETY: `wirehair_v3_decoder_recover` succeeded, confirming `0..len` is initialized.
+        unsafe { vec.set_len(len) };
         Ok(vec)
     }
 }
@@ -2273,15 +2346,15 @@ mod tests {
     #[test]
     fn external_output_alloc_guard_rejects_above_isize_max_without_panic() {
         assert_eq!(
-            alloc_zeroed_bytes(0x8000_0000usize, 0x7FFF_FFFFusize),
+            alloc_uninit_bytes(0x8000_0000usize, 0x7FFF_FFFFusize),
             Err(Error::InvalidSize)
         );
         assert_eq!(
-            alloc_zeroed_bytes(usize::MAX, isize::MAX as usize),
+            alloc_uninit_bytes(usize::MAX, isize::MAX as usize),
             Err(Error::InvalidSize)
         );
-        let ok = alloc_zeroed_bytes(64, 64).expect("64 bytes fits");
-        assert_eq!(ok.len(), 64);
+        let ok = alloc_uninit_bytes(64, 64).expect("64 bytes fits");
+        assert!(ok.is_empty() && ok.capacity() >= 64);
     }
 
     #[test]
@@ -2351,5 +2424,51 @@ mod tests {
             assert_eq!(result_cnt, 14, "expected 14 WirehairV3Result values (0..=13)");
             assert_eq!(isa_cnt, all_isas.len(), "WirehairV3IsaOverride count drift");
         }
+    }
+
+    #[test]
+    fn r3_oversized_peer_descriptor_and_resource_exhausted() {
+        // WH-BUG-06: manual Default on WirehairV3DecoderOptions initializes raw pointers to null.
+        let raw_dec_opts = sys::WirehairV3DecoderOptions::default();
+        assert!(raw_dec_opts.external_output_buf.is_null());
+        assert!(raw_dec_opts.exec.exec_ctx.is_null());
+        assert_eq!(raw_dec_opts.exec.max_workers, 1);
+
+        // WH-BUG-02: valid 16 TiB wire descriptor (block_bytes = 64 MiB, K = 262,144) must return Err
+        // cleanly without aborting via handle_alloc_error.
+        let desc_16tib = Descriptor::new(16u64 << 40, 64 << 20, 1).expect("valid 16 TiB descriptor");
+        let wire = desc_16tib.serialize().expect("serialize 16 TiB descriptor");
+        let parsed = Descriptor::validate(&wire).expect("validate 16 TiB descriptor");
+        assert_eq!(parsed.block_count(), 262_144);
+
+        assert_eq!(
+            Decoder::new(parsed, DecoderOptions::default()).unwrap_err(),
+            Error::InvalidSize
+        );
+        assert_eq!(
+            Decoder::new(parsed, DecoderOptions::default().with_external_output(true)).unwrap_err(),
+            Error::InvalidSize
+        );
+
+        // WH-BUG-07: raising max_memory_bytes to usize::MAX exercises fallible AlignedArena::new OOM
+        // returning Error::ResourceExhausted (or Error::InvalidSize on 32-bit usize overflow).
+        let oom_err = Decoder::new(
+            parsed,
+            DecoderOptions::default().with_max_memory_bytes(usize::MAX),
+        )
+        .unwrap_err();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(oom_err, Error::ResourceExhausted);
+        #[cfg(not(target_pointer_width = "64"))]
+        assert_eq!(oom_err, Error::InvalidSize);
+
+        assert_eq!(Error::ResourceExhausted.raw_code(), -1);
+        assert_eq!(Error::ResourceExhausted.as_str(), "WirehairV3_ResourceExhausted");
+
+        let small_desc = Descriptor::new(65_536, 1024, 1).unwrap();
+        assert_eq!(
+            Decoder::new(small_desc, DecoderOptions::default().with_max_memory_bytes(1024)).unwrap_err(),
+            Error::InvalidSize
+        );
     }
 }

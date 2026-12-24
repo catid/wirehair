@@ -1146,7 +1146,7 @@ void test_all_isa_kernels_differential() {
             plan.n = n; plan.s = s; plan.h = 48u; plan.p0 = p0; plan.u = u; plan.q = q; plan.m = m;
             plan.pkt_count = pkt_cnt; plan.max_supp_deg = 5u;
             plan.pre_offsets = pre_off.data(); plan.pre_cols = pre_cols.data();
-            plan.rx_supp = rx_supp.data(); plan.rx_offsets = nullptr;
+            plan.rx_supp = rx_supp.data();
             plan.tag_coords_3 = tc.data(); plan.C = C.data(); plan.O = O.data();
 
             // symbolic_f_and_h
@@ -1734,7 +1734,6 @@ void test_all_isa_kernels_differential() {
                         // Match `compile_pc_system` in-place aliasing: when `piv4_cols` is populated
                         // (`reidx == 1 && use_tape`), `rx_supp` is overwritten with `piv4_cols`!
                         pl.rx_supp = (use_tape && reidx != 0u) ? piv4.data() : rx_supp.data();
-                        pl.rx_offsets = nullptr;
                         pl.piv4_cols = use_tape ? piv4.data() : nullptr;
                         pl.piv_run_lens = use_tape ? run_lens : nullptr;
                         pl.res5_cols = use_tape ? res5.data() : nullptr;
@@ -6021,6 +6020,359 @@ void dump_reference_vectors_json(const char* out_path) {
 // ============================================================================
 // Suite [15/15]: Wave-6 WHV3K002 Single-Profile, D-lo h=48 & Output Projection Regressions
 // ============================================================================
+
+// Round-3 Regression Suite:
+//   - WH-BUG-01: Wave-split custom 4-thread WirehairV3Exec (Wave 0 -> threads {0,1},
+//                Wave 1+ -> threads {2,3}, release/acquire join without lock RMW) on
+//                NT-eligible >= 16 MiB / 32 MiB encode & L3-slab decode.
+//   - WH-BUG-03: Non-slab ISA (Scalar/SSSE3) decoder arena omits L3-slab inflation, and
+//                1T K=4096, S=4096 L100 (extra > 0) keeps compact == false.
+//   - WH-OPT-01..03,05: Cross-ISA deg-5 & deg-6 multi-stripe repair parity (Pc16 + Pc32)
+//                       and MT L3-slab extra_pivs + odd-tail panel decode parity.
+class WaveSplitNtPool {
+public:
+    WaveSplitNtPool() {
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            done_epoch_[w].store(0u, std::memory_order_relaxed);
+        }
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            threads_[w] = std::thread([this, w]() { worker_loop(w); });
+        }
+    }
+
+    ~WaveSplitNtPool() {
+        stop_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            if (threads_[w].joinable()) threads_[w].join();
+        }
+    }
+
+    void reset_waves() noexcept {
+        wave_counter_.store(0u, std::memory_order_relaxed);
+    }
+
+    WirehairV3Exec as_exec() noexcept {
+        WirehairV3Exec ex{};
+        ex.parallel_for = &WaveSplitNtPool::trampoline;
+        ex.exec_ctx     = this;
+        ex.max_workers  = 4u;
+        return ex;
+    }
+
+private:
+    static void trampoline(void* exec_ctx, uint32_t task_count, WirehairV3TaskFn fn, void* task_ctx) {
+        if (task_count == 0u || fn == nullptr) return;
+        auto* self = static_cast<WaveSplitNtPool*>(exec_ctx);
+        if (task_count == 1u) {
+            fn(task_ctx, 0u);
+            return;
+        }
+        const uint32_t wave = self->wave_counter_.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t pair_base = ((wave & 1u) == 0u) ? 0u : 2u;
+        self->task_fn_     = fn;
+        self->task_ctx_    = task_ctx;
+        self->task_count_  = task_count;
+        self->active_base_ = pair_base;
+        const uint32_t ep  = self->epoch_.load(std::memory_order_relaxed) + 1u;
+        // Release work descriptor strictly via store-release (zero lock-prefixed RMW).
+        self->epoch_.store(ep, std::memory_order_release);
+
+        // Join active worker pair strictly via load-acquire spin (zero lock-prefixed RMW on join!).
+        while (self->done_epoch_[pair_base].load(std::memory_order_acquire) < ep ||
+               self->done_epoch_[pair_base + 1u].load(std::memory_order_acquire) < ep) {
+            std::this_thread::yield();
+        }
+    }
+
+    void worker_loop(uint32_t wid) {
+        uint32_t seen = 0u;
+        for (;;) {
+            uint32_t ep = epoch_.load(std::memory_order_acquire);
+            while (ep == seen) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                std::this_thread::yield();
+                ep = epoch_.load(std::memory_order_acquire);
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            seen = ep;
+            const uint32_t base = active_base_;
+            if (wid == base || wid == base + 1u) {
+                const uint32_t lane = wid - base;
+                const uint32_t n    = task_count_;
+                WirehairV3TaskFn fn = task_fn_;
+                void* ctx           = task_ctx_;
+                for (uint32_t idx = lane; idx < n; idx += 2u) {
+                    fn(ctx, idx);
+                }
+                // Signal completion strictly via release store (no XCHG/LOCK barrier!).
+                done_epoch_[wid].store(ep, std::memory_order_release);
+            }
+        }
+    }
+
+    std::thread threads_[4];
+    std::atomic<uint32_t> epoch_{0u};
+    alignas(64) std::atomic<uint32_t> done_epoch_[4];
+    std::atomic<uint32_t> wave_counter_{0u};
+    std::atomic<bool> stop_{false};
+    WirehairV3TaskFn task_fn_{nullptr};
+    void* task_ctx_{nullptr};
+    uint32_t task_count_{0u};
+    uint32_t active_base_{0u};
+};
+
+void test_round3_regressions(bool fast_mode) {
+    std::printf("[15b] Round-3 regressions (WH-BUG-01 wave-split NT sfence, WH-BUG-03 L3-slab/compact, WH-OPT-01..05)...\n");
+
+    // 1. WH-BUG-01: Wave-split 4T pool on >= 32 MiB NT encode and >= 16 MiB L3-slab NT decode.
+    {
+        WaveSplitNtPool split_pool;
+        constexpr uint32_t K = 4096u;
+        constexpr uint32_t S = 4096u;
+        const uint64_t msg_bytes = static_cast<uint64_t>(K) * S; // 16 MiB
+        AlignedBuf msg(static_cast<size_t>(msg_bytes));
+        fill_pattern(msg.ptr, msg.len, 0xB0601ULL);
+
+        WirehairV3Descriptor desc{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&desc, 0ULL, msg_bytes, S, 7u) == WirehairV3_Success);
+
+        WirehairV3EncoderOptions eopts_mt{};
+        eopts_mt.exec = split_pool.as_exec();
+        WirehairV3Requirements er_mt{}, er_1t{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &eopts_mt, &er_mt) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, nullptr, &er_1t) == WirehairV3_Success);
+
+        AlignedBuf ea_mt(static_cast<size_t>(er_mt.arena_bytes));
+        AlignedBuf ea_1t(static_cast<size_t>(er_1t.arena_bytes));
+        WirehairV3Encoder* enc_mt = nullptr;
+        WirehairV3Encoder* enc_1t = nullptr;
+        split_pool.reset_waves();
+        WH3_REQUIRE(wirehair_v3_encoder_init(&desc, msg.ptr, &eopts_mt, ea_mt.ptr, ea_mt.len, &enc_mt) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_encoder_init(&desc, msg.ptr, nullptr, ea_1t.ptr, ea_1t.len, &enc_1t) == WirehairV3_Success);
+
+        // 32 MiB 64B-aligned batch output triggers multi-wave NT streaming stores.
+        const uint32_t rep_cnt = fast_mode ? 4096u : 8192u;
+        AlignedBuf rep_mt(static_cast<size_t>(rep_cnt) * S);
+        AlignedBuf rep_1t(static_cast<size_t>(rep_cnt) * S);
+        std::memset(rep_mt.ptr, 0x5Au, rep_mt.len);
+        std::memset(rep_1t.ptr, 0xA5u, rep_1t.len);
+
+        split_pool.reset_waves();
+        WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc_mt, K, rep_cnt, rep_mt.ptr, S) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc_1t, K, rep_cnt, rep_1t.ptr, S) == WirehairV3_Success);
+        WH3_REQUIRE(std::memcmp(rep_mt.ptr, rep_1t.ptr, rep_mt.len) == 0);
+
+        // 16 MiB 64B-aligned external output L3-slab decode (L100 -> 100% missing_slots NT scatter + extra_pivs gather).
+        AlignedBuf ext_out(static_cast<size_t>(msg_bytes));
+        std::memset(ext_out.ptr, 0xCCu, ext_out.len);
+        WirehairV3DecoderOptions dopts{};
+        dopts.max_extra_repairs     = 32u;
+        dopts.use_external_output   = 1u;
+        dopts.external_output_buf   = ext_out.ptr;
+        dopts.external_output_bytes = msg_bytes;
+        dopts.exec                  = split_pool.as_exec();
+
+        WirehairV3Requirements dr{};
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dopts, &dr) == WirehairV3_Success);
+        AlignedBuf da(static_cast<size_t>(dr.arena_bytes));
+        WirehairV3Decoder* dec = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_init(&desc, &dopts, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+        split_pool.reset_waves();
+        bool decoded = false;
+        for (uint32_t i = 0u; i < K + 16u; ++i) {
+            const uint8_t* pkt = rep_1t.ptr + static_cast<size_t>(i) * S;
+            const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dec, K + i, pkt, S);
+            if (rc == WirehairV3_Success) {
+                decoded = true;
+                break;
+            }
+            WH3_REQUIRE(rc == WirehairV3_NeedMore);
+        }
+        WH3_REQUIRE(decoded);
+        WH3_REQUIRE(std::memcmp(ext_out.ptr, msg.ptr, msg.len) == 0);
+    }
+
+    // 2. WH-BUG-03: Non-slab ISAs omit L3-slab arena padding, and 1T K=4096 S=4096 L100 keeps compact == false.
+    {
+        WirehairV3Descriptor desc8k{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&desc8k, 0ULL, 8192ULL * 4096ULL, 4096u, 1u) == WirehairV3_Success);
+        auto query_dec_arena = [&](WirehairV3IsaOverride isa) -> uint64_t {
+            WirehairV3DecoderOptions o{};
+            o.max_extra_repairs   = 16u;
+            o.isa_override        = isa;
+            o.use_external_output = 1u;
+            // Probe 2T requirements via dummy non-null parallel_for callback (G = 8 vs 2 workers => >3 MiB L3 slab).
+            o.exec.parallel_for   = [](void*, uint32_t, WirehairV3TaskFn, void*) {};
+            o.exec.max_workers    = 2u;
+            WirehairV3Requirements r{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc8k, &o, &r) == WirehairV3_Success);
+            return r.arena_bytes;
+        };
+        const uint64_t scalar_arena = query_dec_arena(WirehairV3Isa_Scalar);
+        if (wirehair_v3_active_isa_name(WirehairV3Isa_SSSE3) != nullptr) {
+            const uint64_t ssse3_arena = query_dec_arena(WirehairV3Isa_SSSE3);
+            WH3_REQUIRE(ssse3_arena == scalar_arena);
+        }
+        if (wirehair_v3_active_isa_name(WirehairV3Isa_AVX2) != nullptr) {
+            const uint64_t avx2_arena = query_dec_arena(WirehairV3Isa_AVX2);
+            // AVX2 enables L3 slab (16 * d_str_b > 2 MiB at K=8192), whereas Scalar omits it.
+            WH3_REQUIRE(avx2_arena >= scalar_arena + (2ULL << 20));
+        }
+        if (wirehair_v3_active_isa_name(WirehairV3Isa_NEON) != nullptr) {
+            const uint64_t neon_arena = query_dec_arena(WirehairV3Isa_NEON);
+            WH3_REQUIRE(neon_arena >= scalar_arena + (2ULL << 20));
+        }
+
+        // 1T K=4096, S=4096 at L100 with extra > 0: must drop back to base_workers_tot_b so compact == false!
+        constexpr uint32_t K = 4096u;
+        constexpr uint32_t S = 4096u;
+        const uint64_t msg_bytes = static_cast<uint64_t>(K) * S;
+        AlignedBuf msg(static_cast<size_t>(msg_bytes));
+        fill_pattern(msg.ptr, msg.len, 0xB0603ULL);
+
+        // Pick a seed where pure repairs K..K+K-1 need >= 1 extra packet at K+0 (or test across seeds until extra > 0).
+        WirehairV3Descriptor desc4k{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&desc4k, 0ULL, msg_bytes, S, 11u) == WirehairV3_Success);
+        WirehairV3Requirements er{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc4k, nullptr, &er) == WirehairV3_Success);
+        AlignedBuf ea(static_cast<size_t>(er.arena_bytes));
+        WirehairV3Encoder* enc = nullptr;
+        WH3_REQUIRE(wirehair_v3_encoder_init(&desc4k, msg.ptr, nullptr, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+
+        WirehairV3DecoderOptions dopts{};
+        dopts.max_extra_repairs = 16u;
+        WirehairV3Requirements dr{};
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc4k, &dopts, &dr) == WirehairV3_Success);
+        AlignedBuf da(static_cast<size_t>(dr.arena_bytes));
+        WirehairV3Decoder* dec = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_init(&desc4k, &dopts, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+        // Reserve & commit K + 16 repair slots (worst-case max_extra_repairs = 16, miss_cnt = K => extra > 0)
+        // before calling try_decode(), and verify 1T drops L3-slab padding to keep compact == false!
+        for (uint32_t i = 0u; i < K + 16u; ++i) {
+            uint32_t slot = 0u, cap = 0u;
+            void* buf = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &slot, &buf, &cap) == WirehairV3_Success);
+            WH3_REQUIRE(cap >= S);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, K + i, buf, S, nullptr) == WirehairV3_Success);
+            WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, slot, K + i, S) == WirehairV3_NeedMore);
+        }
+        WH3_REQUIRE(wirehair_v3_decoder_try_decode(dec) == WirehairV3_Success);
+        const auto* dbase = reinterpret_cast<const wirehair::v3::Wh3DecoderBase*>(dec);
+        WH3_REQUIRE(dbase->decoded_ready != 0u);
+        WH3_REQUIRE(dbase->last_solve_compact == 0u);
+        const void* view_ptr = nullptr;
+        uint64_t view_len = 0u;
+        WH3_REQUIRE(wirehair_v3_decoder_message_view(dec, &view_ptr, &view_len) == WirehairV3_Success);
+        WH3_REQUIRE(view_len == msg_bytes && std::memcmp(view_ptr, msg.ptr, msg.len) == 0);
+    }
+
+    // 3. WH-OPT-01..03, 05: Cross-ISA multi-stripe deg-5/deg-6 batch emit & odd-tail L3-slab decode parity.
+    {
+        const WirehairV3IsaOverride all_isas[] = {
+            WirehairV3Isa_SSSE3,
+            WirehairV3Isa_AVX2,
+            WirehairV3Isa_AVX2_GFNI,
+            WirehairV3Isa_AVX512,
+            WirehairV3Isa_AVX512_GFNI,
+            WirehairV3Isa_NEON,
+            WirehairV3Isa_NEON_PMULL,
+            WirehairV3Isa_NEON_SHA3,
+        };
+        struct EmitCase { uint32_t K; uint32_t S; uint32_t count; };
+        const EmitCase cases[] = {
+            {   64u, 8192u, 24u}, // deg == 6 small-K multi-stripe
+            {  128u, 8192u, 20u}, // deg == 6 boundary
+            { 2048u, 4096u, 32u}, // deg == 5 Pc16 multi-stripe
+            {60000u,  256u, 24u}, // deg == 5 Pc32 u32 multi-stripe
+        };
+        for (const auto& tc : cases) {
+            if (fast_mode && tc.K >= 60000u) continue;
+            const uint64_t mb = static_cast<uint64_t>(tc.K) * tc.S;
+            AlignedBuf msg(static_cast<size_t>(mb));
+            fill_pattern(msg.ptr, msg.len, 0x09701ULL ^ tc.K);
+            WirehairV3Descriptor d{};
+            WH3_REQUIRE(wirehair_v3_descriptor_init(&d, 0ULL, mb, tc.S, 3u) == WirehairV3_Success);
+
+            WirehairV3EncoderOptions eo_sc{};
+            eo_sc.isa_override = WirehairV3Isa_Scalar;
+            WirehairV3Requirements er_sc{};
+            WH3_REQUIRE(wirehair_v3_encoder_requirements(&d, &eo_sc, &er_sc) == WirehairV3_Success);
+            AlignedBuf ea_sc(static_cast<size_t>(er_sc.arena_bytes));
+            WirehairV3Encoder* enc_sc = nullptr;
+            WH3_REQUIRE(wirehair_v3_encoder_init(&d, msg.ptr, &eo_sc, ea_sc.ptr, ea_sc.len, &enc_sc) == WirehairV3_Success);
+            AlignedBuf ref_out(static_cast<size_t>(tc.count) * tc.S);
+            WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc_sc, tc.K, tc.count, ref_out.ptr, tc.S) == WirehairV3_Success);
+
+            for (WirehairV3IsaOverride isa : all_isas) {
+                if (wirehair_v3_active_isa_name(isa) == nullptr) continue;
+                WirehairV3EncoderOptions eo{};
+                eo.isa_override = isa;
+                WirehairV3Requirements er{};
+                WH3_REQUIRE(wirehair_v3_encoder_requirements(&d, &eo, &er) == WirehairV3_Success);
+                AlignedBuf ea(static_cast<size_t>(er.arena_bytes));
+                WirehairV3Encoder* enc = nullptr;
+                WH3_REQUIRE(wirehair_v3_encoder_init(&d, msg.ptr, &eo, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+                AlignedBuf got_out(static_cast<size_t>(tc.count) * tc.S);
+                WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc, tc.K, tc.count, got_out.ptr, tc.S) == WirehairV3_Success);
+                WH3_REQUIRE(std::memcmp(got_out.ptr, ref_out.ptr, ref_out.len) == 0);
+            }
+        }
+
+        // Odd-tail (S = 4103 = 64*64 + 7) + 4T L3-slab L50 decode across all active ISAs (WH-OPT-02/03/05c).
+        WaveSplitNtPool pool4;
+        constexpr uint32_t Kt = 4096u;
+        constexpr uint32_t St = 4103u;
+        const uint64_t mbt = static_cast<uint64_t>(Kt - 1u) * St + 2053u;
+        AlignedBuf msgt(static_cast<size_t>(mbt));
+        fill_pattern(msgt.ptr, msgt.len, 0x09705ULL);
+        WirehairV3Descriptor dt{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&dt, 0ULL, mbt, St, 19u) == WirehairV3_Success);
+        WirehairV3Requirements ert{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&dt, nullptr, &ert) == WirehairV3_Success);
+        AlignedBuf eat(static_cast<size_t>(ert.arena_bytes));
+        WirehairV3Encoder* enct = nullptr;
+        WH3_REQUIRE(wirehair_v3_encoder_init(&dt, msgt.ptr, nullptr, eat.ptr, eat.len, &enct) == WirehairV3_Success);
+
+        for (WirehairV3IsaOverride isa : all_isas) {
+            if (wirehair_v3_active_isa_name(isa) == nullptr) continue;
+            AlignedBuf out_t(static_cast<size_t>(Kt) * St);
+            WirehairV3DecoderOptions dopts{};
+            dopts.max_extra_repairs     = 32u;
+            dopts.isa_override          = isa;
+            dopts.use_external_output   = 1u;
+            dopts.external_output_buf   = out_t.ptr;
+            dopts.external_output_bytes = out_t.len;
+            dopts.exec                  = pool4.as_exec();
+            WirehairV3Requirements drt{};
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&dt, &dopts, &drt) == WirehairV3_Success);
+            AlignedBuf dat(static_cast<size_t>(drt.arena_bytes)), pkt(St);
+            WirehairV3Decoder* dect = nullptr;
+            WH3_REQUIRE(wirehair_v3_decoder_init(&dt, &dopts, dat.ptr, dat.len, &dect) == WirehairV3_Success);
+
+            bool ok = false;
+            for (uint32_t pid = 1u; pid < Kt; pid += 2u) {
+                uint32_t plen = 0u;
+                WH3_REQUIRE(wirehair_v3_encoder_emit_packet(enct, pid, pkt.ptr, St, &plen) == WirehairV3_Success);
+                WH3_REQUIRE(wirehair_v3_decoder_push_packet(dect, pid, pkt.ptr, plen) == WirehairV3_NeedMore);
+            }
+            for (uint32_t rid = Kt; rid < Kt + Kt; ++rid) {
+                WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enct, rid, pkt.ptr, St, nullptr) == WirehairV3_Success);
+                const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dect, rid, pkt.ptr, St);
+                if (rc == WirehairV3_Success) {
+                    ok = true;
+                    break;
+                }
+                WH3_REQUIRE(rc == WirehairV3_NeedMore);
+            }
+            WH3_REQUIRE(ok);
+            WH3_REQUIRE(std::memcmp(out_t.ptr, msgt.ptr, msgt.len) == 0);
+        }
+    }
+}
+
 void test_wave6_wh3k002_and_projection_regressions(bool fast_mode) {
     std::printf("[15/15] Wave-6 WHV3K002 Fail-Closed, D-lo h=48 Witnesses & Output Projection Regressions...\n");
 
@@ -6738,6 +7090,8 @@ void test_wave6_wh3k002_and_projection_regressions(bool fast_mode) {
             }
         }
     }
+
+    test_round3_regressions(fast_mode);
 }
 
 // Optional --mc100k Gate: 100,000+-Trial Exact-(K+0) Monte Carlo Across All 13 K

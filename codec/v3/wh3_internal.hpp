@@ -672,7 +672,8 @@ struct Wh3DecoderBase {
     uint8_t*               exec_ws;
     size_t                 exec_ws_bytes;
     uint32_t               max_strip_workers;
-    uint32_t               pad0;
+    uint8_t                last_solve_compact;
+    uint8_t                pad0[3];
 
     WH3_ALWAYS_INLINE uint8_t get_slot_state(uint32_t s) const noexcept {
         return static_cast<uint8_t>((slot_state_2b[s >> 5u] >> ((s & 31u) * 2u)) & 3ULL);
@@ -788,10 +789,18 @@ struct RepairOutput {
 WirehairV3Result wh3_pc_encoder_emit(const Wh3EncoderBase* enc, RepairIds repair_ids,
                                     RepairOutput repairs_out, uint32_t count) noexcept;
 
+static inline constexpr bool wh3_isa_supports_l3_slab(uint32_t isa_id) noexcept {
+    return isa_id == WirehairV3Isa_AVX512_GFNI || isa_id == WirehairV3Isa_AVX512 ||
+           isa_id == WirehairV3Isa_AVX2_GFNI   || isa_id == WirehairV3Isa_AVX2   ||
+           isa_id == WirehairV3Isa_NEON_SHA3   || isa_id == WirehairV3Isa_NEON_PMULL ||
+           isa_id == WirehairV3Isa_NEON;
+}
+
 bool wh3_pc_decoder_layout(const Wh3PcParams& pm,
                            uint32_t block_bytes,
                            uint32_t max_extra_repairs,
                            uint32_t max_workers,
+                           uint32_t isa_id,
                            Wh3LayoutPlanner& plan,
                            Wh3DecoderBase* dec) noexcept;
 

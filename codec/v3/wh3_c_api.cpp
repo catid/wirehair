@@ -585,7 +585,9 @@ bool compute_decoder_arena_layout(uint32_t K,
     const uint32_t mw = (opts.exec.parallel_for != nullptr && opts.exec.max_workers > 1u)
         ? static_cast<uint32_t>(opts.exec.max_workers)
         : 1u;
-    if (!wh3_pc_decoder_layout(pm, S, extra, mw, plan, dec)) return false;
+    const Wh3KernelTable* kt_layout = select_wh3_kernels(static_cast<uint32_t>(opts.isa_override));
+    if (kt_layout == nullptr) return false;
+    if (!wh3_pc_decoder_layout(pm, S, extra, mw, kt_layout->isa_id, plan, dec)) return false;
 
     constexpr uint32_t kHashMask   = WH3_PH_FSM_HASH | WH3_PH_SOLVE_COMP;
     constexpr uint32_t kRxMetaMask = WH3_PH_FSM_HASH | WH3_PH_SOLVE_COMP | WH3_PH_SOLVE_PREVAL;
@@ -1642,6 +1644,8 @@ WirehairV3Result wirehair_v3_decoder_init(
     const uint32_t hash_cap   = pool_cap + (pool_cap >> 2u) + 32u;
     const uint32_t mw = (norm.exec.parallel_for != nullptr && norm.exec.max_workers > 1u)
         ? static_cast<uint32_t>(norm.exec.max_workers) : 1u;
+    const Wh3KernelTable* kt_init = select_wh3_kernels(static_cast<uint32_t>(norm.isa_override));
+    if (kt_init == nullptr) return WirehairV3_UnsupportedIsa;
 
     Wh3DecoderBase stack_dec{};
     Wh3DecoderBase* dummy_hdr = nullptr;
@@ -1658,7 +1662,7 @@ WirehairV3Result wirehair_v3_decoder_init(
         plan.alloc(&stack_dec.sys_received_bits, sys_words, WH3_PH_ALL) &&
         plan.alloc(&stack_dec.free_slot_bits, free_words, WH3_PH_ALL) &&
         plan.alloc(&stack_dec.slot_state_2b, st_words, WH3_PH_ALL) &&
-        wh3_pc_decoder_layout(pm_init, desc_snap.block_bytes, extra, mw, plan, &stack_dec) &&
+        wh3_pc_decoder_layout(pm_init, desc_snap.block_bytes, extra, mw, kt_init->isa_id, plan, &stack_dec) &&
         (small_pool
             ? (plan.alloc(&stack_dec.hash_rx_pos16, hash_cap, kHashMask) &&
                plan.alloc(&stack_dec.slot_rx_pos16, pool_cap, kHashMask) &&
@@ -1707,7 +1711,7 @@ WirehairV3Result wirehair_v3_decoder_init(
     dec->final_block_bytes       = req.final_block_bytes;
     dec->max_extra_repairs       = norm.max_extra_repairs;
     dec->exec                    = norm.exec;
-    dec->kernels                 = select_wh3_kernels(static_cast<uint32_t>(norm.isa_override));
+    dec->kernels                 = kt_init;
     dec->arena_base              = static_cast<uint8_t*>(arena);
     dec->arena_cap               = arena_bytes;
     dec->displaced_count         = 0u;

@@ -205,7 +205,6 @@ struct Wh3SparseStripPlanT {
     const uint32_t* pre_offsets;
     const ColIdx*   pre_cols;
     const ColIdx*   rx_supp;
-    const uint32_t* rx_offsets;
     const ColIdx*   piv4_cols;
     const uint16_t* piv4_lo16;   // P0-10: low-16 pivot cols when sizeof(ColIdx)==4 && (n<=65536 || (!enc && K<=60000))
     const uint8_t*  piv4_hi4;    // P0-10: nullptr when n<=65536; bit-16 nibble when !enc && K<=60000 && n>65536
@@ -340,10 +339,10 @@ struct Wh3Piv4Cursor<uint32_t> {
 using Wh3SparseStripPlanU16 = Wh3SparseStripPlanT<uint16_t>;
 using Wh3SparseStripPlanU32 = Wh3SparseStripPlanT<uint32_t>;
 static constexpr size_t kExpectedWh3StripPlanBytes =
-    (sizeof(void*) == 8u) ? 336u : (84u + 31u * sizeof(void*));
+    (sizeof(void*) == 8u) ? 328u : (84u + 30u * sizeof(void*));
 static_assert(sizeof(Wh3SparseStripPlanU16) == kExpectedWh3StripPlanBytes &&
               sizeof(Wh3SparseStripPlanU32) == kExpectedWh3StripPlanBytes,
-              "Wh3SparseStripPlanT must remain fixed size (336 B on 64-bit, 208 B on 32-bit)");
+              "Wh3SparseStripPlanT must remain fixed size (328 B on 64-bit, 204 B on 32-bit)");
 static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3SparseStripPlanU32>,
               "Wh3SparseStripPlanT must remain trivial POD");
 
@@ -379,7 +378,6 @@ static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3S
 // |                  ==> ds[0 .. p0-1] == L^{-1}(b ^ U_top w) == d_peel      |
 // +--------------------------------------------------------------------------+
 inline constexpr uint8_t WH3_STRIP_FLAG_PREGATHERED  = 0x01u; // ds[0..p0-1] pre-gathered to b in Sub-phase A
-inline constexpr uint8_t WH3_STRIP_FLAG_IN_L3_REPEEL = 0x02u; // ds[0..p0-1] holds unpeeled b = L*y for Pass 2
 inline constexpr uint8_t WH3_STRIP_FLAG_WANT_UNPEEL  = 0x04u; // large-K (+0 B) backward-unpeel + far prefetch
 inline constexpr uint8_t WH3_STRIP_FLAG_UNPEEL_MASK  =
     static_cast<uint8_t>(WH3_STRIP_FLAG_PREGATHERED | WH3_STRIP_FLAG_WANT_UNPEEL);
@@ -641,15 +639,58 @@ void wh3_emit_four_neon_sha3(const uint64_t* w, const uint8_t* const* src, uint3
 void wh3_emit_four_wasm_simd128(const uint64_t* w, const uint8_t* const* src, uint32_t k,
                                 size_t lanes, uint8_t* dst, size_t stride) noexcept;
 
-// Sparse degree-six bulk emission, four full 64-byte stripes per step.
-void wh3_emit_four_stripes_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
-                                      uint32_t count, uint8_t* out, size_t stride, size_t bytes) noexcept;
-void wh3_emit_multi_stripes_deg5_u16_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
-                                                 uint32_t count, uint8_t* out, size_t stride,
-                                                 size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
-void wh3_emit_multi_stripes_deg5_u32_avx512_gfni(const uint8_t* table, size_t ds, const uint32_t* cols,
-                                                 uint32_t count, uint8_t* out, size_t stride,
-                                                 size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+// Multi-stripe 0-GFNI sparse degree-5/6 bulk repair emission across 2..4 full 64 B stripes.
+using Wh3EmitMultiStripesU16Fn = void (*)(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+using Wh3EmitMultiStripesU32Fn = void (*)(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+Wh3EmitMultiStripesU16Fn select_wh3_multi_stripes_u16(uint32_t isa_id) noexcept;
+Wh3EmitMultiStripesU32Fn select_wh3_multi_stripes_u32(uint32_t isa_id) noexcept;
+
+void wh3_emit_multi_stripes_u16_avx2(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                     uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                     size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_avx2(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                     uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                     size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_avx2_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_avx2_gfni(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_avx512(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                       uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                       size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_avx512(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                       uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                       size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_avx512_gfni(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                            uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                            size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_avx512_gfni(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                            uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                            size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_neon(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                     uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                     size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_neon(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                     uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                     size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_neon_pmull(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                           uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                           size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_neon_pmull(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                           uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                           size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u16_neon_sha3(const uint8_t* table, size_t ds, const uint16_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
+void wh3_emit_multi_stripes_u32_neon_sha3(const uint8_t* table, size_t ds, const uint32_t* cols,
+                                          uint32_t count, uint32_t deg, uint8_t* out, size_t stride,
+                                          size_t off, uint32_t num_s, bool stream_nt, bool fence_nt) noexcept;
 
 void wh3_emit_direct_w_scalar(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;
 void wh3_emit_direct_w_ssse3(const uint64_t* w_coeffs, const uint8_t* const* src_ptrs, uint32_t k, size_t num_u64_lanes, uint8_t* dst) noexcept;

@@ -856,16 +856,9 @@ inline void ssse3_get_plan_row(const Wh3SparseStripPlanT<ColIdx>& plan,
                                const ColIdx** out_ptr,
                                uint32_t* out_len) noexcept {
     if (row < plan.pkt_count) {
-        if (plan.rx_offsets == nullptr) {
-            const ColIdx* p = plan.rx_supp + static_cast<size_t>(row) * plan.max_supp_deg;
-            *out_ptr = p;
-            *out_len = (plan.max_supp_deg == 5u) ? 5u : ((p[5] == col_sentinel<ColIdx>()) ? 5u : 6u);
-        } else {
-            const uint32_t beg = plan.rx_offsets[row];
-            const uint32_t end = plan.rx_offsets[row + 1u];
-            *out_ptr = plan.rx_supp + beg;
-            *out_len = end - beg;
-        }
+        const ColIdx* p = plan.rx_supp + static_cast<size_t>(row) * plan.max_supp_deg;
+        *out_ptr = p;
+        *out_len = (plan.max_supp_deg == 5u) ? 5u : ((p[5] == col_sentinel<ColIdx>()) ? 5u : 6u);
     } else {
         const uint32_t pr = row - plan.pkt_count;
         const uint32_t beg = plan.pre_offsets[pr];
@@ -1020,7 +1013,7 @@ void ssse3_symbolic_f_and_h_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                  uint64_t* F_slab, uint64_t* H_aug,
                                  uint32_t w0, uint32_t sw,
                                  uint32_t u_words, uint32_t row_words) noexcept {
-    if (plan->rx_offsets == nullptr && (plan->max_supp_deg == 5u || plan->max_supp_deg == 6u)) {
+    if (plan->max_supp_deg == 5u || plan->max_supp_deg == 6u) {
         if (plan->max_supp_deg == 5u) {
             if (sw == 8u) { ssse3_symbolic_f_and_h_fast<ColIdx, SlabOps8, 5u>(plan, F_slab, H_aug, w0, u_words, row_words); return; }
             if (sw == 4u) { ssse3_symbolic_f_and_h_fast<ColIdx, SlabOps4, 5u>(plan, F_slab, H_aug, w0, u_words, row_words); return; }
@@ -1372,7 +1365,7 @@ void ssse3_reverse_tag_prop_96_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         tc += 3u;
     }
 
-    if (plan->rx_offsets == nullptr && plan->max_supp_deg == 6u) {
+    if (plan->max_supp_deg == 6u) {
         const ColIdx* C = plan->C;
         const ColIdx* O = plan->O;
         const ColIdx* rx = plan->rx_supp;
@@ -1403,7 +1396,7 @@ void ssse3_reverse_tag_prop_96_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         const uint32_t k_idx = step - 1u;
         const __m128i tj = ld128(TT + plan->C[k_idx]);
         const uint32_t row = static_cast<uint32_t>(plan->O[k_idx]);
-        if (plan->rx_offsets == nullptr && plan->max_supp_deg == 5u && row < pkt_count) {
+        if (plan->max_supp_deg == 5u && row < pkt_count) {
             const ColIdx* cs = plan->rx_supp + static_cast<size_t>(row) * 5u;
             xor128(static_cast<uint32_t>(cs[0]), tj);
             xor128(static_cast<uint32_t>(cs[1]), tj);
