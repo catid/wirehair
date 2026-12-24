@@ -11,6 +11,7 @@ import threading
 import time
 from array import array
 import unittest
+import unittest.mock
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -1321,6 +1322,55 @@ class TestWirehairV3(unittest.TestCase):
                 buf.extend(b"\x00" * 56)
                 self.assertEqual(dec.recover_block_into(3, buf), 64)
                 self.assertEqual(bytes(buf), msg[3 * 64 : 4 * 64])
+
+    def test_r3_oversized_descriptor_pool_oserror_and_single_copy(self) -> None:
+        # WH-BUG-02: valid 16 TiB wire descriptor rejected by default max_memory_bytes cap with
+        # INVALID_SIZE, and raises MemoryError cleanly when max_memory_bytes=None.
+        desc_16tib = wh3.Descriptor.validate(wh3.Descriptor(16 << 40, 64 << 20, seed=1).serialize())
+        with self.assertRaises(wh3.WirehairError) as ctx:
+            wh3.Decoder(desc_16tib)
+        self.assertEqual(ctx.exception.result, wh3.Result.INVALID_SIZE)
+        with self.assertRaises(wh3.WirehairError) as ctx_ext:
+            wh3.Decoder(desc_16tib, use_external_output=True)
+        self.assertEqual(ctx_ext.exception.result, wh3.Result.INVALID_SIZE)
+        with self.assertRaises(MemoryError):
+            wh3.Decoder(desc_16tib, max_memory_bytes=None)
+
+        small_desc = wh3.Descriptor(1000, 64, seed=5)
+        with self.assertRaises(wh3.WirehairError) as ctx_cap:
+            wh3.Decoder(small_desc, max_memory_bytes=512)
+        self.assertEqual(ctx_cap.exception.result, wh3.Result.INVALID_SIZE)
+
+        # WH-BUG-07: native worker pool creation failure raises OSError instead of INVALID_INPUT.
+        small_msg = make_payload(1000, 0xB07)
+        with unittest.mock.patch.object(wh3._SUPPORT, "wh3_py_pool_create", return_value=0):
+            with self.assertRaises(OSError):
+                wh3.ThreadPool(4)
+            with self.assertRaises(OSError):
+                wh3.Encoder(small_desc, small_msg, workers=4)
+            with self.assertRaises(OSError):
+                wh3.Decoder(small_desc, workers=4)
+
+        # WH-OPT-06: single-copy memoryview convenience methods return exact bytes incl. partial final block.
+        with wh3.Encoder(small_desc, small_msg) as enc, wh3.Decoder(small_desc) as dec:
+            k = small_desc.block_count
+            p_last = enc.emit_packet(k - 1)
+            self.assertIs(type(p_last), bytes)
+            self.assertEqual(len(p_last), small_desc.final_block_bytes)
+            self.assertEqual(p_last, small_msg[(k - 1) * 64 :])
+            r0 = enc.emit_repair(k)
+            self.assertIs(type(r0), bytes)
+            self.assertEqual(len(r0), 64)
+            self.assertFalse(dec.push_packet(k - 1, p_last))
+            rid = k
+            while not dec.push_packet(rid, enc.emit_repair(rid)):
+                rid += 1
+            rec = dec.recover()
+            self.assertIs(type(rec), bytes)
+            self.assertEqual(rec, small_msg)
+            b_last = dec.recover_block(k - 1)
+            self.assertIs(type(b_last), bytes)
+            self.assertEqual(b_last, small_msg[(k - 1) * 64 :])
 
 
 if __name__ == "__main__":

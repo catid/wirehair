@@ -685,7 +685,61 @@ async function main() {
     testShortStripAllRemaindersParity();
     testPlanRefcountAndCrossInstanceGuard();
     testWasmBackedMessageDetachOnMemoryGrow();
-    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle, short-strip & memory.grow suite (TA-W01..13 + R2-001/004/005) verified.');
+    testR3EmitRepairsViewWasmBackedIdsDetachAndMaxMem();
+    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle, short-strip & memory.grow suite (TA-W01..13 + R2-001/004/005 + R3) verified.');
+
+    function testR3EmitRepairsViewWasmBackedIdsDetachAndMaxMem() {
+        // WH-BUG-05: Pass a Uint32Array backed directly by whSimd.memory.buffer to emitRepairsView
+        // with a batch size large enough to force _ensureBatchCap() -> memory.grow(), detaching the
+        // caller's typed array mid-call.
+        const k = 32;
+        const blockBytes = 4096;
+        const msg = new Uint8Array(k * blockBytes);
+        fillDeterministic(msg, 0xB0605);
+        const enc = whSimd.createEncoder({
+            message: msg,
+            blockBytes,
+            seed: 9,
+            maxBatchPackets: 1,
+        });
+        // Compute a batch count guaranteed to exceed current WASM linear memory spare capacity.
+        const batchCount = Math.max(512, Math.ceil((whSimd.memory.buffer.byteLength + 65536) / blockBytes));
+        const idsAlloc = whSimd.allocAligned(batchCount * 4, 16);
+        const wasmBackedIds = new Uint32Array(whSimd.memory.buffer, idsAlloc.ptr, batchCount);
+        for (let i = 0; i < batchCount; i++) {
+            wasmBackedIds[i] = k + i * 3;
+        }
+        const beforeBytes = whSimd.memory.buffer.byteLength;
+        const batchOut = enc.emitRepairsView(wasmBackedIds).slice();
+        assert.ok(whSimd.memory.buffer.byteLength > beforeBytes, 'WH-BUG-05 test must trigger WASM memory.grow()');
+        assert.equal(wasmBackedIds.byteLength, 0, 'WH-BUG-05 test expected wasmBackedIds to detach on memory.grow()');
+        assert.equal(batchOut.byteLength, batchCount * blockBytes);
+        for (const idx of [0, 1, 7, Math.floor(batchCount / 2), batchCount - 1]) {
+            const single = enc.emitRepairView(k + idx * 3);
+            const slice = batchOut.subarray(idx * blockBytes, (idx + 1) * blockBytes);
+            assert.ok(arraysEqual(slice, single), `WH-BUG-05 repair mismatch at batch index ${idx}`);
+        }
+        idsAlloc.free();
+        enc.destroy();
+
+        // WH-BUG-02: maxMemoryBytes cap rejects oversized decoder configurations.
+        assert.throws(
+            () => whSimd.createDecoder({ messageBytes: 65536, blockBytes: 1024, seed: 1, maxMemoryBytes: 1024 }),
+            RangeError
+        );
+        assert.throws(
+            () => whSimd.createDecoder({ messageBytes: 128 * 1024 * 1024, blockBytes: 1024 * 1024, seed: 1, useExternalOutput: true, maxMemoryBytes: 64 * 1024 * 1024 }),
+            RangeError
+        );
+        assert.throws(
+            () => whSimd.createDecoder({ messageBytes: 3n * (1024n ** 3n), blockBytes: 64 * 1024 * 1024, seed: 1 }),
+            /WirehairV3_InvalidSize/
+        );
+        assert.throws(
+            () => whSimd.createDecoder({ messageBytes: 16n * (1024n ** 4n), blockBytes: 64 * 1024 * 1024, seed: 1 }),
+            /WirehairV3_InvalidSize/
+        );
+    }
 
     // 3. Node V8 SIMD128 vs Scalar Throughput / Latency Speedup Benchmark
     const benchConfigs = [

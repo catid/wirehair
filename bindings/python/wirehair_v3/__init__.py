@@ -42,6 +42,7 @@ from ._ffi import (
 
 __all__ = [
     "ARENA_ALIGNMENT",
+    "DEFAULT_MAX_DECODER_MEMORY_BYTES",
     "DESCRIPTOR_BYTES",
     "ENCODING_VERSION",
     "MAX_BLOCK_BYTES",
@@ -69,6 +70,10 @@ __all__ = [
 
 _LIB = load_library()
 _SUPPORT = load_support()
+
+DEFAULT_MAX_DECODER_MEMORY_BYTES: int = (
+    (1 << 32) if ctypes.sizeof(ctypes.c_void_p) >= 8 else (1 << 30)
+)
 
 
 class Result(IntEnum):
@@ -391,7 +396,7 @@ class _PoolHandle:
     def __init__(self, workers: int):
         self.ptr = _SUPPORT.wh3_py_pool_create(workers) if workers > 1 else None
         if workers > 1 and not self.ptr:
-            raise WirehairError(Result.INVALID_INPUT)
+            raise OSError("failed to create Wirehair V3 native worker pool")
 
     def __del__(self):
         if getattr(self, "ptr", None):
@@ -1042,7 +1047,7 @@ class Encoder(_NonCopyableNativeMixin):
         )
         buf = bytearray(cap)
         n = self.emit_packet_into(pid, buf)
-        return bytes(buf[:n])
+        return bytes(memoryview(buf)[:n])
 
     def emit_repair_into(self, repair_id: int, out_buf: bytearray | memoryview) -> int:
         """Emit repair packet `repair_id >= K` into `out_buf` (GIL-free; caller must hold exclusive access to `out_buf`)."""
@@ -1076,7 +1081,7 @@ class Encoder(_NonCopyableNativeMixin):
             raise WirehairError(Result.INVALID_INPUT)
         buf = bytearray(self._req.block_bytes)
         n = self.emit_repair_into(rid, buf)
-        return bytes(buf[:n])
+        return bytes(memoryview(buf)[:n])
 
     def _emit_strided(self, first, ids, count, out_buf, stride_bytes):
         keep: object = None
@@ -1363,6 +1368,7 @@ class Decoder(_NonCopyableNativeMixin):
         workers: int = 1,
         pool: Optional[ThreadPool] = None,
         use_external_output: bool = False,
+        max_memory_bytes: Optional[int] = DEFAULT_MAX_DECODER_MEMORY_BYTES,
     ) -> None:
         self._owner_pid: int = os.getpid()
         self._cond = threading.Condition(threading.RLock())
@@ -1385,25 +1391,23 @@ class Decoder(_NonCopyableNativeMixin):
         w_val = _worker_count(workers, pool)
         extra_val = _check_u32(max_extra_repairs)
         isa_val = _normalize_isa_override(isa_override)
+        max_mem_val: Optional[int] = None
+        if max_memory_bytes is not None:
+            max_mem_val = _check_nonbool_int(max_memory_bytes)
+            if max_mem_val < 0:
+                raise WirehairError(Result.INVALID_SIZE)
 
         try:
             self._pool = _bind_pool(w_val, pool)
-
-            if use_external_output:
-                ext_bytes = descriptor.block_count * descriptor.block_bytes
-                ext_ptr = _SUPPORT.wh3_py_aligned_alloc(ARENA_ALIGNMENT, ext_bytes)
-                if not ext_ptr:
-                    raise MemoryError("failed to allocate external output buffer")
-                self._ext_buf = int(ext_ptr)
-                self._ext_bytes = ext_bytes
-
+            ext_bytes_req = (descriptor.block_count * descriptor.block_bytes) if use_external_output else 0
             raw_opts = _make_decoder_options(
                 extra_val,
                 isa_val,
                 self._pool.ptr if self._pool else None,
-                self._ext_buf or 0,
-                self._ext_bytes,
+                0,
+                0,
             )
+            raw_opts.use_external_output = int(bool(use_external_output))
             raw_req = WirehairV3Requirements()
             _check(
                 _LIB.wirehair_v3_decoder_requirements(
@@ -1413,6 +1417,19 @@ class Decoder(_NonCopyableNativeMixin):
                 )
             )
             self._req = Requirements._from_raw(raw_req)
+            if max_mem_val is not None and (self._req.arena_bytes + ext_bytes_req) > max_mem_val:
+                raise WirehairError(Result.INVALID_SIZE)
+            if self._req.arena_bytes > ctypes.c_size_t(-1).value or ext_bytes_req > ctypes.c_size_t(-1).value:
+                raise MemoryError("requested Wirehair V3 decoder memory exceeds address space")
+
+            if use_external_output:
+                ext_ptr = _SUPPORT.wh3_py_aligned_alloc(ARENA_ALIGNMENT, ext_bytes_req)
+                if not ext_ptr:
+                    raise MemoryError("failed to allocate external output buffer")
+                self._ext_buf = int(ext_ptr)
+                self._ext_bytes = ext_bytes_req
+                raw_opts.external_output_buf = ctypes.c_void_p(self._ext_buf)
+                raw_opts.external_output_bytes = self._ext_bytes
 
             arena = _SUPPORT.wh3_py_aligned_alloc(self._req.arena_alignment, self._req.arena_bytes)
             if not arena:
@@ -1735,7 +1752,7 @@ class Decoder(_NonCopyableNativeMixin):
             raise WirehairError(Result.INVALID_INPUT)
         buf = bytearray(self._desc.message_bytes)
         n = self.recover_into(buf)
-        return bytes(buf[:n])
+        return bytes(memoryview(buf)[:n])
 
     def external_output_bytes(self) -> bytes:
         """Verify in-place external output decode and return the decoded bytes."""
@@ -1795,4 +1812,4 @@ class Decoder(_NonCopyableNativeMixin):
         )
         buf = bytearray(cap)
         n = self.recover_block_into(bid, buf)
-        return bytes(buf[:n])
+        return bytes(memoryview(buf)[:n])

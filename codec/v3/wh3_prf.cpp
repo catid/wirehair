@@ -402,7 +402,6 @@ WH3_NOINLINE void parallel_prf_pass1_worker(void* raw_ctx, uint32_t task_idx) no
 
     // 1a. Counter-partitioned SipHash-2-4 precode row triples (bit-identical to 1T!)
     alignas(64) uint64_t sip_buf[128];
-    const bool bias_225 = (pm.k >= 769u && pm.k <= 2048u);
     const uint64_t s0 = pm.s;
     const uint64_t s1 = pm.s - 1u;
     const uint64_t s2 = pm.s - 2u;
@@ -412,19 +411,11 @@ WH3_NOINLINE void parallel_prf_pass1_worker(void* raw_ctx, uint32_t task_idx) no
         for (uint32_t b = 0u; b < batch; ++b) {
             const uint32_t i    = base_i + b;
             const uint64_t w    = sip_buf[b];
-            const uint32_t has3 = bias_225
-                ? static_cast<uint32_t>((w >> 62u) == 3ULL)
-                : static_cast<uint32_t>(w >> 63u);
-            const uint32_t r0   = bias_225
-                ? static_cast<uint32_t>(((w & 0xFFFFFULL) * s0) >> 20u)
-                : static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
-            uint32_t r1         = bias_225
-                ? static_cast<uint32_t>((((w >> 20u) & 0x1FFFFFULL) * s1) >> 21u)
-                : static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
+            const uint32_t has3 = static_cast<uint32_t>(w >> 63u);
+            const uint32_t r0   = static_cast<uint32_t>(((w & 0x1FFFFFULL) * s0) >> 21u);
+            uint32_t r1         = static_cast<uint32_t>((((w >> 21u) & 0x1FFFFFULL) * s1) >> 21u);
             r1 += (r1 >= r0) ? 1u : 0u;
-            uint32_t r2         = bias_225
-                ? static_cast<uint32_t>((((w >> 41u) & 0x1FFFFFULL) * s2) >> 21u)
-                : static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
+            uint32_t r2         = static_cast<uint32_t>((((w >> 42u) & 0x1FFFFFULL) * s2) >> 21u);
             const uint32_t lo01 = (r0 < r1) ? r0 : r1;
             const uint32_t hi01 = (r0 < r1) ? r1 : r0;
             r2 += (r2 >= lo01) ? 1u : 0u;

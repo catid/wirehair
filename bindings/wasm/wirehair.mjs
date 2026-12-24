@@ -457,11 +457,14 @@ export class WirehairEncoder {
             throw new TypeError('repairIds must be an array-like list of uint32 repair IDs');
         }
         const n = assertU32(repairIds.length, 'repairIds.length');
+        const snapIds = new Uint32Array(n);
+        for (let i = 0; i < n; i++) {
+            snapIds[i] = assertU32(repairIds[i], `repairIds[${i}]`);
+        }
         this._ensureBatchCap(Math.max(1, n));
         const ctx = this._ctx;
-        const idView = new Uint32Array(ctx.memory.buffer, this._idsBuf.ptr, n);
-        for (let i = 0; i < n; i++) {
-            idView[i] = assertU32(repairIds[i], `repairIds[${i}]`);
+        if (n > 0) {
+            new Uint32Array(ctx.memory.buffer, this._idsBuf.ptr, n).set(snapIds);
         }
         const rc = ctx.ex.wirehair_v3_encoder_emit_repairs(
             this.handle,
@@ -508,6 +511,7 @@ export class WirehairDecoder {
             isaOverride = WirehairIsaOverride.Auto,
             maxExtraRepairs = 16,
             useExternalOutput = false,
+            maxMemoryBytes = MAX_WASM_ALLOC_BYTES,
         } = opts;
 
         this._ctx = ctx;
@@ -524,6 +528,7 @@ export class WirehairDecoder {
             const profU64 = assertU64BigInt(profileId, 'profileId');
             const isaU32 = assertU32(isaOverride, 'isaOverride');
             const extraU32 = assertU32(maxExtraRepairs, 'maxExtraRepairs');
+            const maxMemBig = assertU64BigInt(maxMemoryBytes, 'maxMemoryBytes');
 
             this._desc = ctx.allocAligned(WIREHAIR_DESCRIPTOR_BYTES, 16);
             ctx.writeDescriptor(this._desc.ptr, {
@@ -559,6 +564,9 @@ export class WirehairDecoder {
             this.messageBytes = this.requirements.messageBytes;
             this.finalBlockBytes = this.requirements.finalBlockBytes;
 
+            if (BigInt(this.requirements.arenaBytes) + BigInt(extBytes) > maxMemBig) {
+                throw new RangeError(`Decoder memory ${this.requirements.arenaBytes + extBytes} exceeds maxMemoryBytes ${String(maxMemBig)}`);
+            }
             this._arena = ctx.allocAligned(this.requirements.arenaBytes, this.requirements.arenaAlignment);
             this._pktStage = ctx.allocAligned(this.blockBytes, 64);
             this._arenaBytes = this._arena.byteLength;

@@ -609,28 +609,40 @@ WH3_WASM_NOINLINE bool wasm_panel_check_zero(const uint8_t* src_transposed,
                                              uint32_t out_blocks,
                                              uint32_t in_blocks) noexcept {
     const v128_t m0F = wasm_i8x16_const_splat(0x0F);
-    const v128_t vz  = wasm_i8x16_const_splat(0);
+    alignas(16) uint8_t acc512[512];
     for (uint32_t bi = 0u; bi < out_blocks; ++bi) {
         const uint64_t* row_mats = gfni_blocks + static_cast<size_t>(bi) * in_blocks;
-        for (size_t off_b = 0u; off_b < 512u; off_b += 64u) {
-            v128_t a0 = vz, a1 = vz, a2 = vz, a3 = vz;
-            for (uint32_t bj = 0u; bj < in_blocks; ++bj) {
-                const uint64_t m = row_mats[bj];
-                if (m == 0u) continue;
-                const WasmLut32 lut = wasm_affine_lut32_regs(m);
-                const v128_t tlo = lut.lo, thi = lut.hi;
-                const uint8_t* sb = src_transposed + static_cast<size_t>(bj) * 512u + off_b;
-                auto step = [&](v128_t& aa, size_t d) noexcept {
-                    const v128_t v  = wasm_v128_load(sb + d);
+        bool started = false;
+        for (uint32_t bj = 0u; bj < in_blocks; ++bj) {
+            const uint64_t m = row_mats[bj];
+            if (m == 0u) continue;
+            const WasmLut32 lut = wasm_affine_lut32_regs(m);
+            const v128_t tlo = lut.lo, thi = lut.hi;
+            const uint8_t* sb = src_transposed + static_cast<size_t>(bj) * 512u;
+            if (!started) {
+                for (size_t off_b = 0u; off_b < 512u; off_b += 16u) {
+                    const v128_t v  = wasm_v128_load(sb + off_b);
                     const v128_t lo = wasm_v128_and(v, m0F);
                     const v128_t hi = wasm_v128_and(wasm_u16x8_shr(v, 4), m0F);
-                    aa = wasm_v128_xor(aa, wasm_v128_xor(wh3_wasm_swizzle(tlo, lo), wh3_wasm_swizzle(thi, hi)));
-                };
-                step(a0, 0u); step(a1, 16u); step(a2, 32u); step(a3, 48u);
+                    wasm_v128_store(acc512 + off_b, wasm_v128_xor(wh3_wasm_swizzle(tlo, lo), wh3_wasm_swizzle(thi, hi)));
+                }
+                started = true;
+            } else {
+                for (size_t off_b = 0u; off_b < 512u; off_b += 16u) {
+                    const v128_t v   = wasm_v128_load(sb + off_b);
+                    const v128_t lo  = wasm_v128_and(v, m0F);
+                    const v128_t hi  = wasm_v128_and(wasm_u16x8_shr(v, 4), m0F);
+                    const v128_t cur = wasm_v128_load(acc512 + off_b);
+                    wasm_v128_store(acc512 + off_b, wasm_v128_xor(cur, wasm_v128_xor(wh3_wasm_swizzle(tlo, lo), wh3_wasm_swizzle(thi, hi))));
+                }
             }
-            if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(a0, a1), wasm_v128_or(a2, a3)))) {
-                return false;
+        }
+        if (started) {
+            v128_t o0 = wasm_v128_load(acc512);
+            for (size_t off_b = 16u; off_b < 512u; off_b += 16u) {
+                o0 = wasm_v128_or(o0, wasm_v128_load(acc512 + off_b));
             }
+            if (wasm_v128_any_true(o0)) return false;
         }
     }
     return true;
@@ -1021,17 +1033,9 @@ template <typename ColIdx>
 inline void wasm_get_plan_row(const Wh3SparseStripPlanT<ColIdx>& plan, uint32_t row,
                               const ColIdx** out_cols, uint32_t* out_len) noexcept {
     if (row < plan.pkt_count) {
-        if (plan.rx_offsets != nullptr) {
-            const uint32_t beg = plan.rx_offsets[row];
-            *out_cols = plan.rx_supp + beg;
-            *out_len  = plan.rx_offsets[row + 1u] - beg;
-        } else {
-            const ColIdx* base = plan.rx_supp + static_cast<size_t>(row) * plan.max_supp_deg;
-            uint32_t len = 0u;
-            while (len < plan.max_supp_deg && base[len] != col_sentinel<ColIdx>()) ++len;
-            *out_cols = base;
-            *out_len  = len;
-        }
+        const ColIdx* cs = plan.rx_supp + static_cast<size_t>(row) * plan.max_supp_deg;
+        *out_cols = cs;
+        *out_len  = (plan.max_supp_deg == 6u && cs[5] == col_sentinel<ColIdx>()) ? 5u : plan.max_supp_deg;
     } else {
         const uint32_t pr = row - plan.pkt_count;
         const uint32_t beg = plan.pre_offsets[pr];
@@ -1258,7 +1262,7 @@ void wasm_symbolic_f_and_h_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
                                 uint64_t* F_slab, uint64_t* H_aug,
                                 uint32_t w0, uint32_t sw,
                                 uint32_t u_words, uint32_t row_words) noexcept {
-    if (plan->rx_offsets == nullptr && (plan->max_supp_deg == 5u || plan->max_supp_deg == 6u)) {
+    if (plan->max_supp_deg == 5u || plan->max_supp_deg == 6u) {
         if (plan->max_supp_deg == 5u) {
             if (sw == 8u) { wasm_symbolic_f_and_h_fast<ColIdx, WasmSlab8, 5u>(plan, F_slab, H_aug, w0, u_words, row_words); return; }
             if (sw == 4u) { wasm_symbolic_f_and_h_fast<ColIdx, WasmSlab4, 5u>(plan, F_slab, H_aug, w0, u_words, row_words); return; }
@@ -1467,7 +1471,7 @@ void wasm_reverse_tag_prop_96_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
         const uint32_t k_idx = step - 1u;
         const v128_t tj = ld128(TT + plan->C[k_idx]);
         const uint32_t row = static_cast<uint32_t>(plan->O[k_idx]);
-        if (plan->rx_offsets == nullptr && row < pkt_count &&
+        if (row < pkt_count &&
             (plan->max_supp_deg == 5u || plan->max_supp_deg == 6u)) {
             const ColIdx* cs = plan->rx_supp + static_cast<size_t>(row) * plan->max_supp_deg;
             xor128(static_cast<uint32_t>(cs[0]), tj);
@@ -2567,21 +2571,6 @@ const Wh3IsaTestHooks* get_wh3_test_hooks_wasm_simd128() noexcept {
 
 namespace wirehair {
 namespace v3 {
-
-void wh3_emit_four_wasm_simd128(const uint64_t* w, const uint8_t* const* src, uint32_t k,
-                                size_t lanes, uint8_t* dst, size_t stride) noexcept {
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        wh3_emit_direct_w_scalar(w + r * k, src, k, lanes, dst + r * stride);
-    }
-}
-
-void wh3_emit_direct_w_wasm_simd128(const uint64_t* w_coeffs,
-                                    const uint8_t* const* src_ptrs,
-                                    uint32_t k,
-                                    size_t num_u64_lanes,
-                                    uint8_t* dst) noexcept {
-    wh3_emit_direct_w_scalar(w_coeffs, src_ptrs, k, num_u64_lanes, dst);
-}
 
 const Wh3KernelTable* get_wh3_kernels_wasm_simd128() noexcept {
     return get_wh3_kernels_scalar();

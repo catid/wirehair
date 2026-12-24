@@ -3,6 +3,7 @@ package wirehair
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -681,7 +682,7 @@ func TestHardeningRegimeValueCopyCgoScrubAndOddTail(t *testing.T) {
 				"planOwn":    encPlanOwn,
 				"planMT":     encPlanMT,
 			} {
-				if e.arenaContainsGoRange(lo, hi) {
+				if e.arenaHeaderContainsGoRange(lo, hi) {
 					t.Fatalf("%s encoder C arena still retains Go slice pointer in [%#x, %#x)!", name, lo, hi)
 				}
 			}
@@ -854,4 +855,87 @@ func TestCHeaderEnumAndStatusParity(t *testing.T) {
 			t.Fatalf("parsed %d WirehairV3IsaOverride enumerators, want %d", isaCnt, len(allISAs))
 		}
 	}
+}
+
+func TestR3OversizedPeerDescriptorAndMaxMemoryCap(t *testing.T) {
+	// WH-BUG-02: valid 16 TiB wire descriptor (block_bytes = 64 MiB, K = 262,144) must return
+	// ErrInvalidSize before Go heap allocation instead of crashing the Go runtime.
+	desc, err := NewDescriptor(16<<40, 64<<20, 1)
+	if err != nil {
+		t.Fatalf("NewDescriptor(16 TiB): %v", err)
+	}
+	wire, err := desc.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	parsed, err := ValidateDescriptor(wire[:])
+	if err != nil {
+		t.Fatalf("ValidateDescriptor: %v", err)
+	}
+	if _, err := NewDecoder(parsed, DecoderOptions{}); err != ErrInvalidSize {
+		t.Fatalf("NewDecoder(16 TiB) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := NewDecoder(parsed, DecoderOptions{UseExternalOutput: true}); err != ErrInvalidSize {
+		t.Fatalf("NewDecoder(16 TiB, external) = %v, want ErrInvalidSize", err)
+	}
+
+	small, err := NewDescriptor(65536, 1024, 1)
+	if err != nil {
+		t.Fatalf("NewDescriptor(64 KiB): %v", err)
+	}
+	if _, err := NewDecoder(small, DecoderOptions{MaxMemoryBytes: 1024}); err != ErrInvalidSize {
+		t.Fatalf("NewDecoder(MaxMemoryBytes=1024) = %v, want ErrInvalidSize", err)
+	}
+}
+
+func TestR3HeaderOnlyPointerRetentionIgnoresPayloadBytes(t *testing.T) {
+	// WH-BUG-04: filling user message payload with Go slice interior pointers must never
+	// false-positive the header metadata pointer-retention check.
+	msg := make([]byte, 16*64)
+	lo := uintptr(unsafe.Pointer(&msg[0]))
+	hi := lo + uintptr(len(msg))
+	for off := 0; off+8 <= len(msg); off += 8 {
+		binary.LittleEndian.PutUint64(msg[off:off+8], uint64(lo+uintptr(off%len(msg))))
+	}
+	desc, err := NewDescriptor(uint64(len(msg)), 64, 7)
+	if err != nil {
+		t.Fatalf("NewDescriptor: %v", err)
+	}
+	enc, err := NewEncoder(desc, msg, EncoderOptions{})
+	if err != nil {
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+	if enc.arenaHeaderContainsGoRange(lo, hi) {
+		t.Fatalf("header metadata falsely matched user payload bytes [%#x, %#x)", lo, hi)
+	}
+}
+
+func TestR3ResourceExhaustedOnAllocAndPoolFailure(t *testing.T) {
+	// WH-BUG-07: allocator and thread-pool creation failures surface ErrResourceExhausted.
+	desc, err := NewDescriptor(1024, 64, 3)
+	if err != nil {
+		t.Fatalf("NewDescriptor: %v", err)
+	}
+	msg := makePayload(1024, 99)
+
+	savedAlloc := goAlignedAlloc
+	goAlignedAlloc = func(align, size uintptr) unsafe.Pointer { return nil }
+	if _, err := NewPlan(16, 3, PlanOptions{}); !errors.Is(err, ErrResourceExhausted) {
+		goAlignedAlloc = savedAlloc
+		t.Fatalf("NewPlan OOM = %v, want ErrResourceExhausted", err)
+	}
+	if _, err := NewEncoder(desc, msg, EncoderOptions{}); !errors.Is(err, ErrResourceExhausted) {
+		goAlignedAlloc = savedAlloc
+		t.Fatalf("NewEncoder OOM = %v, want ErrResourceExhausted", err)
+	}
+	goAlignedAlloc = savedAlloc
+
+	savedPool := goPoolCreate
+	goPoolCreate = func(workers uint32) unsafe.Pointer { return nil }
+	if _, err := NewThreadPool(4); !errors.Is(err, ErrResourceExhausted) {
+		goPoolCreate = savedPool
+		t.Fatalf("NewThreadPool failure = %v, want ErrResourceExhausted", err)
+	}
+	goPoolCreate = savedPool
 }

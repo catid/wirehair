@@ -86,6 +86,10 @@ export interface WirehairReservedSlot {
     readonly slot: number;
     readonly ptr: number;
     readonly capacity: number;
+    /**
+     * Live zero-copy `Uint8Array` view into `wasm.memory.buffer`. Invalidated on `commitSlot`,
+     * `abortSlot`, `reset`, `destroy`, or any operation that triggers WASM `memory.grow()`.
+     */
     readonly view: Uint8Array;
 }
 
@@ -117,6 +121,7 @@ export interface WirehairDecoderOptions {
     isaOverride?: WirehairIsaOverrideCode;
     maxExtraRepairs?: number;
     useExternalOutput?: boolean;
+    maxMemoryBytes?: number | bigint;
 }
 
 export declare class WirehairEncoderPlan {
@@ -138,9 +143,27 @@ export declare class WirehairEncoder {
     readonly messageBytes: number;
     readonly handle: number;
     constructor(wasm: WirehairWasm, options: WirehairEncoderOptions);
+    /**
+     * Live zero-copy view into the encoder's WASM output scratch buffer. Aliases across calls:
+     * overwritten by subsequent `emit*View` calls on this encoder and invalidated by `destroy()`
+     * or any WASM `memory.grow()`. Copy with `.slice()` to retain beyond the next call.
+     */
     emitPacketView(packetId: number): Uint8Array;
+    /**
+     * Live zero-copy view into the encoder's WASM output scratch buffer. Overwritten by
+     * subsequent `emit*View` calls and invalidated by `destroy()` or WASM `memory.grow()`.
+     */
     emitRepairView(repairId: number): Uint8Array;
+    /**
+     * Live zero-copy view into the encoder's WASM batch scratch buffer (`count * blockBytes`).
+     * Overwritten by subsequent `emit*View` calls and invalidated by `destroy()` or `memory.grow()`.
+     */
     emitRangeView(firstRepairId: number, count: number): Uint8Array;
+    /**
+     * Live zero-copy view into the encoder's WASM batch scratch buffer (`repairIds.length * blockBytes`).
+     * Safe to pass `repairIds` backed by `wasm.memory.buffer` even when batch growth occurs.
+     * Returned view is overwritten by subsequent `emit*View` calls and invalidated by `destroy()` or `memory.grow()`.
+     */
     emitRepairsView(repairIds: ArrayLike<number>): Uint8Array;
     serializeDescriptor(): Uint8Array;
     destroy(): void;
@@ -160,6 +183,10 @@ export declare class WirehairDecoder {
     commitSlot(slot: number, packetId: number, dataBytes: number): WirehairResultCode;
     tryDecode(): WirehairResultCode;
     pushPacket(packetId: number, packetData: Uint8Array): WirehairResultCode;
+    /**
+     * Live zero-copy `Uint8Array` view of the reconstructed message inside WASM linear memory.
+     * Invalidated by `reset()`, `destroy()`, or any allocation triggering WASM `memory.grow()`.
+     */
     messageView(): Uint8Array;
     recoverCopy(): Uint8Array;
     recoverBlockCopy(blockId: number): Uint8Array;

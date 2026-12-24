@@ -12,6 +12,7 @@ package wirehair
 #cgo CFLAGS: -DWIREHAIR_STATIC=1 -I${SRCDIR}/native/include -I${SRCDIR}/../../include -I${SRCDIR}/native_src
 #cgo linux LDFLAGS: ${SRCDIR}/native/libwirehair_v3.a -lstdc++ -lm -lpthread
 #cgo darwin LDFLAGS: ${SRCDIR}/native/libwirehair_v3.a -lc++ -lm
+#cgo windows LDFLAGS: ${SRCDIR}/native/libwirehair_v3.a -lstdc++ -lm
 
 #include "wirehair/wirehair_v3.h"
 #include "wh3_go_bridge.h"
@@ -21,6 +22,7 @@ package wirehair
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -39,6 +41,10 @@ const (
 	MaxBlocks       uint32 = C.WIREHAIR_V3_MAX_BLOCKS
 	MaxWorkers      uint32 = C.WIREHAIR_V3_MAX_WORKERS
 	ProfileDefault  uint64 = C.WIREHAIR_V3_PROFILE_DEFAULT
+
+	// DefaultMaxDecoderMemoryBytes caps per-decoder allocations against oversized untrusted
+	// wire descriptors (4 GiB on 64-bit platforms, 1 GiB on 32-bit platforms).
+	DefaultMaxDecoderMemoryBytes uint64 = 1 << (30 + 2*(^uintptr(0)>>63))
 )
 
 // Error represents a non-success WirehairV3Result status code.
@@ -58,6 +64,18 @@ const (
 	ErrDuplicateConflict  Error = C.WirehairV3_DuplicateConflict
 	ErrBadSeed            Error = C.WirehairV3_BadSeed
 	ErrNotReady           Error = C.WirehairV3_NotReady
+)
+
+// ErrResourceExhausted indicates host memory allocation or worker-thread creation failed.
+var ErrResourceExhausted = errors.New("wirehair: resource exhausted")
+
+var (
+	goAlignedAlloc = func(align, size uintptr) unsafe.Pointer {
+		return C.wh3_go_aligned_alloc(C.size_t(align), C.size_t(size))
+	}
+	goPoolCreate = func(workers uint32) unsafe.Pointer {
+		return unsafe.Pointer(C.wh3_go_pool_create(C.uint32_t(workers)))
+	}
 )
 
 // Error returns the canonical C result string for this error code.
@@ -264,9 +282,9 @@ func bindPool(workers uint32, shared *ThreadPool) (*poolRef, error) {
 	}
 	p := new(poolRef)
 	if workers > 1 {
-		p.raw = C.wh3_go_pool_create(C.uint32_t(workers))
+		p.raw = (*C.Wh3GoPool)(goPoolCreate(workers))
 		if p.raw == nil {
-			return nil, ErrInvalidInput
+			return nil, ErrResourceExhausted
 		}
 	}
 	p.refs.Store(1)
@@ -481,9 +499,12 @@ func NewPlanWithProfile(profileID uint64, blockCount, seed uint32, opts PlanOpti
 		return nil, err
 	}
 	req := fromRawPlanRequirements(rawReq)
-	arena := C.wh3_go_aligned_alloc(C.size_t(req.ArenaAlignment), C.size_t(req.ArenaBytes))
-	if arena == nil {
+	if req.ArenaBytes > uint64(^uintptr(0)) {
 		return nil, ErrInvalidSize
+	}
+	arena := goAlignedAlloc(uintptr(req.ArenaAlignment), uintptr(req.ArenaBytes))
+	if arena == nil {
+		return nil, ErrResourceExhausted
 	}
 	var rawPlan *C.WirehairV3EncoderPlan
 	rc := C.wirehair_v3_plan_init(
@@ -627,9 +648,9 @@ func newEncoder(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions
 		return nil, ErrInvalidSize
 	}
 	n := C.size_t(req.arena_bytes)
-	e.arena = C.wh3_go_aligned_alloc(C.size_t(req.arena_alignment), n)
+	e.arena = goAlignedAlloc(uintptr(req.arena_alignment), uintptr(req.arena_bytes))
 	if e.arena == nil {
-		return nil, ErrInvalidSize
+		return nil, ErrResourceExhausted
 	}
 	var raw *C.WirehairV3Encoder
 	if rp != nil {
@@ -643,23 +664,6 @@ func newEncoder(plan *Plan, desc Descriptor, message []byte, opts EncoderOptions
 	e.raw = raw
 	runtime.SetFinalizer(e, (*Encoder).Close)
 	return e, nil
-}
-
-func (e *Encoder) arenaContainsGoRange(lo, hi uintptr) bool {
-	if e == nil {
-		return false
-	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.arena == nil || e.req.ArenaBytes == 0 {
-		return false
-	}
-	return C.wh3_go_arena_contains_range(
-		e.arena,
-		C.size_t(e.req.ArenaBytes),
-		C.uintptr_t(lo),
-		C.uintptr_t(hi),
-	) != 0
 }
 
 // Close releases all native arena and thread-pool resources.
@@ -835,6 +839,7 @@ type DecoderOptions struct {
 	ISAOverride       ISAOverride
 	Workers           uint32 // 0 or 1 = 1T; 2..63 = strip-parallel MT.
 	UseExternalOutput bool   // Allocate K*BlockBytes output buffer outside arena.
+	MaxMemoryBytes    uint64 // 0 uses DefaultMaxDecoderMemoryBytes; math.MaxUint64 disables cap.
 }
 
 func makeRawDecoderOptions(o DecoderOptions, pool *C.Wh3GoPool, extPtr unsafe.Pointer, extBytes uint64) (C.WirehairV3DecoderOptions, error) {
@@ -913,6 +918,13 @@ func NewDecoder(desc Descriptor, opts DecoderOptions) (*Decoder, error) {
 	var extBytes uint64
 	if opts.UseExternalOutput {
 		extBytes = ExternalOutputBytes(desc.MessageBytes(), desc.BlockBytes())
+	}
+	maxMem := opts.MaxMemoryBytes
+	if maxMem == 0 {
+		maxMem = DefaultMaxDecoderMemoryBytes
+	}
+	if req.ArenaBytes > maxMem || extBytes > maxMem-req.ArenaBytes {
+		return nil, ErrInvalidSize
 	}
 	if req.ArenaBytes > math.MaxInt-63 || extBytes > math.MaxInt-63 {
 		return nil, ErrInvalidSize

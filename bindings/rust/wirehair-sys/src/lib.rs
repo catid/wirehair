@@ -119,7 +119,7 @@ pub struct WirehairV3EncoderOptions {
     pub isa_override: usize,
 }
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 pub struct WirehairV3DecoderOptions {
     pub external_output_bytes: u64,
     pub max_extra_repairs: u32,
@@ -127,6 +127,19 @@ pub struct WirehairV3DecoderOptions {
     pub use_external_output: u64,
     pub exec: WirehairV3Exec,
     pub external_output_buf: *mut c_void,
+}
+
+impl Default for WirehairV3DecoderOptions {
+    fn default() -> Self {
+        Self {
+            external_output_bytes: 0,
+            max_extra_repairs: 0,
+            isa_override: WirehairV3Isa_Auto,
+            use_external_output: 0,
+            exec: WirehairV3Exec::default(),
+            external_output_buf: core::ptr::null_mut(),
+        }
+    }
 }
 
 #[repr(C)]
