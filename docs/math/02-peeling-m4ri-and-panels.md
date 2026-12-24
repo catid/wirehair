@@ -17,7 +17,7 @@ Let $`M_{\mathrm{bin}} \in \mathbb{F}_2^{M_{\mathrm{rows}} \times N}`$ stack the
    - If a nonempty degree-2 component bucket exists, the solver picks the most recent valid root from the highest nonempty bucket and inactivates one column from that component, breaking ties strictly in favor of larger degree-2 trees ($`s \le 47`$) and shrinking the inactive core $`u`$ without altering single-RHS peeling tapes.
    - If no active degree-2 row remains, the solver falls back to a minimum-active-degree row (stable-sorted by original CSR degree), selects its lowest-degree column as the pivot, and **inactivates all remaining active columns of that row simultaneously**.
 
-When peeling terminates, $`P_0 = N - u`$ active columns have been ordered into $`C[0..P_0 - 1]`$ with pivot rows $`O[0..P_0 - 1]`$, leaving $`u \ge p`$ inactive columns $`U = C[P_0..N - 1]`$ and $`q = M_{\mathrm{rows}} - P_0`$ residual rows $`O[P_0..M_{\mathrm{rows}} - 1]`$. Under this permutation, the binary system takes exact block lower-triangular form:
+When peeling terminates, $`P_0 = N - u`$ active columns have been ordered into $`C[0..P_0 - 1]`$ with pivot rows $`O[0..P_0 - 1]`$, leaving $`u \ge p`$ inactive columns $`U = C[P_0..N - 1]`$ and $`q = M_{\mathrm{rows}} - P_0`$ residual rows $`O[P_0..M_{\mathrm{rows}} - 1]`$. Under this permutation, the binary system takes partitioned block form with a unit lower-triangular leading block $`L_{PP}`$:
 
 ```math
 \begin{pmatrix} L_{PP} & F_{PU} \\ G_{QP} & G_{QU} \end{pmatrix} \begin{pmatrix} D_P \\ D_U \end{pmatrix} = \begin{pmatrix} Y_P \\ Y_Q \end{pmatrix},
