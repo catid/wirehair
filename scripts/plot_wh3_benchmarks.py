@@ -8,6 +8,7 @@ Full End-to-End Decode metrics (no reused-plan warm numbers or solve-only bars):
   2. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, Cold Encode MTU & Full Decode Bulk)
   3. wh3_loss_and_ram.png - Loss-Rate Stability (Full Decode L10/L50/L99) & Zero-Copy RAM Overhead (%)
   4. wh3_isa_speedup.png  - Multi-ISA Speedup (Cold Encode & Full Decode, Scalar through AVX-512+GFNI)
+  5. wh3_large_k_l3.png   - Large-K In-L3 Backward-Unpeel & Monotonic Multi-Strip Slab (4–64 KiB Chunks)
 
 Strict integrity gates:
   - Rejects any unverified row (`verified != 1`), non-zero `hot_alloc`, non-positive
@@ -52,6 +53,12 @@ REQUIRED_COLS = (
 RAPTORQ_REQUIRED_COLS = (
     "codec", "codec_version", "isa", "K", "S", "loss_pct", "status",
     "cold_enc_gbs", "full_dec_gbs", "dec_ram_x", "verified", "hot_alloc",
+)
+
+LARGE_K_REQUIRED_COLS = (
+    "variant", "pin_policy", "regime", "isa", "K", "S", "loss_pct", "threads",
+    "cold_enc_emit_gbs", "emit_batch_gbs", "try_dec_gbs", "full_dec_gbs",
+    "dec_ram_ratio", "verified", "hot_alloc",
 )
 
 ISA_ORDER = ["SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"]
@@ -200,6 +207,56 @@ def load_raptorq_csv(path: str) -> dict[tuple[str, int, int, int], dict[str, Any
     return idx
 
 
+def load_large_k_csv(path: str) -> dict[tuple[str, str, int, int, int], dict[str, Any]]:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Large-K L3 CSV not found: {path}")
+    idx: dict[tuple[str, str, int, int, int], dict[str, Any]] = {}
+    with open(path, newline="", encoding="utf-8") as fp:
+        reader = csv.DictReader(fp)
+        if not reader.fieldnames:
+            raise ValueError(f"Empty CSV header: {path}")
+        missing = [c for c in LARGE_K_REQUIRED_COLS if c not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"{os.path.basename(path)}: missing required columns {missing}")
+        for line_no, raw in enumerate(reader, start=2):
+            verified = int(raw["verified"])
+            hot_alloc = int(raw["hot_alloc"])
+            if verified != 1:
+                raise ValueError(f"{path}:{line_no}: refusing unverified row (verified={verified})")
+            if hot_alloc != 0:
+                raise ValueError(f"{path}:{line_no}: refusing row with hot_alloc={hot_alloc}")
+            variant = raw["variant"].strip()
+            pin_policy = raw["pin_policy"].strip()
+            k = int(raw["K"])
+            s = int(raw["S"])
+            loss_pct = int(raw["loss_pct"])
+            key = (variant, pin_policy, k, s, loss_pct)
+            if key in idx:
+                raise ValueError(f"{path}:{line_no}: duplicate large-K key {key}")
+            rec: dict[str, Any] = {
+                "variant": variant,
+                "pin_policy": pin_policy,
+                "isa": norm_isa(raw["isa"]),
+                "K": k,
+                "S": s,
+                "loss_pct": loss_pct,
+                "threads": int(raw["threads"]),
+            }
+            for col in ("cold_enc_emit_gbs", "emit_batch_gbs", "try_dec_gbs", "full_dec_gbs"):
+                val = float(raw[col])
+                if not math.isfinite(val) or val <= 0.0:
+                    raise ValueError(f"{path}:{line_no}: invalid non-positive {col}={val}")
+                rec[col] = val
+            ram_val = float(raw["dec_ram_ratio"])
+            if not math.isfinite(ram_val) or ram_val < 1.0:
+                raise ValueError(f"{path}:{line_no}: invalid dec_ram_ratio={ram_val} (< 1.0)")
+            rec["dec_ram_ratio"] = ram_val
+            idx[key] = rec
+    if not idx:
+        raise ValueError(f"No rows found in {path}")
+    return idx
+
+
 def setup_rcparams() -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
@@ -248,6 +305,7 @@ def validate_inputs(
     main_idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
     isa_idx: dict[tuple[str, int, int, int, int], dict[str, Any]],
     rq_idx: dict[tuple[str, int, int, int], dict[str, Any]] | None,
+    lk_idx: dict[tuple[str, str, int, int, int], dict[str, Any]] | None,
     primary_isa: str,
     loss_pct: int,
     isa_k: int,
@@ -304,6 +362,20 @@ def validate_inputs(
                 rec = rq_idx.get((c, k, 1408, loss_pct))
                 if rec is None or rec["status"] != "OK":
                     raise ValueError(f"RaptorQ chart: missing OK row for ({c}, K={k}, S=1408, L{loss_pct})")
+    if lk_idx is not None:
+        req_1t = [
+            (16384, 4096), (65536, 4096), (262144, 4096),
+            (16384, 16384), (65536, 16384), (262144, 16384),
+            (16384, 65536), (65536, 65536),
+        ]
+        for k, s in req_1t:
+            for v in ("v3_pre_l3", "v3_l3_unpeel"):
+                if (v, "1T", k, s, loss_pct) not in lk_idx:
+                    raise ValueError(f"Chart 5: missing 1T row ({v}, K={k}, S={s}, L{loss_pct})")
+        for s in (4096, 16384):
+            for v in ("v3_pre_l3", "v3_l3_unpeel"):
+                if (v, "8T_intra_ccd", 16384, s, loss_pct) not in lk_idx:
+                    raise ValueError(f"Chart 5: missing 8T_intra_ccd row ({v}, K=16384, S={s}, L{loss_pct})")
     return present_isas
 
 
@@ -769,11 +841,151 @@ def plot_chart4_isa_speedup(
     return True
 
 
+def plot_chart5_large_k_l3(
+    lk_idx: dict[tuple[str, str, int, int, int], dict[str, Any]],
+    loss_pct: int,
+    out_path: str,
+) -> None:
+    """Chart 5: Large-K In-L3 Backward-Unpeel & Monotonic Multi-Strip Slab Speedup."""
+    cells_1t = [
+        (16384, 4096, "16K\n4 KiB"),
+        (65536, 4096, "65.5K\n4 KiB"),
+        (262144, 4096, "262K\n4 KiB"),
+        (16384, 16384, "16K\n16 KiB"),
+        (65536, 16384, "65.5K\n16 KiB"),
+        (262144, 16384, "262K\n16 KiB"),
+        (16384, 65536, "16K\n64 KiB"),
+        (65536, 65536, "65.5K\n64 KiB"),
+    ]
+    pre_1t = [lk_idx[("v3_pre_l3", "1T", k, s, loss_pct)]["full_dec_gbs"] for k, s, _ in cells_1t]
+    cur_1t = [lk_idx[("v3_l3_unpeel", "1T", k, s, loss_pct)]["full_dec_gbs"] for k, s, _ in cells_1t]
+    sp_1t_full = [c / p for p, c in zip(pre_1t, cur_1t)]
+    sp_1t_solve = [
+        lk_idx[("v3_l3_unpeel", "1T", k, s, loss_pct)]["try_dec_gbs"]
+        / lk_idx[("v3_pre_l3", "1T", k, s, loss_pct)]["try_dec_gbs"]
+        for k, s, _ in cells_1t
+    ]
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.4, 5.5), constrained_layout=True)
+
+    # Left panel: 1T Full End-to-End Decode across 16K-262K (4 KiB - 64 KiB chunks)
+    style_axis(ax_l)
+    x_l = np.array([0.0, 1.0, 2.0, 3.35, 4.35, 5.35, 6.7, 7.7])
+    w_l = 0.36
+    b_pre = ax_l.bar(x_l - w_l / 2.0 - 0.015, pre_1t, width=w_l, color="#94A3B8",
+                     label="Prior strip solver (DRAM re-gather)")
+    b_cur = ax_l.bar(x_l + w_l / 2.0 + 0.015, cur_1t, width=w_l, color=NAVY,
+                     label="In-L3 unpeel + monotonic slab")
+
+    for sep_x in (2.675, 6.025):
+        ax_l.axvline(sep_x, color="#CBD5E1", linestyle=":", linewidth=1.1, zorder=1)
+
+    ymax_l = safe_max([pre_1t, cur_1t]) * 1.40
+    ax_l.set_ylim(0, ymax_l)
+    ax_l.set_xticks(x_l)
+    ax_l.set_xticklabels([lbl for _, _, lbl in cells_1t], fontsize=8.7)
+    ax_l.set_xlabel("Block Count (K) and Chunk Size (S)")
+    ax_l.set_ylabel("1T Full End-to-End Decode (GB/s)")
+    ax_l.set_title(f"1T Large-K Full End-to-End Decode ({loss_pct}% Loss)", pad=10, color=SLATE)
+    ax_l.legend(loc="upper right", fontsize=8.7)
+
+    for bar in b_pre:
+        h = bar.get_height()
+        ax_l.annotate(
+            f"{h:.2f}", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(-1, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=MUTED,
+        )
+    for bar, sp in zip(b_cur, sp_1t_full):
+        h = bar.get_height()
+        ax_l.annotate(
+            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(2, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=NAVY,
+        )
+
+    # Right panel: Single-CCD 8T Full Decode (K=16,384) & 1T L3-Tiled Batch Repair Emit (K=65,536)
+    style_axis(ax_r)
+    cells_r = [
+        ("8T_intra_ccd", 16384, 4096, "full_dec_gbs", "8T Full Dec\n16K · 4 KiB"),
+        ("8T_intra_ccd", 16384, 16384, "full_dec_gbs", "8T Full Dec\n16K · 16 KiB"),
+        ("1T", 65536, 4096, "emit_batch_gbs", "1T Batch Emit\n65.5K · 4 KiB"),
+        ("1T", 65536, 16384, "emit_batch_gbs", "1T Batch Emit\n65.5K · 16 KiB"),
+        ("1T", 65536, 65536, "emit_batch_gbs", "1T Batch Emit\n65.5K · 64 KiB"),
+    ]
+    pre_r = [lk_idx[("v3_pre_l3", pol, k, s, loss_pct)][col] for pol, k, s, col, _ in cells_r]
+    cur_r = [lk_idx[("v3_l3_unpeel", pol, k, s, loss_pct)][col] for pol, k, s, col, _ in cells_r]
+    sp_r = [c / p for p, c in zip(pre_r, cur_r)]
+
+    x_r = np.array([0.0, 1.05, 2.45, 3.50, 4.55])
+    w_r = 0.37
+    br_pre = ax_r.bar(x_r - w_r / 2.0 - 0.015, pre_r, width=w_r, color="#94A3B8",
+                      label="Prior engine")
+    br_cur_dec = ax_r.bar(x_r[:2] + w_r / 2.0 + 0.015, cur_r[:2], width=w_r, color=NAVY,
+                          label="8T single-CCD full decode")
+    br_cur_emt = ax_r.bar(x_r[2:] + w_r / 2.0 + 0.015, cur_r[2:], width=w_r, color=TEAL,
+                          label="1T L3-tiled batch repair emit")
+
+    ax_r.axvline(1.75, color="#CBD5E1", linestyle=":", linewidth=1.2, zorder=1)
+    ymax_r = safe_max([pre_r, cur_r]) * 1.34
+    ax_r.set_ylim(0, ymax_r)
+    ax_r.set_xticks(x_r)
+    ax_r.set_xticklabels([lbl for *_, lbl in cells_r], fontsize=8.6)
+    ax_r.set_xlabel("Workload Regime (K · Chunk Size)")
+    ax_r.set_ylabel("Throughput (GB/s)")
+    ax_r.set_title("Single-CCD 8T Decode & 1T Batch Repair Emission", pad=10, color=SLATE)
+    ax_r.legend(loc="upper left", fontsize=8.5)
+
+    for bar in br_pre:
+        h = bar.get_height()
+        ax_r.annotate(
+            f"{h:.2f}", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(-1, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=MUTED,
+        )
+    for bar, sp in zip(br_cur_dec, sp_r[:2]):
+        h = bar.get_height()
+        ax_r.annotate(
+            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(2, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=NAVY,
+        )
+    for bar, sp in zip(br_cur_emt, sp_r[2:]):
+        h = bar.get_height()
+        ax_r.annotate(
+            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(2, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#0F766E",
+        )
+
+    solve_8t_16k = lk_idx[("v3_l3_unpeel", "8T_intra_ccd", 16384, 16384, loss_pct)]["try_dec_gbs"]
+    solve_8t_sp = (
+        solve_8t_16k / lk_idx[("v3_pre_l3", "8T_intra_ccd", 16384, 16384, loss_pct)]["try_dec_gbs"]
+    )
+    isa_disp = ISA_DISPLAY.get(
+        lk_idx[("v3_l3_unpeel", "1T", 16384, 16384, loss_pct)]["isa"], "AVX-512+GFNI"
+    )
+    fig.suptitle(
+        f"Large-K In-L3 Backward-Unpeel & Monotonic Slab: Up to {max(sp_1t_full):.2f}× Faster 1T Full Decode "
+        f"({max(sp_1t_solve):.2f}× Solve)",
+        fontsize=12.6, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.032,
+        f"Higher is better  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, {loss_pct}% loss, 1.01×–1.07× 1T live decoder RAM, zero hot-path allocations; "
+        f"8T single-CCD try_decode reaches {solve_8t_16k:.2f} GB/s / {solve_8t_sp:.2f}× at K = 16,384, S = 16 KiB)",
+        ha="center", fontsize=8.6, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate uncluttered Wirehair V3 benchmark PNG charts.")
     ap.add_argument("--csv", required=True, help="Primary 9980X benchmark CSV from Wh3Bench --csv")
     ap.add_argument("--isa-csv", default=None, help="Optional multi-ISA CSV (if separate from --csv)")
     ap.add_argument("--raptorq-csv", default=None, help="Optional RaptorQ shootout CSV for wh3_vs_raptorq.png")
+    ap.add_argument("--large-k-csv", default=None, help="Optional large-K L3 paired CSV for wh3_large_k_l3.png")
     ap.add_argument("--out-dir", default="docs/charts", help="Output PNG directory")
     ap.add_argument("--primary-isa", default="AVX512_GFNI", help="Primary ISA for Charts 1-3")
     ap.add_argument("--loss", type=int, default=50, help="Primary loss percentage")
@@ -790,10 +1002,11 @@ def main() -> int:
     isa_idx = index_rows(isa_rows)
 
     rq_idx = load_raptorq_csv(args.raptorq_csv) if args.raptorq_csv else None
+    lk_idx = load_large_k_csv(args.large_k_csv) if args.large_k_csv else None
 
     # Validate ALL requested charts before writing any PNG to disk
     present_isas = validate_inputs(
-        main_idx, isa_idx, rq_idx, primary_isa, args.loss, args.isa_k, args.require_isa
+        main_idx, isa_idx, rq_idx, lk_idx, primary_isa, args.loss, args.isa_k, args.require_isa
     )
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -816,6 +1029,11 @@ def main() -> int:
         print(f"Wrote: {c4}")
     else:
         print(f"Skipped {c4}: only 1 ISA present in input CSV")
+
+    if lk_idx is not None:
+        c5 = os.path.join(args.out_dir, "wh3_large_k_l3.png")
+        plot_chart5_large_k_l3(lk_idx, args.loss, c5)
+        print(f"Wrote: {c5}")
     return 0
 
 
