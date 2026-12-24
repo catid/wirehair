@@ -4,7 +4,7 @@ Complete end-to-end throughput (`GB/s` = `10^9 B/s`), per-message latency (`µs`
 
 ## Metrics and methodology
 
-All x86-64 tables below are generated verbatim from pinned single-core and multi-core CSVs in [`results/`](results/) measured on an idle **AMD Ryzen Threadripper 9980X** (`Clang 20`, `PGO=OFF` by default). **Loss (`10%`, `50%`, `99%`)** means the percentage of original packets dropped in the simulation before supplying replacement repair packets, and **throughput (`GB/s`)** measures how fast the CPU processes the message (`K * S`) once the necessary packets are available. Wirehair V3 recorded zero hot-path heap allocations (`hot_alloc = 0`). Every decoded message was checked byte-for-byte. Timed encoding checked the final repair chunk against reference data, and standalone batch emission checked every emitted repair.
+All x86-64 tables below are calculated from the checked-in pinned single-core and multi-core CSVs in [`results/`](results/), measured across dedicated baseline campaigns on an idle **AMD Ryzen Threadripper 9980X** (`Clang 20`, `PGO=OFF` by default). **Loss (`10%`, `50%`, `99%`)** means the percentage of original packets dropped in the simulation before supplying replacement repair packets, and **throughput (`GB/s`)** measures how fast the CPU processes the message (`K * S`) once the necessary packets are available. Wirehair V3 recorded zero hot-path heap allocations (`hot_alloc = 0`). Every decoded message was checked byte-for-byte. Timed encoding checked the final repair chunk against reference data, and standalone batch emission checked every emitted repair.
 
 - **Cold Encode (`GB/s` & elapsed time):** One-shot end-to-end sender throughput — fresh encoder creation, full symbolic/algebraic solve, and emitting all `max(1, floor(K * loss_pct / 100))` replacement packets. In the RFC 6330 shootout, `cberner/raptorq`'s internal static plan cache is explicitly bypassed so every codec runs genuinely cold.
 - **Warm Encode (`GB/s`):** The sender calls `wirehair_v3_encoder_init_with_plan` and emits replacement packets with `wirehair_v3_encoder_emit_range`. Plan compilation for a given profile, `K` and seed is outside the timed interval.
@@ -12,7 +12,7 @@ All x86-64 tables below are generated verbatim from pinned single-core and multi
 - **Full End-to-End Decode (`GB/s` & elapsed time):** Fresh decoder creation, ingesting `K` received packets across the simulated original-packet loss mask (plus any needed extra repair packets), solving, and reconstructing all `K * S` output bytes.
 - **Solve-Only `try_decode` (`GB/s`):** Algorithmic solve + reconstruction step after packets have already been staged zero-copy into `reserve_slot` / `commit_slot` buffers.
 - **Decoder RAM (`×` message size):** Estimated live decoder memory divided by `K * S` (`1.00×` = output message buffer alone; lower is better). In the shootout, Wirehair V3 counts output buffer plus exact decoder arena (`dr.arena_bytes`), `ursoid-tech/nanorq` counts the output buffer plus calculated decoder workspace, matrix storage, and schedule storage, and `cberner/raptorq` counts tracked peak heap allocations adjusted for unused packet buffers.
-- **Exact-`K` Recovery (`K+0 %`):** Percentage of deterministic recovery trials where recovery succeeds at the exact original packet count `K` (`0` extra packets = `0%` packet overhead). All `60` Wirehair V3 throughput tests in `wh3_vs_raptorq_9980x.csv` recovered without an extra packet, and a separate `1,080`-trial deterministic recovery sweep (`21` `(K, loss)` combinations at `S = 64 B`, reused across packet sizes) also succeeded at `K+0` every time (for reference, IETF RFC 6330 §5.8 specifies average RaptorQ decoder failure ceilings under uniform random ESI sampling of $`\le 1\%`$ at exact $`K'`$, $`\le 0.01\%`$ at $`K' + 1`$, and $`\le 0.0001\%`$ at $`K' + 2`$, while `nanorq` and `cberner/raptorq` each missed `3 / 1,065 = 0.28%` deterministic recovery trials at `K+0` and `0 / 1,065` at `K+1`).
+- **Exact-`K` Recovery (`K+0 %`):** Share of deterministic trials recovering at exact packet count `K` (`0` extra packets). In `wh3_vs_raptorq_9980x.csv`, all `60` Wirehair V3 throughput rows and all `1,080` deduplicated `(K, loss)` deterministic recovery trials succeeded at `K+0` (`100.00%`). For comparison, `nanorq` and `cberner/raptorq` each missed `3 / 1,065 = 0.28%` deterministic trials at `K+0` (`0 / 1,065` at `K+1`), consistent with IETF RFC 6330 §5.8's average RaptorQ failure ceilings ($`\le 1\%`$ at $`K'`$, $`\le 0.01\%`$ at $`K'+1`$, $`\le 0.0001\%`$ at $`K'+2`$).
 
 ---
 
@@ -49,7 +49,7 @@ RFC 6330 §3.3.2 encodes symbol size `T` in `16` bits (`T <= 65,535`), so `65,47
 | `16,384` | `1.07 GB` | **2.96 / 2.83 GB/s** | `362.49 ms` / `379.16 ms` | 1.15 / 1.13 GB/s | 0.75 / 0.80 GB/s | **2.57× / 2.50×** | **3.97× / 3.54×** | **1.00×** / 2.04× / 3.03× |
 | `56,403` | `3.69 GB` | **2.21 / 2.37 GB/s** | `1.67 s` / `1.56 s` | 0.99 / 0.97 GB/s | 0.66 / 0.72 GB/s | **2.23× / 2.46×** | **3.37× / 3.30×** | **1.00×** / 2.03× / 3.02× |
 
-*At exact `S = 65,536 B` (`64 KiB`, unsupported by `cberner/raptorq`'s `u16` symbol limit), Wirehair V3 runs **2.05–5.68 GB/s** cold encode (`1.18×–2.49×` vs. `nanorq`) and **1.16–6.04 GB/s** full decode (`1.20×–2.65×` vs. `nanorq`) across `K = 64–56,403` at `50%` loss, and scales to `K = 262,144` (`17.18 GB` single block) at **1.32 / 0.74 GB/s** with **`1.00×`** (`1.002×`) live decoder RAM. Across the entire `wh3_vs_raptorq_9980x.csv` matrix (`10%`, `50%`, and `99%` loss across `S in {1,408, 65,472, 65,536}`), Wirehair V3 won every shared encode comparison and every shared decode comparison except `S = 1,408 B, K = 64, 50%` loss (`3.08 GB/s` V3 vs. `3.18 GB/s` `nanorq`). All `60` Wirehair V3 throughput tests recovered without an extra packet (`hot_alloc = 0`), and the separate `1,080`-trial deterministic recovery sweep succeeded at `K+0` (`100.00%`) every time.*
+*At exact `S = 65,536 B` (`64 KiB`, above `cberner/raptorq`'s `u16` symbol limit), Wirehair V3 sustains **2.05–5.68 GB/s** cold encode (`1.18×–2.49×` vs. `nanorq`) and **1.16–6.04 GB/s** full decode (`1.20×–2.65×` vs. `nanorq`) across `K = 64–56,403` at `50%` loss, reaching `K = 262,144` (`17.18 GB` block) at **1.32 / 0.74 GB/s** with **`1.002×`** live decoder RAM. Across the full `wh3_vs_raptorq_9980x.csv` matrix (`10%`, `50%`, `99%` loss; `S in {1,408, 65,472, 65,536}`), Wirehair V3 wins every shared encode cell and every shared decode cell except `S = 1,408 B, K = 64, 50%` loss (`3.08` vs. `3.18 GB/s` `nanorq`).*
 
 ### 1.3 Opt-In Profile-Guided Optimization (`WH_PGO_MODE=USE`, `S = 1,408 B`, `50%` Loss)
 
@@ -97,7 +97,7 @@ Measured with `wh3_bench` on the pinned **AMD Ryzen Threadripper 9980X** ([`resu
 
 ### 2.3 Large-`K` In-L3 Backward-Unpeel & Monotonic Multi-Strip Slab (`S = 4 KiB`–`64 KiB`, `50%` Loss)
 
-At large block counts (`K = 16,384`–`262,144`) with multi-kilobyte chunks (`S > 2,048 B`), random `4 KiB` STLB page walks across scattered input packets historically dominated Pass-2 payload reconstruction. Wirehair V3 gathers `G in {2, 4, 8}` `64`-byte strips monotonically into an L3-resident slab once, solves Pass 1, reconstructs $`b = L \cdot y`$ **backward in-place inside L3** (zero second DRAM gather), runs the binary pencil + forward repeel in L3, and scatters all `G` solved strips while destination pages remain L1-DTLB hot ([`results/wh3_large_k_l3_9980x.csv`](results/wh3_large_k_l3_9980x.csv)):
+At large block counts (`K >= 4,096`) with wide chunks (`S > 2,048 B`, `K * S >= 8 MiB`), random `4 KiB` page walks across scattered input packets historically dominated Pass-2 reconstruction. Wirehair V3 tiles `G in [2, 16]` full `64`-byte strips (`G in {2, 4, 8}` across `K = 16,384–262,144`, up to `16` at `K = 4,096`) monotonically into an L3-resident slab once, runs Pass 1, reconstructs $`b = L \cdot y`$ **backward in-place inside L3**, solves the binary pencil + forward repeel in L3, and scatters all `G` solved strips while destination pages remain L1-DTLB hot. Selected paired configurations (`11` of `24` before/after pairs in [`results/wh3_large_k_l3_9980x.csv`](results/wh3_large_k_l3_9980x.csv)):
 
 ![Wirehair V3 Large-K In-L3 Backward-Unpeel and Monotonic Slab Speedup](docs/charts/wh3_large_k_l3.png)
 
@@ -115,7 +115,7 @@ At large block counts (`K = 16,384`–`262,144`) with multi-kilobyte chunks (`S 
 | `16 KiB` | `16,384` | `268.44 MB` | `8T` (1 CCD) | 5.15 → **8.21 GB/s** (**1.59×**) | 7.19 → **14.98 GB/s** (**2.08×**) | **12.68 GB/s** (`0.99×`) | `1.041×` |
 | `16 KiB` | `65,536` | `1.07 GB` | `8T` (1 CCD) | 4.54 → **4.57 GB/s** (**1.01×**) | 6.08 → **6.12 GB/s** (**1.01×**) | **13.40 GB/s** (`1.22×`) | `1.039×` |
 
-*At `S <= 2,048 B` (`S = 1,408 B` UDP MTU), both `1T` and `8T` add **`+0 B`** to decoder arena requirements (`1.086×–1.095×` live decoder RAM across `K = 16,384–262,144`), while `8T` at `S >= 4 KiB` reuses the worker strip-scratch region (`+0 B` at `K >= 65,536` and `S = 64 KiB`).*
+*Full `24`-pair matrix notes ([`results/wh3_large_k_l3_9980x.csv`](results/wh3_large_k_l3_9980x.csv)): `1T` full decode and `try_decode` improve across all `8 / 8` measured `(K, S)` cells (`1.48×–2.57×`). On `8T` (`16` single-CCD and cross-CCD pairs), decode improves or holds neutral on `4–16 KiB` single-CCD (`1.01×–2.08×`), while `K = 16,384, 64 KiB` single-CCD decode (`7.07 → 6.63 GB/s`, `-6.1%`), `K = 16,384, 16 KiB` cross-CCD decode (`7.68 → 7.43 GB/s`, `-3.3%`), and `8T` batch repair emit (`-24.0%` to `+22.3%`, e.g., `17.15 → 13.03 GB/s` at `1`-CCD `K = 65,536, 4 KiB` and `24.33 → 21.12 GB/s` at cross-CCD `K = 65,536, 64 KiB`) reflect shared-L3 bandwidth contention. At `S <= 2,048 B`, the multi-strip L3 slab is disabled (`+0 B` incremental slab workspace): total live decoder RAM at `S = 1,408 B` (`K = 16,384–262,144` in `wh3_final_release_9980x.csv`) is **`1.086×–1.095×` on `1T`** (Table 2.1 / §4) and **`1.448×–1.452×` on `8T`** (Table 3, per-worker strip scratch).*
 
 ---
 
@@ -171,7 +171,7 @@ Full end-to-end single-core decode throughput across `10%`, `50%`, and `99%` sim
 | Bulk (`65,536 B`) | `4,096` | 3.89 GB/s | 3.51 GB/s | **3.40 GB/s** | **87.5%** | `3,474.9 KiB` | **1.013×** (`+1.3%`) |
 | Bulk (`65,536 B`) | `16,384` | 3.55 GB/s | 3.28 GB/s | **3.03 GB/s** | **85.4%** | `12,131.8 KiB` | **1.012×** (`+1.2%`) |
 
-*At `S = 1,408 B`, `99%`-loss full decode retains **86.1%–96.6%** of `10%`-loss throughput across all `K = 64–262,144` (`75.5%–87.5%` at bulk `S = 65,536 B`), while `1T` zero-copy decoder arena overhead stays at **8.6%–9.5%** for all `K >= 4,096` at `1,408 B` and **1.2%–3.7%** for `K = 1,024–16,384` at `65,536 B`.*
+*Across the measured operating points above, `99%`-loss full decode retains **86.1%–96.6%** of `10%`-loss throughput at `S = 1,408 B` (`K = 64–262,144`) and **75.5%–87.5%** at `S = 65,536 B` (`K = 64–16,384`), while `1T` zero-copy decoder arena overhead stays at **8.6%–9.5%** across measured `K >= 4,096` (`1,408 B`) and **1.2%–3.7%** across measured `K = 1,024–16,384` (`65,536 B`).*
 
 ---
 
@@ -211,31 +211,26 @@ All ten isolated runtime backends (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2
 
 AArch64 has three separately compiled kernels. Baseline `NEON` uses byte products and table lookups. `NEON_PMULL` adds 64-bit carry-less multiplication. Only `NEON_SHA3` uses three-input XOR (`EOR3`), and it requires both PMULL and SHA3. An unavailable explicit selection returns `WirehairV3_UnsupportedIsa`. Linux Neoverse-V2 rows below were measured bare-metal on `NEON_SHA3` (`GCC 13.3`, `64 KiB` Linux pages, `50%` loss, `PGO=OFF`, `hot_alloc = 0`); Apple M5 Max rows are preserved reference measurements (`PGO=OFF`).
 
-| Platform | Packet Size `S` | `K` | Message | Threads | Metric (`50%` Loss) | Throughput | Approx. Time |
-| :--- | :---: | ---: | ---: | :---: | :--- | :---: | :---: |
-| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `1T` | Warm encode (`NEON_SHA3`) | **2.17 GB/s** | `~664 µs` |
-| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `8T` | Warm encode (`NEON_SHA3`) | **12.72 GB/s** | `~113 µs` |
-| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `24T` | Warm encode (`NEON_SHA3`) | **12.48 GB/s** | `~115 µs` |
-| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `4,096` | `5.77 MB` | `24T` | Warm encode (`NEON_SHA3`) | **30.13 GB/s** | `~191 µs` |
-| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `4,096` | `268.44 MB` | `1T` | Solve-only decode (`try_decode`) | **1.40 GB/s** | `~192 ms` |
-| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `16,384` | `1.07 GB` | `1T` | Solve-only decode (`try_decode`) | **1.14 GB/s** | `~939 ms` |
-| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `1,024` | `67.11 MB` | `24T` | Warm encode / solve-only decode | **28.59 / 33.47 GB/s** | `~2.35 ms` / `~2.00 ms` |
-| **Apple Silicon (M5 Max)** | `1,408 B` | `1,024` | `1.44 MB` | `1T` | Warm encode | **3.94 GB/s** | `~366 µs` |
-| **Apple Silicon (M5 Max)** | `1,408 B` | `1,024` | `1.44 MB` | `8T` | Warm encode | **16.06 GB/s** | `~89.8 µs` |
-| **Apple Silicon (M5 Max)** | `65,536 B` | `4,096` | `268.44 MB` | `1T` | Solve-only decode (`try_decode`) | **3.04 GB/s** | `~88.3 ms` |
-| **Apple Silicon (M5 Max)** | `65,536 B` | `16,384` | `1.07 GB` | `1T` | Solve-only decode (`try_decode`) | **3.08 GB/s** | `~349 ms` |
+| Platform | `S` | `K` | Message | Threads | Warm Enc / `try_decode` | Cold Enc / Full Dec | Approx. Warm/Solve Time |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `1T` | **2.17 GB/s** (warm enc) | 1.64 / 1.61 GB/s | `~664 µs` |
+| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `8T` | **12.72 GB/s** (warm enc) | 5.30 / 3.66 GB/s | `~113 µs` |
+| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `1,024` | `1.44 MB` | `24T` | **12.48 GB/s** (warm enc) | 5.18 / 3.64 GB/s | `~115 µs` |
+| **Linux ARM64 (Neoverse-V2)** | `1,408 B` | `4,096` | `5.77 MB` | `24T` | **30.13 GB/s** (warm enc) | 6.95 / 3.69 GB/s | `~191 µs` |
+| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `4,096` | `268.44 MB` | `1T` | **1.40 GB/s** (`try_decode`) | 1.16 / 1.27 GB/s | `~192 ms` |
+| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `16,384` | `1.07 GB` | `1T` | **1.14 GB/s** (`try_decode`) | 0.82 / 1.05 GB/s | `~939 ms` |
+| **Linux ARM64 (Neoverse-V2)** | `65,536 B` | `1,024` | `67.11 MB` | `24T` | **28.59 / 33.47 GB/s** | **26.91 / 9.58 GB/s** | `~2.35 ms` / `~2.00 ms` |
+| **Apple Silicon (M5 Max)** | `1,408 B` | `1,024` | `1.44 MB` | `1T` | **3.94 GB/s** (warm enc) | — | `~366 µs` |
+| **Apple Silicon (M5 Max)** | `1,408 B` | `1,024` | `1.44 MB` | `8T` | **16.06 GB/s** (warm enc) | — | `~89.8 µs` |
+| **Apple Silicon (M5 Max)** | `65,536 B` | `4,096` | `268.44 MB` | `1T` | **3.04 GB/s** (`try_decode`) | — | `~88.3 ms` |
+| **Apple Silicon (M5 Max)** | `65,536 B` | `16,384` | `1.07 GB` | `1T` | **3.08 GB/s** (`try_decode`) | — | `~349 ms` |
 
-*`Approx. Time` is computed from the unrounded throughput measurements (`(K * S) / throughput`, `1 GB/s = 10^9 B/s`; e.g., `1.07374 GB / 1.144 GB/s = ~939 ms` on Neoverse-V2 `1T, K = 16,384`). On Neoverse-V2 (`NEON_SHA3`), the corresponding one-shot `Cold encode / Full decode` rates are `1.641 / 1.610 GB/s` (`1T, K = 1,024, 1,408 B`, with `6.27 GB/s` batch repair emit — `+12.7%` over baseline `NEON` `5.57 GB/s` and `10.7×` over portable `Scalar` `0.15 GB/s` cold encode), `5.298 / 3.656 GB/s` (`8T, K = 1,024, 1,408 B`), `5.178 / 3.635 GB/s` (`24T, K = 1,024, 1,408 B`, `128.82 GB/s` batch repair emit at `K = 4,096`), `6.952 / 3.690 GB/s` (`24T, K = 4,096, 1,408 B`), `1.161 / 1.269 GB/s` (`1T, K = 4,096, 65,536 B`), `0.815 / 1.054 GB/s` (`1T, K = 16,384, 65,536 B`), and **`26.913 / 9.579 GB/s`** (`~2.49 ms` / `~7.01 ms` at `24T, K = 1,024, 65,536 B`, `115.47 GB/s` batch repair emit). Apple M5 Max figures are archived reference runs at `e3a415a`.*
-
+*`Approx. Warm/Solve Time` equals `(K * S) / throughput` (`1 GB/s = 10^9 B/s`). ARM64 rows are standalone platform runs not stored in the x86-64 `results/*.csv` files (Apple M5 Max rows are archived reference runs at `e3a415a`).*
 ---
 
-## 7. Transactional Surplus Prevalidation (`checks_only`)
+## 7. Transactional Surplus Prevalidation Overhead
 
-When all `K` original packets arrive directly, the decoder completes immediately without a matrix solve. When recovery requires a solve and batched socket drains (such as `recvmmsg()`) stage `1..B` surplus packets beyond `K` (`q_chk > 0` binary consistency rows or overdetermined heavy-pencil rows), Wirehair V3 runs a read-only **`checks_only` prevalidation pass** across every `64`-byte strip and unpadded tail lane before modifying staged or output data:
-
-- **Zero memory bloat:** Adds **`+0 B`** to compiled plan layouts and decoder arena requirements, keeping maximum worker stack frames well within the `12,288 B` ceiling, while leaving the exact-`K` square-bijection fastpath unchanged.
-- **Skips redundant payload reconstruction during prevalidation:** Evaluates binary (`Q_bot Y_res == 0`) and heavy-pencil (`Delta_r == 0`) consistency checks in the scalar, x86-64, and ARM64 kernels without reconstructing payload strips twice.
-- **Atomic fault rejection:** If any surplus check fails, `wirehair_v3_decoder_try_decode()` returns `WirehairV3_CorruptPayload` and latches that status until reinitialization. Staged payloads and output remain intact (exercised on x86-64 ISAs by `Wh3SurplusPrevalidateTest`, including unpadded tails, `Pc32`, and multi-thread cases).
+When batched socket receives stage surplus packets beyond `K`, `wirehair_v3_decoder_try_decode()` runs a read-only `checks_only` prevalidation pass before modifying staged or output memory, adding **`+0 B`** to plan or decoder arena sizes and zero overhead on the exact-`K` fastpath (returning latched `WirehairV3_CorruptPayload` on inconsistent surplus equations; see [Ch. 4 §4.3](docs/math/04-unpadded-tail-and-parallel.md) for the mechanism).
 
 ---
 
@@ -244,7 +239,7 @@ When all `K` original packets arrive directly, the decoder completes immediately
 ```bash
 set -e
 
-# 1. Build Release binaries (with compile_commands.json for audit_isa.py) and run unit + ISA + source gates
+# 1. Build Release binaries (with compile_commands.json) and run unit, ISA, and source gates
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DWIREHAIR_BUILD_BENCHMARKS=ON
@@ -254,7 +249,7 @@ python3 -B scripts/verify_perf_gates.py --check-source .
 python3 -B scripts/audit_isa.py --build-dir build
 
 # 2. Measure the full 96-row V3 release grid, 48-row ISA sweep, and pinned 1T RaptorQ shootout
-#    into a separate output directory so results/wh3_final_release_9980x.csv stays intact as the baseline
+#    into a separate directory so results/wh3_final_release_9980x.csv remains intact
 out="$PWD/build/benchmark-results"
 mkdir -p "$out"
 
@@ -288,7 +283,7 @@ python3 -B scripts/verify_perf_gates.py \
   --baseline-csv results/wh3_final_release_9980x.csv \
   "$out/release.csv"
 
-# 4. Regenerate all five 200-DPI PNG charts from the newly measured CSVs
+# 4. Regenerate the 200-DPI PNG charts (4 charts from new CSVs + archived L3 A/B comparison CSV)
 python3 -B -W error::UserWarning scripts/plot_wh3_benchmarks.py \
   --csv "$out/release.csv" \
   --isa-csv "$out/isa.csv" \
