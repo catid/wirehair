@@ -35,6 +35,49 @@ where $`\mathrm{supp}(i)`$ is drawn deterministically from a domain-separated $`
 2. **Sparse binary LDPC rows $`H_{\mathrm{LDPC}} \in \mathbb{F}_2^{S_{\mathrm{LDPC}} \times N}`$:** Pure-XOR constraints (mean column weight $`6.5\text{–}9.5`$ for $`K \le 63`$, $`5.5`$ for $`64 \le K \le 128`$, $`4.5`$ for $`129 \le K \le 256`$, and $`2.25\text{–}2.50`$ for $`K \ge 257`$) that keep binary peeling nullity within $`h`$ with high probability.
 3. **Heavy matrix-pencil rows $`(A_{\mathrm{heavy}} \oplus \theta B_{\mathrm{heavy}}) \in \mathbb{F}_{2^{64}}^{h \times N}`$:** Only $`h \in \{32, 48\}`$ rows involve $`\theta`$, and every entry has the binary linear form $`a_{r, j} \oplus \theta b_{r, j}`$ ($`a_{r, j}, b_{r, j} \in \mathbb{F}_2`$) with $`\theta = X \bmod (X^{64} + X^4 + X^3 + X + 1)`$ (`0x1B`).
 
+### Sketch of the Matrix Structure (Before vs. After Peeling & Inactivation)
+
+```text
+1. Original System Matrix — (M_rx + S_LDPC + h) rows × N columns  (N = K + S_LDPC + h)
+   Columns partitioned into: [ Active Columns: a = N - p ]  [ Permanent Hubs: p ]
+
+                        <--------- a = N - p ---------> <-- p -->
+                       +-------------------------------+---------+   +-------+   +------+
+  Packet rows G_rx     | Sparse exact-weight binary    | Hub     |   |  D_0  |   | Y_rx |
+  (M_rx >= K rows)     | w = 6 (K<=1024), w = 5 (else) | taps    |   |  ...  |   | (or  |
+                       | 0/1 pure XOR over GF(2)       | (0..4)  |   |       |   |  M)  |
+                       +-------------------------------+---------+   |       |   +------+
+  Precode H_LDPC       | Sparse pure-XOR check rows    | Hub     | x |  D_j  | = |  0   |
+  (S_LDPC rows)        | 0/1 over GF(2) (mean col wt   | taps    |   |       |   |      |
+                       | 2.25..9.5 depending on K)     |         |   |  ...  |   +------+
+                       +===============================+=========+   |       |   |      |
+  Heavy Matrix Pencil  | Dense h rows (h = 32 or 48): a_rj + θ*b_rj | D_N-1 |   |  0   |
+  A_heavy + θ*B_heavy  | factored via 3m <= 261 buckets (GF(2^64))  +-------+   +------+
+                       +-------------------------------+---------+
+
+2. Permuted Block Form (After Sparse Peeling + DSU Inactivation)
+   Columns reordered as: [ Peeled Pivots: P_0 (~98% of N) ] [ Inactive Set U: u = p + u_dsu ]
+
+                        <------ P_0 (~98% of N) ------> <-- u -->
+                       +-------------------------------+---------+   +-------+   +-------+
+  Peeled rows (P_0)    | \                             |         |   |       |   |       |
+  (Unit lower-tri      | | \   L_PP  (unit lower-tri,  |  F_PU   |   |  D_P  |   | Y_piv |
+   pure binary!)       | |   \   pure XOR over GF(2))  | (sparse)|   |       |   |       |
+                       | |     \                       |         |   +-------+   +-------+
+                       +-------------------------------+---------+ x |       | = |       |
+  Residual binary      |         0  (eliminated        |  H_res  |   |  D_U  |   | Y_res |
+  q = M_rx+S_LDPC-P_0  |             by L_PP)          | (q x u) |   |       |   |       |
+                       +===============================+=========+   +-------+   +-------+
+  Heavy pencil (h)     | 0 (eliminated via O(N) reverse| A_f+θB_f|               | rhs_h |
+  (h = 32 or 48 rows)  |    heavy-tag sweep over L_PP) | (h x f) |               |       |
+                       +-------------------------------+---------+               +-------+
+
+  Solve Pipeline:
+   [1] Binary RREF (SWAR / M4RI) on H_res splits D_U -> r pivots (D_piv) + f = u-r <= h free vars (D_free).
+   [2] Cyclic Krylov over GF(2^64) solves the tiny h x f pencil (A_f + θ*B_f)*D_free = rhs_h (mean 2.00 muls!).
+   [3] Pure-XOR back-substitution plugs D_free -> D_piv -> D_U, then replays L_PP forward in L3 cache -> D_P.
+```
+
 ---
 
 ## 2. Three-Bucket Heavy Scatter: $`O(N)`$ Instead of $`O(h N)`$
