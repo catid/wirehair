@@ -30,10 +30,6 @@ At `50%` packet loss with `1,408 B` UDP payloads on a single core (`AMD Ryzen Th
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
-For large-block storage and object fan-in (`K = 16,384`–`262,144` across `4 KiB`–`64 KiB` chunks, `67 MB`–`4.3 GB` blocks), In-L3 backward-unpeel and monotonic multi-strip slab tiling eliminate random `4 KiB` page-walk bottlenecks — delivering **`1.48×–2.29×` faster `1T` full end-to-end decode** (`1.53×–2.57×` faster `try_decode` solve, up to **`3.25 GB/s`** full / **`3.95 GB/s`** solve on `1` core and **`8.21 GB/s`** full / **`14.98 GB/s`** [`2.08×`] solve on an `8`-core CCD) within **`1.01×–1.07×`** live decoder RAM:
-
-![Wirehair Large-K In-L3 Backward-Unpeel and Monotonic Slab Speedup](docs/charts/wh3_large_k_l3.png)
-
 Full methodology, multi-core scaling (`20.1 GB/s` `8T` full decode, `26.6 GB/s` `8T` cold encode), ARM64 (`Apple M5 Max` and `Neoverse-V2`) tables, and recovery statistics live in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ## Where Wirehair Fits
