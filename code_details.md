@@ -218,48 +218,75 @@ flowchart TD
 
 Both encoder preparation (`G_sys`, IDs `0..K-1`) and decoder recovery (`G_rx`, `M_rx ≥ K` committed IDs) invoke `compile_pc_system` (`codec/v3/wh3_pencil_solver.cpp`). All graph work is **100% payload-independent**.
 
-### 4.0 Sketch of the Matrix Structure (Before vs. After Peeling & Inactivation)
+### 4.0 Sketch of the Matrix Structure (Sizes, Layout & Density)
+
+> **Density legend:** `·` ultra-sparse (`0.007%–0.1%`, 2–5 ones/row) · `:` sparse (`0.5%–5%`) · `▓` dense binary (`~50%` over `GF(2)`) · `█` dense pencil (`~50%` over `GF(2) + θ·GF(2)`)
 
 ```text
-1. Original System Matrix — (M_rx + S_LDPC + h) rows × N columns  (N = K + S_LDPC + h)
-   Columns partitioned into: [ Active Columns: a = N - p ]  [ Permanent Hubs: p ]
+1. ORIGINAL SYSTEM MATRIX  —  (M_rx + S_LDPC + h) rows  ×  N columns    (N = K + S_LDPC + h)
+   Columns:  a = N - p active columns (~95%–99.6% of N)   |   p permanent hubs (~0.4%–5% of N)
 
-                        <--------- a = N - p ---------> <-- p -->
-                       +-------------------------------+---------+   +-------+   +------+
-  Packet rows G_rx     | Sparse exact-weight binary    | Hub     |   |  D_0  |   | Y_rx |
-  (M_rx >= K rows)     | w = 6 (K<=1024), w = 5 (else) | taps    |   |  ...  |   | (or  |
-                       | 0/1 pure XOR over GF(2)       | (0..4)  |   |       |   |  M)  |
-                       +-------------------------------+---------+   |       |   +------+
-  Precode H_LDPC       | Sparse pure-XOR check rows    | Hub     | x |  D_j  | = |  0   |
-  (S_LDPC rows)        | 0/1 over GF(2) (mean col wt   | taps    |   |       |   |      |
-                       | 2.25..9.5 depending on K)     |         |   |  ...  |   +------+
-                       +===============================+=========+   |       |   |      |
-  Heavy Matrix Pencil  | Dense h rows (h = 32 or 48): a_rj + θ*b_rj | D_N-1 |   |  0   |
-  A_heavy + θ*B_heavy  | factored via 3m <= 261 buckets (GF(2^64))  +-------+   +------+
-                       +-------------------------------+---------+
+                            <----------- a = N - p -----------> <-- p -->
+                            (95%..99.6% of columns)            (0.4%..5%)
+                          +------------------------------------+---------+   +-------+   +------+
+  G_rx  (M_rx >= K rows)  |  ·    ·         ·                  |  :   :  |   |  D_0  |   | Y_rx |
+  ~90% of all rows        |     ·      ·             ·         | :  :    |   |  ...  |   | (or  |
+  Exact w=5 or 6 ones/row |  ·             ·    ·              |   :   : |   |       |   |  M)  |
+  (pure 0/1 over GF(2))   |        ·    ·         ·            | :   :   |   |       |   |      |
+                          +------------------------------------+---------+   |       |   +------+
+  H_LDPC  (S_LDPC rows)   |  :   ·    :       ·    :      ·    |  : :  : | x |  D_j  | = |  0   |
+  ~9% of all rows         |    ·   :     :  ·    :    ·  :     | :   : : |   |  ...  |   |      |
+  (pure 0/1 over GF(2))   +====================================+=========+   |       |   +------+
+  A_heavy + θ*B_heavy     |██████████████████████████████████████████████|   | D_N-1 |   |  0   |
+  h = 32 or 48 rows ONLY  +------------------------------------+---------+   +-------+   +------+
+  (1.06% @ K=4K, 0.07% @ K=64K)  Factored in RAM via 3m <= 261 buckets (3 XOR taps/col, <= 16.5 KiB!)
 
-2. Permuted Block Form (After Sparse Peeling + DSU Inactivation)
-   Columns reordered as: [ Peeled Pivots: P_0 (~98% of N) ] [ Inactive Set U: u = p + u_dsu ]
+2. PERMUTED BLOCK FORM (After Sparse Peeling + DSU Inactivation)
+   Columns:  P_0 peeled pivots (~95%–99% of N)            |   U inactive set u = p + u_dsu (~1%–5%)
 
-                        <------ P_0 (~98% of N) ------> <-- u -->
-                       +-------------------------------+---------+   +-------+   +-------+
-  Peeled rows (P_0)    | \                             |         |   |       |   |       |
-  (Unit lower-tri      | | \   L_PP  (unit lower-tri,  |  F_PU   |   |  D_P  |   | Y_piv |
-   pure binary!)       | |   \   pure XOR over GF(2))  | (sparse)|   |       |   |       |
-                       | |     \                       |         |   +-------+   +-------+
-                       +-------------------------------+---------+ x |       | = |       |
-  Residual binary      |         0  (eliminated        |  H_res  |   |  D_U  |   | Y_res |
-  q = M_rx+S_LDPC-P_0  |             by L_PP)          | (q x u) |   |       |   |       |
-                       +===============================+=========+   +-------+   +-------+
-  Heavy pencil (h)     | 0 (eliminated via O(N) reverse| A_f+θB_f|               | rhs_h |
-  (h = 32 or 48 rows)  |    heavy-tag sweep over L_PP) | (h x f) |               |       |
-                       +-------------------------------+---------+               +-------+
+                            <--------- P_0 (~95%..99%) --------> <-- u -->
+                          +------------------------------------+---------+   +-------+   +-------+
+  Peeled rows (P_0 rows)  | \                                  |  :    : |   |       |   |       |
+  L_PP: unit lower-tri    | ·\     (upper triangle = 0)        | :  :    |   |  D_P  |   | Y_piv |
+  (1..4 ones below diag,  |  · \                               |   :  :  |   | (P_0) |   |       |
+   0.004%..0.07% dense!)  | ·  · \  L_PP                       | :    :  |   |       |   |       |
+                          |   ·  · \        F_PU (sparse XOR)  |  : :    |   +-------+   +-------+
+                          +------------------------------------+---------+ x |       | = |       |
+  Residual binary         |                                    |▓▓▓▓▓▓▓▓▓|   |  D_U  |   |       |
+  H_res (q x u rows)      |         0  (eliminated by L_PP)    |▓▓ H_res |   |  (u)  |   | Y_res |
+  q = M_rx + S_LDPC - P_0 |                                    |▓▓▓▓▓▓▓▓▓|   |       |   |       |
+                          +====================================+=========+   +-------+   +-------+
+  Heavy pencil (h rows)   |  0  (eliminated via O(N) reverse   |  |██████|               | rhs_h |
+  h = 32 or 48 rows       |      heavy-tag sweep over L_PP)    |0 |A+θB  |               |  (h)  |
+                          +------------------------------------+--+------+               +-------+
+                                                                r   f<=h
+                                                              (piv)(free)
 
-  Solve Pipeline:
-   [1] Binary RREF (SWAR / M4RI) on H_res splits D_U -> r pivots (D_piv) + f = u-r <= h free vars (D_free).
-   [2] Cyclic Krylov over GF(2^64) solves the tiny h x f pencil (A_f + θ*B_f)*D_free = rhs_h (mean 2.00 muls!).
-   [3] Pure-XOR back-substitution plugs D_free -> D_piv -> D_U, then replays L_PP forward in L3 cache -> D_P.
+3. WHAT EACH SOLVER STAGE ACTUALLY TOUCHES
+   [A] Binary RREF (SWAR / 8-bit M4RI over GF(2)) on H_res (q × u):
+       Splits u inactive columns D_U into r dependent pivots (D_piv) + f = u - r <= h free columns (D_free).
+       Produces compact 8x8 bit-panels Q_top (r × q), Q_bot ((q-r) × q), and U_p (r × f).
+   [B] Cyclic Krylov over GF(2^64) on the tiny h × f pencil (A_f + θ*B_f) * D_free = rhs_h:
+       At K = 65,536 this dense GF(2^64) core is ONLY 48 × 48 = 0.000044% of the full matrix!
+       Solves in mean E[c] = 2.00 scalar GF(2^64) multiplies per 64 B strip.
+   [C] Pure-XOR Back-Substitution (0 field multiplies):
+       D_free -> D_piv = U_p*D_free + Q_top*Y_res -> D_U, then replay L_PP forward in L3 cache -> D_P.
 ```
+
+#### Exact Submatrix Dimensions, Sparsity/Density & In-Memory Layout (`K = 256`, `4,096`, `65,536`)
+
+| Submatrix | Symbolic Size (`rows × cols`) | `K = 256` (`N = 328`) | `K = 4,096` (`N = 4,536`) | `K = 65,536` (`N = 72,240`) | Nonzeros / Row & Density | Field & Physical Storage Layout |
+| :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| **Packet rows `G_rx`** | `M_rx × N` (`~90%` rows) | `256 × 328` | `4,096 × 4,536` | `65,536 × 72,240` | Exact `w = 6` (`K ≤ 1,024`) or `5` (`K ≥ 1,025`) → **`1.83%` → `0.11%` → `0.0069%`** | `GF(2)` — Flat CSR (`5–6` col IDs/row, `u16` / `u32`), zero dense matrix |
+| **Hub strip inside `G_rx`** | `M_rx × p` (`p = 48 / 224 / 256`) | `256 × 48` (`14.6%` cols) | `4,096 × 224` (`4.9%` cols) | `65,536 × 256` (`0.35%` cols) | `0–4` hub taps/row (avg `~2.1`) → **`~5.5%` → `~0.9%` → `~0.8%`** | `GF(2)` — Stored inline in same CSR row (`col ≥ N - p`) |
+| **Precode `H_LDPC`** | `S_LDPC × N` (`~9%` rows) | `40 × 328` | `392 × 4,536` | `6,656 × 72,240` | Mean col wt `4.5` (`K=256`) / `~2.35` (`K≥4K`) → `~25–37` ones/row (**`11.3%` → `0.60%` → `0.035%`**) | `GF(2)` — Column-sampled CSR (pure XOR check rows) |
+| **Heavy `A_heavy ⊕ θ·B_heavy`** | `h × N` (`h = 32 / 48`) | `32 × 328` (`9.8%` rows) | `48 × 4,536` (`1.06%` rows) | `48 × 72,240` (`0.066%` rows) | **`~50%` dense** in both `A` and `B` (**never** materialized as `h × N`!) | `GF(2⁶⁴)` — Factored as `3m` buckets (`87 / 141 / 261` rows, `3` XOR taps/col, `≤ 16.5 KiB` L1D) + `2h × 3m` `8×8` bit-panel |
+| **Peeled triangle `L_PP`** | `P₀ × P₀` (`~95%–99%` of `N`) | `~276 × 276` | `~4,295 × 4,295` | `~71,500 × 71,500` | `1` on diag + `1–4` below diag → **`~1.1%` → `~0.07%` → `~0.004%`** | `GF(2)` — Packed `piv4`/`piv5` sequential tape (`u16` / `16–17b` packed) |
+| **Inactive couplings `F_PU`** | `P₀ × u` (`u = p + u_dsu`) | `~276 × 52` | `~4,295 × 241` | `~71,500 × 740` | `~2–4` nonzeros/row → **`~5.8%` → `~1.0%` → `~0.35%`** | `GF(2)` — Stored in same `piv4`/`piv5` tape; propagated via sequential `F_slab` (`1..8` `u64` words) |
+| **Residual core `H_res`** | `q × u` (`q = M_rx+S_LDPC-P₀`) | `~20 × 52` (`0.96%` area) | `~193 × 241` (`0.23%` area) | `~692 × 740` (`0.010%` area) | **`~35%–50%` dense** after `L_PP` elimination | `GF(2)` — Dense bitset rows (`F64`/`F128`/`F192` SWAR or `8`-bit `M4RI` Gray-code RREF) → `8×8` `Q_top`/`Q_bot`/`U_p` panels |
+| **Reduced pencil `A_f ⊕ θ·B_f`** | `h × f` (`f = u - r ≤ h`) | **`32 × 32`** (`0.95%` area) | **`48 × 48`** (`0.011%` area) | **`48 × 48`** (`0.000044%` area!) | **`~50%` dense** binary pencil (`a_ij ⊕ θ·b_ij`) | `GF(2⁶⁴)` — Deflated `ker(B_f)` + cyclic Krylov companion chains (`8×8` `L_core`/`W_core` + `c ≈ 2` `GF(2⁶⁴)` inverses) |
+
+*(Typical `P₀`, `u`, and `q` values above are shown for exact-`K` `M_rx = K` recovery; `u` is bounded above by `default_ucap = 112 / 272 / 1,088` across the three sizes, and extra repair packets `M_rx > K` simply add rows to `q` while keeping `f ≤ h`.)*
 
 ### 4.1 Graph Generation, XOR-Index Peeling, DSU Inactivation & Binary RREF
 
