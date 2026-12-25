@@ -127,3 +127,8 @@ To reconstruct directly into caller memory without an arena output buffer, compu
 - **C99 (`<wirehair/wirehair_v3.h>`) & C++20 (`<wirehair/wirehair.hpp>`):** `26` exported C99 symbols under `WIREHAIR_3.0` (`64`-byte-aligned caller arenas, `NULL` options for defaults). The header-only C++20 wrapper (`-fno-exceptions -fno-rtti -fno-lto` clean) allocates its aligned arena once at `init()` and provides an RAII `ReservedSlot`.
 - **Runtime `SIMD` & Thread Pools:** `WirehairV3Isa_Auto` selects among `10` isolated backends (`AVX-512+GFNI` down to `Scalar`; full primitive table in [Ch. 4 §4.5](math/04-unpadded-tail-and-parallel.md#45-per-tu-isa-kernel-isolation)), returning `WirehairV3_UnsupportedIsa` on unavailable explicit overrides. `options.exec` binds up to `63` synchronous workers (`< 12 KiB` worker stack frames, `< 2 KiB` dispatch frame).
 - **Mobile, Embedded & WebAssembly:** Build for iOS/macOS via SwiftPM (`Package.swift`) or `scripts/build_ios_xcframework.sh`, Android (`16 KiB` ELF page alignment) via `scripts/build_android.sh`, Raspberry Pi (`armhf`/`aarch64`) via CMake, and WebAssembly (`SIMD128` + `Scalar` fallback) via `scripts/build_wasm.sh` and [`bindings/wasm/`](../bindings/wasm/).
+
+### Low-memory bulk encoding
+
+For large blocks (`K >= 4,096`, `S >= 16 KiB`), setting `WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT` in `WirehairV3EncoderOptions::isa_override` solves `G`-strip L3 waves on demand directly from the caller-retained message buffer instead of storing the full intermediate table, reducing encoder workspace from ~1.2 GiB to ~3.9 MiB at `K = 16,384, S = 64 KiB` (`1T`) while emitting bit-identical wire packets.
+
