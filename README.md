@@ -32,7 +32,7 @@ In the pinned single-core 3-codec shootout on an **AMD Ryzen Threadripper 9980X*
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
-See [BENCHMARKS.md](BENCHMARKS.md) for full methodology, multi-core scaling, and ARM64 results.
+See [BENCHMARKS.md](BENCHMARKS.md) for RaptorQ comparisons, single- and multi-thread throughput (`K = 64–262,144`), loss-rate stability, memory overhead, x86 SIMD scaling, and ARM64 (Neoverse-V2 and Apple M5 Max) benchmarks.
 
 ## Where Wirehair Fits
 
