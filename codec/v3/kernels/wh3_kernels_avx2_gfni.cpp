@@ -2316,9 +2316,257 @@ bool avx2_gfni_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
 
 #include "wh3_pivot_four.hpp"
 
+template <typename ColIdx, typename Inputs>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+bool avx2_gfni_solve_strip_64_schur_y_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
+                                   Inputs input_ptrs, size_t off, size_t strip_len,
+                                   uint8_t* d_stripe, uint8_t* w_buf,
+                                   uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if (strip_len > 64u || (strip_len & 7u) != 0u) {
+        return false;
+    }
+    const uint32_t p0 = plan->p0, u = plan->u, q = plan->q, h = plan->h, h2_blk = plan->h2_blk;
+    const bool reidx = (plan->reindexed_d_stripe != 0u);
+    const __m256i vz = _mm256_setzero_si256();
+    const __m256i v1b = _mm256_set1_epi64x(0x1B);
+
+    uint8_t* const d_piv_base = d_stripe + static_cast<size_t>(p0) * 64u;
+    const bool schur_y = reidx && (strip_len == 64u) &&
+                         (plan->group_four == 0u) && (plan->checks_only == 0u) &&
+                         (plan->out_proj == nullptr) &&
+                         ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u);
+    uint8_t* const y_stripe = schur_y ? w_buf : nullptr;
+    const bool direct_w = reidx && (schur_y || w_buf == d_piv_base || (plan->rank_r & 7u) == 0u);
+    uint8_t* const w_dst = direct_w ? d_piv_base : w_buf;
+    const bool w_overlaps_x = direct_w && ((plan->rank_r & 7u) != 0u);
+
+    const bool use_composed_rhs =
+        (plan->composed_Z_panels != nullptr && plan->q_chk == 0u &&
+         (plan->r_blk == 0u || plan->composed_W_panels != nullptr));
+
+    if (use_composed_rhs) {
+        const uint32_t k_blk = (plan->pkt_count + 7u) / 8u;
+        const uint32_t k_pad = k_blk * 8u;
+        for (uint32_t r = 0u; r < plan->pkt_count; ++r) {
+            strip64_storeu(shared_stage + static_cast<size_t>(r) * 64u,
+                           load_rhs_64(input_ptrs, plan->pkt_count, r, off, strip_len));
+        }
+        if (plan->pkt_count < k_pad) {
+            std::memset(shared_stage + static_cast<size_t>(plan->pkt_count) * 64u, 0,
+                        static_cast<size_t>(k_pad - plan->pkt_count) * 64u);
+        }
+        avx2_gfni_priv_fwd_blocks(shared_stage, k_blk);
+        if (plan->r_blk > 0u) {
+            avx2_gfni_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false);
+        }
+        avx2_gfni_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false);
+        avx2_gfni_priv_inv_blocks(ab_buf, h2_blk);
+    } else {
+        if (!plan->group_four) {
+            const size_t m3_padded = static_cast<size_t>(plan->m3_blk) * 8u;
+            std::memset(shared_stage, 0, m3_padded * 64u);
+            if (schur_y) {
+                if (plan->n > p0) std::memset(y_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(plan->n - p0) * 64u);
+                if (plan->rank_r + plan->free_f < u && plan->n > p0) {
+                    std::memset(d_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(plan->n - p0) * 64u);
+                }
+                strip64_schur_pass1_pregathered(*plan, d_stripe, y_stripe, shared_stage);
+            } else {
+                if (reidx) {
+                    if (plan->n > p0) std::memset(d_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(plan->n - p0) * 64u);
+                } else {
+                    for (uint32_t i = 0u; i < u; ++i) strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, strip64_zero());
+                }
+                avx2_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, shared_stage);
+            }
+        }
+        avx2_gfni_priv_fwd_blocks(shared_stage, plan->m3_blk);
+        avx2_gfni_panel_matvec_impl(ab_buf, shared_stage, plan->R_panels, h2_blk, plan->m3_blk, false);
+
+        const uint8_t* const p1_stripe = schur_y ? y_stripe : d_stripe;
+        if (q > 0u) {
+            const size_t e_padded = static_cast<size_t>(plan->q_blk) * 8u;
+            const ColIdx* r5 = plan->res5_cols;
+            const ColIdx* r6 = plan->res6_cols;
+            for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+                const uint32_t row = static_cast<uint32_t>(plan->O[p0 + m_idx]);
+                Strip64 acc = load_rhs_64(input_ptrs, plan->pkt_count, row, off, strip_len);
+                if (r5 != nullptr && row < plan->pkt_count) {
+                    const Strip64 t01 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r5[0]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(r5[1]) * 64u));
+                    const Strip64 t23 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r5[2]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(r5[3]) * 64u));
+                    acc = strip64_xor(strip64_xor(t01, t23),
+                                      strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r5[4]) * 64u), acc));
+                    r5 += 5u;
+                } else if (r6 != nullptr && row < plan->pkt_count) {
+                    const Strip64 t01 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r6[0]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(r6[1]) * 64u));
+                    const Strip64 t23 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r6[2]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(r6[3]) * 64u));
+                    const Strip64 t45 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(r6[4]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(r6[5]) * 64u));
+                    acc = strip64_xor(strip64_xor(t01, t23), strip64_xor(t45, acc));
+                    r6 += 6u;
+                } else if (plan->max_supp_deg == 6u && row < plan->pkt_count) {
+                    const ColIdx* cs = plan->rx_supp + static_cast<size_t>(row) * 6u;
+                    const Strip64 t01 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(cs[0]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(cs[1]) * 64u));
+                    const Strip64 t23 = strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(cs[2]) * 64u),
+                                                    strip64_loadu(p1_stripe + static_cast<size_t>(cs[3]) * 64u));
+                    acc = strip64_xor(strip64_xor(t01, t23),
+                                      strip64_xor(strip64_loadu(p1_stripe + static_cast<size_t>(cs[4]) * 64u), acc));
+                    if (cs[5] != col_sentinel<ColIdx>()) {
+                        acc = strip64_xor(acc, strip64_loadu(p1_stripe + static_cast<size_t>(cs[5]) * 64u));
+                    }
+                } else {
+                    const ColIdx* rcols = nullptr;
+                    uint32_t rlen = 0u;
+                    avx2_get_plan_row(*plan, row, &rcols, &rlen);
+                    for (uint32_t t = 0u; t < rlen; ++t) {
+                        acc = strip64_xor(acc, strip64_loadu(p1_stripe + static_cast<size_t>(rcols[t]) * 64u));
+                    }
+                }
+                strip64_storeu(shared_stage + static_cast<size_t>(m_idx) * 64u, acc);
+            }
+            if (q < e_padded) std::memset(shared_stage + static_cast<size_t>(q) * 64u, 0, (e_padded - q) * 64u);
+            avx2_gfni_priv_fwd_blocks(shared_stage, plan->q_blk);
+            if (plan->q_chk > 0u) {
+                alignas(32) uint8_t chk_blk_buf[512];
+                for (uint32_t bi = 0u; bi < plan->chk_blk; ++bi) {
+                    avx2_gfni_panel_matvec_impl(chk_blk_buf, shared_stage,
+                                                plan->Q_bot_panels + static_cast<size_t>(bi) * plan->q_blk,
+                                                1u, plan->q_blk, false);
+                    Strip64 err_or = strip64_zero();
+                    for (size_t r = 0u; r < 8u; ++r) err_or = strip64_or(err_or, strip64_loadu(chk_blk_buf + r * 64u));
+                    if (!strip64_is_zero(err_or)) return false;
+                }
+            }
+            if (!schur_y && (plan->group_four == 0u) && reidx && strip_len == 64u &&
+                plan->checks_only == 0u && plan->out_proj == nullptr && plan->u > 0u &&
+                ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+                plan->has_piv4_tape()) {
+                strip64_unpeel_inplace_backward(*plan, d_stripe);
+            }
+            if (plan->r_blk > 0u) {
+                avx2_gfni_panel_matvec_impl(w_dst, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
+            }
+        } else if (!schur_y && (plan->group_four == 0u) && reidx && strip_len == 64u &&
+                   plan->checks_only == 0u && plan->out_proj == nullptr && plan->u > 0u &&
+                   ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+                   plan->has_piv4_tape()) {
+            strip64_unpeel_inplace_backward(*plan, d_stripe);
+        }
+
+        if (plan->r_blk > 0u) avx2_gfni_panel_matvec_impl(ab_buf, w_dst, plan->U_p_panels, h2_blk, plan->r_blk, true);
+        avx2_gfni_priv_inv_blocks(ab_buf, h2_blk);
+    }
+
+    uint8_t* rh_buf = ab_buf;
+    uint8_t* if_buf = ab_buf + static_cast<size_t>(h) * 64u;
+    for (uint32_t r = 0u; r < h; ++r) {
+        const Strip64 ra = strip64_loadu(rh_buf + static_cast<size_t>(r) * 64u);
+        const Strip64 rb = strip64_loadu(if_buf + static_cast<size_t>(r) * 64u);
+        strip64_storeu(rh_buf + static_cast<size_t>(r) * 64u, strip64_xor(ra, avx2_gf64_xt_strip(rb, vz, v1b)));
+    }
+
+    uint8_t* x_out_buf = (plan->out_proj == nullptr && reidx && !w_overlaps_x)
+        ? (d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u) : if_buf;
+    uint8_t* x_t_keep  = ((plan->rank_r > 0u || plan->out_proj != nullptr) && plan->free_f > 0u) ? shared_stage : nullptr;
+    if (!avx2_gfni_execute_pencil_64_panels_impl(plan->pencil, plan->pencil_panels,
+                                                 plan->orig_A, plan->orig_B, rh_buf, x_out_buf,
+                                                 shared_stage, x_t_keep)) {
+        return false;
+    }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (!proj->folded && plan->rank_r > 0u && plan->free_f > 0u) {
+            avx2_gfni_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true);
+        }
+        if (plan->r_blk > 0u) {
+            avx2_gfni_panel_matvec_impl(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk, false);
+            if (plan->f_blk > 0u) {
+                avx2_gfni_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, true);
+            }
+        } else if (plan->f_blk > 0u) {
+            avx2_gfni_panel_matvec_impl(ab_buf, x_t_keep, proj->M_f_panels, proj->m_blk, plan->f_blk, false);
+        } else {
+            std::memset(ab_buf, 0, static_cast<size_t>(proj->m_blk) * 512u);
+        }
+        avx2_gfni_priv_inv_blocks(ab_buf, proj->m_blk);
+        std::memcpy(d_piv_base, ab_buf, static_cast<size_t>(proj->m_rows) * 64u);
+        std::memset(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, 0, 64u);
+        return true;
+    }
+
+    if (plan->rank_r > 0u) {
+        if (plan->free_f > 0u) {
+            avx2_gfni_panel_matvec_impl(w_dst, x_t_keep, plan->Y_panels, plan->r_blk, plan->f_blk, true);
+        }
+        avx2_gfni_priv_inv_blocks(w_dst, plan->r_blk);
+    }
+
+    if (reidx) {
+        if (!direct_w && plan->rank_r > 0u) {
+            std::memcpy(d_piv_base, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
+        }
+        if (w_overlaps_x && plan->free_f > 0u) {
+            std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                        if_buf, static_cast<size_t>(plan->free_f) * 64u);
+        }
+    } else {
+        for (uint32_t i = 0u; i < plan->rank_r; ++i) {
+            strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
+                           strip64_loadu(w_dst + static_cast<size_t>(i) * 64u));
+        }
+        for (uint32_t c = 0u; c < plan->free_f; ++c) {
+            strip64_storeu(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
+                           strip64_loadu(if_buf + static_cast<size_t>(c) * 64u));
+        }
+    }
+    if (!plan->group_four) {
+        if (!use_composed_rhs && schur_y) {
+            if (plan->u == 0u) {
+                for (uint32_t i = 0u; i < p0; ++i) {
+                    strip64_storeu(d_stripe + static_cast<size_t>(i) * 64u,
+                                   strip64_loadu(y_stripe + static_cast<size_t>(i) * 64u));
+                }
+                return true;
+            }
+            if (plan->has_piv4_tape()) {
+                avx2_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr, true);
+            } else {
+                strip64_repeel_inplace_forward(*plan, d_stripe);
+            }
+            return true;
+        }
+        if (!use_composed_rhs && reidx && plan->u == 0u && (plan->has_piv4_tape() || plan->piv5_cols != nullptr)) {
+            return true;
+        }
+        if (!use_composed_rhs && reidx && strip_len == 64u && plan->out_proj == nullptr && plan->u > 0u &&
+            ((plan->pad_reidx & WH3_STRIP_FLAG_UNPEEL_MASK) != 0u) &&
+            plan->has_piv4_tape()) {
+            avx2_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr, true);
+            return true;
+        }
+        avx2_run_sparse_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+    }
+    return true;
+}
+
+#include "wh3_pivot_four.hpp"
+
 bool avx2_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                   size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                   uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u) [[unlikely]] {
+        return avx2_gfni_solve_strip_64_schur_y_impl<uint16_t>(
+            plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     if (plan->group_four) {
         return solve_four_strips(*plan, input_ptrs, off, d_stripe, w_buf, shared_stage, ab_buf,
                                  avx2_gfni_solve_strip_64_impl<uint16_t, const uint8_t* const*>);
@@ -2332,6 +2580,10 @@ bool avx2_gfni_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8
 bool avx2_gfni_solve_strip_64_u32(const Wh3SparseStripPlanU32* plan, const uint8_t* const* input_ptrs,
                                   size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                   uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u) [[unlikely]] {
+        return avx2_gfni_solve_strip_64_schur_y_impl<uint32_t>(
+            plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return avx2_gfni_solve_strip_64_impl<uint32_t>(plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
 

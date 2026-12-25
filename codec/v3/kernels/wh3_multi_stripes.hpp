@@ -146,6 +146,53 @@ static WH3_MULTI_NOINLINE void wh3_emit_multi_stripes_t(const uint8_t* table,
         return;
     }
 
+    if (num_s == 2u) {
+        const uint8_t* d0 = table;
+        const uint8_t* d1 = table + ds;
+        uint8_t* dst_base = out + off;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (do_pf && i + 4u < count) {
+                const ColIdx* cn = cols + static_cast<size_t>(i + 4u) * Deg;
+                for (uint32_t k = 0u; k < 5u; ++k) {
+                    const size_t ak = static_cast<size_t>(cn[k]) * 64u;
+                    _mm_prefetch(reinterpret_cast<const char*>(d0 + ak), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(d1 + ak), _MM_HINT_T0);
+                }
+                if constexpr (Deg == 6u) {
+                    if (cn[5] != col_sentinel<ColIdx>()) {
+                        const size_t a5p = static_cast<size_t>(cn[5]) * 64u;
+                        _mm_prefetch(reinterpret_cast<const char*>(d0 + a5p), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(d1 + a5p), _MM_HINT_T0);
+                    }
+                }
+            }
+            const ColIdx* c = cols + static_cast<size_t>(i) * Deg;
+            const size_t a0 = static_cast<size_t>(c[0]) * 64u;
+            const size_t a1 = static_cast<size_t>(c[1]) * 64u;
+            const size_t a2 = static_cast<size_t>(c[2]) * 64u;
+            const size_t a3 = static_cast<size_t>(c[3]) * 64u;
+            const size_t a4 = static_cast<size_t>(c[4]) * 64u;
+            bool has5 = false;
+            size_t a5 = 0u;
+            if constexpr (Deg == 6u) {
+                has5 = (c[5] != col_sentinel<ColIdx>());
+                a5   = has5 ? (static_cast<size_t>(c[5]) * 64u) : 0u;
+            }
+            const __m512i x0 = combine_zmm(d0, a0, a1, a2, a3, a4, a5, has5);
+            const __m512i x1 = combine_zmm(d1, a0, a1, a2, a3, a4, a5, has5);
+            uint8_t* dst = dst_base + static_cast<size_t>(i) * stride;
+            if (aligned_nt) {
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dst +  0u), x0);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 64u), x1);
+            } else {
+                _mm512_storeu_si512(dst +  0u, x0);
+                _mm512_storeu_si512(dst + 64u, x1);
+            }
+        }
+        if (aligned_nt && fence_nt) _mm_sfence();
+        return;
+    }
+
     for (uint32_t i = 0u; i < count; ++i) {
         if (do_pf && i + 4u < count) {
             const ColIdx* cn = cols + static_cast<size_t>(i + 4u) * Deg;

@@ -1719,9 +1719,507 @@ bool scalar_solve_strip_64_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
     return true;
 }
 
+template <typename ColIdx, typename Inputs>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+bool scalar_solve_strip_64_schur_y_impl(const Wh3SparseStripPlanT<ColIdx>* plan,
+                                Inputs input_ptrs,
+                                size_t off,
+                                size_t strip_len,
+                                uint8_t* d_stripe,
+                                uint8_t* w_buf,
+                                uint8_t* shared_stage,
+                                uint8_t* ab_buf) noexcept {
+    if (strip_len > 64u || (strip_len & 7u) != 0u) return false;
+    const uint32_t p0 = plan->p0;
+    const uint32_t u  = plan->u;
+    const uint32_t q  = plan->q;
+    const uint32_t m  = plan->m;
+    const uint32_t h  = plan->h;
+    const uint32_t h2_blk = plan->h2_blk;
+    const bool reidx = (plan->reindexed_d_stripe != 0u);
+    uint8_t* const d_piv_base = d_stripe + static_cast<size_t>(p0) * 64u;
+    // P2-OPT-03 (S6-OPT-01): Write transposed W directly into d_stripe[p0..p0+r_blk*8)
+    // whenever reindexed and either rank_r is 8-row aligned or caller aliased w_buf == d_piv_base.
+    const bool schur_y = reidx && (strip_len == 64u) &&
+                         (plan->group_four == 0u) && (plan->checks_only == 0u) &&
+                         (plan->out_proj == nullptr) &&
+                         ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u);
+    uint8_t* const y_stripe = schur_y ? w_buf : nullptr;
+    const bool direct_w = reidx && (schur_y || w_buf == d_piv_base || (plan->rank_r & 7u) == 0u);
+    uint8_t* const w_dst = direct_w ? d_piv_base : w_buf;
+    const bool w_overlaps_x = direct_w && ((plan->rank_r & 7u) != 0u);
+
+    auto run_schur_scalar = [&](uint8_t* dst_s, bool pass1_to_y, uint8_t* buckets_opt) noexcept {
+        uint8_t* b0 = buckets_opt;
+        uint8_t* b1 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(m) * 64u) : nullptr;
+        uint8_t* b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * m) * 64u) : nullptr;
+        const uint8_t* tag_coords_3 = plan->tag_coords_3;
+        if (plan->has_piv4_tape()) {
+            Wh3Piv4Cursor<ColIdx> p4(*plan);
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
+                const uint32_t end_step = step + plan->piv_run_lens[run];
+                for (; step < end_step; ++step) {
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
+                    ScalarStrip64 acc = sstrip_load(d_stripe + static_cast<size_t>(step) * 64u);
+                    if (!pass1_to_y || c0 < p0) acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(c0) * 64u));
+                    if (!pass1_to_y || c1 < p0) acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(c1) * 64u));
+                    if (!pass1_to_y || c2 < p0) acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(c2) * 64u));
+                    if (!pass1_to_y || c3 < p0) acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(c3) * 64u));
+                    sstrip_store(dst_s + static_cast<size_t>(step) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                }
+                if (step < p0) {
+                    const uint32_t pr  = static_cast<uint32_t>(plan->O[step]) - plan->pkt_count;
+                    const uint32_t beg = plan->pre_offsets[pr];
+                    const uint32_t end = plan->pre_offsets[pr + 1u];
+                    ScalarStrip64 acc{};
+                    if (end > beg) {
+                        const uint32_t last = end - 1u;
+                        for (uint32_t idx = beg; idx < last; ++idx) {
+                            const uint32_t col = static_cast<uint32_t>(plan->pre_cols[idx]);
+                            if (!pass1_to_y || col < p0) {
+                                acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(col) * 64u));
+                            }
+                        }
+                    }
+                    sstrip_store(dst_s + static_cast<size_t>(step) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                    ++step;
+                }
+            }
+            return;
+        }
+        if (plan->piv5_cols != nullptr) {
+            const ColIdx* p5 = plan->piv5_cols;
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
+                const uint32_t end_step = step + plan->piv_run_lens[run];
+                for (; step < end_step; ++step) {
+                    ScalarStrip64 acc = sstrip_load(d_stripe + static_cast<size_t>(step) * 64u);
+                    for (uint32_t k = 0u; k < 5u; ++k) {
+                        const uint32_t col = static_cast<uint32_t>(p5[k]);
+                        if (!pass1_to_y || col < p0) {
+                            acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(col) * 64u));
+                        }
+                    }
+                    p5 += 5u;
+                    sstrip_store(dst_s + static_cast<size_t>(step) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                }
+                if (step < p0) {
+                    const uint32_t pr  = static_cast<uint32_t>(plan->O[step]) - plan->pkt_count;
+                    const uint32_t beg = plan->pre_offsets[pr];
+                    const uint32_t end = plan->pre_offsets[pr + 1u];
+                    ScalarStrip64 acc{};
+                    if (end > beg) {
+                        const uint32_t last = end - 1u;
+                        for (uint32_t idx = beg; idx < last; ++idx) {
+                            const uint32_t col = static_cast<uint32_t>(plan->pre_cols[idx]);
+                            if (!pass1_to_y || col < p0) {
+                                acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(col) * 64u));
+                            }
+                        }
+                    }
+                    sstrip_store(dst_s + static_cast<size_t>(step) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                    ++step;
+                }
+            }
+            return;
+        }
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t row = static_cast<uint32_t>(plan->O[step]);
+            ScalarStrip64 acc = (row < plan->pkt_count)
+                ? sstrip_load(d_stripe + static_cast<size_t>(step) * 64u)
+                : ScalarStrip64{};
+            const ColIdx* rcols = nullptr;
+            uint32_t rlen = 0u;
+            get_plan_row(*plan, row, &rcols, &rlen);
+            const uint32_t non_piv = (rlen > 0u) ? (rlen - 1u) : 0u;
+            for (uint32_t t = 0u; t < non_piv; ++t) {
+                const uint32_t col = static_cast<uint32_t>(rcols[t]);
+                if (!pass1_to_y || col < p0) {
+                    acc = sstrip_xor(acc, sstrip_load(dst_s + static_cast<size_t>(col) * 64u));
+                }
+            }
+            sstrip_store(dst_s + static_cast<size_t>(step) * 64u, acc);
+            if (buckets_opt != nullptr) {
+                const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+                sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+            }
+        }
+    };
+
+    auto run_pivots_scalar = [&](uint8_t* buckets_opt) noexcept {
+        uint8_t* b0 = buckets_opt;
+        uint8_t* b1 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(m) * 64u) : nullptr;
+        uint8_t* b2 = (buckets_opt != nullptr) ? (buckets_opt + static_cast<size_t>(2u * m) * 64u) : nullptr;
+        const uint8_t* tag_coords_3 = plan->tag_coords_3;
+
+        if (plan->has_piv4_tape()) {
+            Wh3Piv4Cursor<ColIdx> p4(*plan);
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
+                const uint32_t end_step = step + plan->piv_run_lens[run];
+                for (; step < end_step; ++step) {
+                    uint32_t c0, c1, c2, c3;
+                    p4.next4(c0, c1, c2, c3);
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
+                    const uint32_t row = static_cast<uint32_t>(plan->O[step]);
+                    const ScalarStrip64 vin = sstrip_load_rhs(input_ptrs, plan->pkt_count, row, off, strip_len);
+                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(c0) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(c1) * 64u));
+                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(c2) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(c3) * 64u));
+                    const ScalarStrip64 acc = sstrip_xor(sstrip_xor(t01, t23), vin);
+                    sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(dst_slot) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                }
+                if (step < p0) {
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
+                    const uint32_t pr = static_cast<uint32_t>(plan->O[step]) - plan->pkt_count;
+                    const uint32_t beg = plan->pre_offsets[pr];
+                    const uint32_t end = plan->pre_offsets[pr + 1u];
+                    ScalarStrip64 acc = sstrip_zero();
+                    if (end > beg) {
+                        const uint32_t last = end - 1u;
+                        for (uint32_t idx = beg; idx < last; ++idx) {
+                            acc = sstrip_xor(acc, sstrip_load(d_stripe + static_cast<size_t>(plan->pre_cols[idx]) * 64u));
+                        }
+                    }
+                    sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(dst_slot) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                    ++step;
+                }
+            }
+            return;
+        }
+        if (plan->piv5_cols != nullptr) {
+            const ColIdx* p5 = plan->piv5_cols;
+            uint32_t step = 0u;
+            for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
+                const uint32_t end_step = step + plan->piv_run_lens[run];
+                for (; step < end_step; ++step) {
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
+                    const uint32_t row = static_cast<uint32_t>(plan->O[step]);
+                    const ScalarStrip64 vin = sstrip_load_rhs(input_ptrs, plan->pkt_count, row, off, strip_len);
+                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(p5[0]) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(p5[1]) * 64u));
+                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(p5[2]) * 64u),
+                                                         sstrip_load(d_stripe + static_cast<size_t>(p5[3]) * 64u));
+                    const ScalarStrip64 t4v = sstrip_xor(sstrip_load(d_stripe + static_cast<size_t>(p5[4]) * 64u), vin);
+                    p5 += 5u;
+                    const ScalarStrip64 acc = sstrip_xor(sstrip_xor(t01, t23), t4v);
+                    sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(dst_slot) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                }
+                if (step < p0) {
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
+                    const uint32_t pr = static_cast<uint32_t>(plan->O[step]) - plan->pkt_count;
+                    const uint32_t beg = plan->pre_offsets[pr];
+                    const uint32_t end = plan->pre_offsets[pr + 1u];
+                    ScalarStrip64 acc = sstrip_zero();
+                    if (end > beg) {
+                        const uint32_t last = end - 1u;
+                        for (uint32_t idx = beg; idx < last; ++idx) {
+                            acc = sstrip_xor(acc, sstrip_load(d_stripe + static_cast<size_t>(plan->pre_cols[idx]) * 64u));
+                        }
+                    }
+                    sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
+                    if (buckets_opt != nullptr) {
+                        const uint8_t* tc = tag_coords_3 + static_cast<size_t>(dst_slot) * 3u;
+                        sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                        sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                        sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+                    }
+                    ++step;
+                }
+            }
+            return;
+        }
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
+            const uint32_t row = static_cast<uint32_t>(plan->O[step]);
+            ScalarStrip64 acc = sstrip_load_rhs(input_ptrs, plan->pkt_count, row, off, strip_len);
+            const ColIdx* rcols = nullptr;
+            uint32_t rlen = 0u;
+            get_plan_row(*plan, row, &rcols, &rlen);
+            const uint32_t non_piv = (rlen > 0u) ? (rlen - 1u) : 0u;
+            for (uint32_t t = 0u; t < non_piv; ++t) {
+                acc = sstrip_xor(acc, sstrip_load(d_stripe + static_cast<size_t>(rcols[t]) * 64u));
+            }
+            sstrip_store(d_stripe + static_cast<size_t>(dst_slot) * 64u, acc);
+            if (buckets_opt != nullptr) {
+                const uint8_t* tc = tag_coords_3 + static_cast<size_t>(dst_slot) * 3u;
+                sstrip_xor_into(b0 + static_cast<size_t>(tc[0]) * 64u, acc);
+                sstrip_xor_into(b1 + static_cast<size_t>(tc[1]) * 64u, acc);
+                sstrip_xor_into(b2 + static_cast<size_t>(tc[2]) * 64u, acc);
+            }
+        }
+    };
+
+    const bool use_composed_rhs =
+        (plan->composed_Z_panels != nullptr && plan->q_chk == 0u &&
+         (plan->r_blk == 0u || plan->composed_W_panels != nullptr));
+
+    if (use_composed_rhs) {
+        const uint32_t k_blk = (plan->pkt_count + 7u) / 8u;
+        for (uint32_t bk = 0u; bk < k_blk; ++bk) {
+            const uint32_t base_r = bk * 8u;
+            uint8_t* dp = shared_stage + static_cast<size_t>(bk) * 512u;
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                sstrip_store(dp + static_cast<size_t>(r) * 64u,
+                             sstrip_load_rhs(input_ptrs, plan->pkt_count, base_r + r, off, strip_len));
+            }
+            scalar_transpose_8x64(dp);
+        }
+        const uint8_t* cz_lut = plan->R_lut32;
+        const uint8_t* cw_lut = (cz_lut != nullptr)
+            ? (cz_lut + static_cast<size_t>(h2_blk) * k_blk * 32u)
+            : nullptr;
+        if (plan->r_blk > 0u) {
+            scalar_panel_matvec_impl(w_dst, shared_stage, plan->composed_W_panels, plan->r_blk, k_blk, false, cw_lut);
+        }
+        scalar_panel_matvec_impl(ab_buf, shared_stage, plan->composed_Z_panels, h2_blk, k_blk, false, cz_lut);
+        for (uint32_t bi = 0u; bi < h2_blk; ++bi) {
+            scalar_transpose_8x64(ab_buf + static_cast<size_t>(bi) * 512u);
+        }
+    } else {
+        const size_t m3_padded = static_cast<size_t>(plan->m3_blk) * 8u;
+        std::memset(shared_stage, 0, m3_padded * 64u);
+        if (schur_y) {
+            if (u > 0u) std::memset(y_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(u) * 64u);
+            if (plan->rank_r + plan->free_f < u) {
+                std::memset(d_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(u) * 64u);
+            }
+            run_schur_scalar(y_stripe, true, shared_stage);
+        } else {
+            if (reidx) {
+                if (u > 0u) std::memset(d_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(u) * 64u);
+            } else {
+                for (uint32_t i = 0u; i < u; ++i) {
+                    std::memset(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, 0, 64u);
+                }
+            }
+            run_pivots_scalar(shared_stage);
+        }
+        for (uint32_t bj = 0u; bj < plan->m3_blk; ++bj) {
+            scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+        }
+        scalar_panel_matvec_impl(ab_buf, shared_stage, plan->R_panels, h2_blk, plan->m3_blk, false, plan->R_lut32);
+
+        const uint8_t* const p1_stripe = schur_y ? y_stripe : d_stripe;
+        if (q > 0u) {
+            const size_t e_padded = static_cast<size_t>(plan->q_blk) * 8u;
+            const ColIdx* r5 = plan->res5_cols;
+            const ColIdx* r6 = plan->res6_cols;
+            for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+                const uint32_t row = static_cast<uint32_t>(plan->O[p0 + m_idx]);
+                ScalarStrip64 acc = sstrip_load_rhs(input_ptrs, plan->pkt_count, row, off, strip_len);
+                if (r5 != nullptr && row < plan->pkt_count) {
+                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r5[0]) * 64u),
+                                                         sstrip_load(p1_stripe + static_cast<size_t>(r5[1]) * 64u));
+                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r5[2]) * 64u),
+                                                         sstrip_load(p1_stripe + static_cast<size_t>(r5[3]) * 64u));
+                    acc = sstrip_xor(sstrip_xor(t01, t23),
+                                     sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r5[4]) * 64u), acc));
+                    r5 += 5u;
+                } else if (r6 != nullptr && row < plan->pkt_count) {
+                    const ScalarStrip64 t01 = sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r6[0]) * 64u),
+                                                         sstrip_load(p1_stripe + static_cast<size_t>(r6[1]) * 64u));
+                    const ScalarStrip64 t23 = sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r6[2]) * 64u),
+                                                         sstrip_load(p1_stripe + static_cast<size_t>(r6[3]) * 64u));
+                    const ScalarStrip64 t45 = sstrip_xor(sstrip_load(p1_stripe + static_cast<size_t>(r6[4]) * 64u),
+                                                         sstrip_load(p1_stripe + static_cast<size_t>(r6[5]) * 64u));
+                    r6 += 6u;
+                    acc = sstrip_xor(sstrip_xor(t01, t23), sstrip_xor(t45, acc));
+                } else {
+                    const ColIdx* rcols = nullptr;
+                    uint32_t rlen = 0u;
+                    get_plan_row(*plan, row, &rcols, &rlen);
+                    for (uint32_t t = 0u; t < rlen; ++t) {
+                        acc = sstrip_xor(acc, sstrip_load(p1_stripe + static_cast<size_t>(rcols[t]) * 64u));
+                    }
+                }
+                sstrip_store(shared_stage + static_cast<size_t>(m_idx) * 64u, acc);
+            }
+            if (q < e_padded) {
+                std::memset(shared_stage + static_cast<size_t>(q) * 64u, 0, (e_padded - q) * 64u);
+            }
+            for (uint32_t bj = 0u; bj < plan->q_blk; ++bj) {
+                scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+            }
+            if (plan->q_chk > 0u) {
+                if (!scalar_panel_check_zero(shared_stage, plan->Q_bot_panels, plan->chk_blk, plan->q_blk)) {
+                    return false;
+                }
+            }
+            if (plan->r_blk > 0u) {
+                scalar_panel_matvec_impl(w_dst, shared_stage, plan->Q_top_panels, plan->r_blk, plan->q_blk, false);
+            }
+        }
+
+        if (plan->r_blk > 0u) {
+            scalar_panel_matvec_impl(ab_buf, w_dst, plan->U_p_panels, h2_blk, plan->r_blk, true);
+        }
+        for (uint32_t bi = 0u; bi < h2_blk; ++bi) {
+            scalar_transpose_8x64(ab_buf + static_cast<size_t>(bi) * 512u);
+        }
+    }
+
+    uint8_t* rh_buf = ab_buf;
+    uint8_t* if_buf = ab_buf + static_cast<size_t>(h) * 64u;
+    for (uint32_t r = 0u; r < h; ++r) {
+        scalar_gf64_xor_xt_64(rh_buf + static_cast<size_t>(r) * 64u,
+                              if_buf + static_cast<size_t>(r) * 64u);
+    }
+
+    if (!scalar_execute_pencil_64(plan->pencil, plan->orig_A, plan->orig_B, rh_buf, if_buf, shared_stage)) {
+        return false;
+    }
+    if (plan->checks_only != 0u) [[unlikely]] return true;
+    if (const Wh3OutputProjPlan* proj = plan->out_proj; proj != nullptr) {
+        if (plan->free_f > 0u) {
+            const size_t f_bytes  = static_cast<size_t>(plan->free_f) * 64u;
+            const size_t f_padded = static_cast<size_t>(plan->f_blk) * 512u;
+            std::memcpy(shared_stage, if_buf, f_bytes);
+            if (f_bytes < f_padded) {
+                std::memset(shared_stage + f_bytes, 0, f_padded - f_bytes);
+            }
+            for (uint32_t bj = 0u; bj < plan->f_blk; ++bj) {
+                scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+            }
+            if (!proj->folded && plan->rank_r > 0u) {
+                scalar_panel_matvec_impl(w_dst, shared_stage, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+            }
+        }
+        if (plan->r_blk > 0u) {
+            scalar_panel_matvec_impl(ab_buf, w_dst, proj->M_p_panels, proj->m_blk, plan->r_blk, false);
+            if (plan->f_blk > 0u) {
+                scalar_panel_matvec_impl(ab_buf, shared_stage, proj->M_f_panels, proj->m_blk, plan->f_blk, true);
+            }
+        } else if (plan->f_blk > 0u) {
+            scalar_panel_matvec_impl(ab_buf, shared_stage, proj->M_f_panels, proj->m_blk, plan->f_blk, false);
+        } else {
+            std::memset(ab_buf, 0, static_cast<size_t>(proj->m_blk) * 512u);
+        }
+        for (uint32_t bi = 0u; bi < proj->m_blk; ++bi) {
+            scalar_transpose_8x64(ab_buf + static_cast<size_t>(bi) * 512u);
+        }
+        std::memcpy(d_piv_base, ab_buf, static_cast<size_t>(proj->m_rows) * 64u);
+        std::memset(d_piv_base + static_cast<size_t>(proj->m_rows) * 64u, 0, 64u);
+        return true;
+    }
+
+    if (reidx) {
+        if (plan->free_f > 0u) {
+            if (w_overlaps_x) {
+                // Save untransposed free_f strips in shared_stage (always >= (2*h+2)*64 >= free_f*64)
+                // before Step 5 transposes if_buf in place and untransposes w_dst.
+                std::memcpy(shared_stage, if_buf, static_cast<size_t>(plan->free_f) * 64u);
+            } else {
+                std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                            if_buf, static_cast<size_t>(plan->free_f) * 64u);
+            }
+        }
+    } else {
+        for (uint32_t c = 0u; c < plan->free_f; ++c) {
+            std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
+                        if_buf + static_cast<size_t>(c) * 64u, 64u);
+        }
+    }
+
+    if (plan->rank_r > 0u) {
+        if (plan->free_f > 0u) {
+            const size_t f_padded = static_cast<size_t>(plan->f_blk) * 8u;
+            if (plan->free_f < f_padded) {
+                std::memset(if_buf + static_cast<size_t>(plan->free_f) * 64u, 0, (f_padded - plan->free_f) * 64u);
+            }
+            for (uint32_t bj = 0u; bj < plan->f_blk; ++bj) {
+                scalar_transpose_8x64(if_buf + static_cast<size_t>(bj) * 512u);
+            }
+            scalar_panel_matvec_impl(w_dst, if_buf, plan->Y_panels, plan->r_blk, plan->f_blk, true, plan->Y_lut32);
+        }
+        for (uint32_t bi = 0u; bi < plan->r_blk; ++bi) {
+            scalar_transpose_8x64(w_dst + static_cast<size_t>(bi) * 512u);
+        }
+        if (reidx) {
+            if (!direct_w) {
+                std::memcpy(d_piv_base, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
+            }
+            if (w_overlaps_x && plan->free_f > 0u) {
+                std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                            shared_stage, static_cast<size_t>(plan->free_f) * 64u);
+            }
+        } else {
+            for (uint32_t i = 0u; i < plan->rank_r; ++i) {
+                std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
+                            w_dst + static_cast<size_t>(i) * 64u, 64u);
+            }
+        }
+    }
+    if (!use_composed_rhs && schur_y) {
+        if (u == 0u) {
+            std::memcpy(d_stripe, y_stripe, static_cast<size_t>(p0) * 64u);
+        } else {
+            run_schur_scalar(d_stripe, false, nullptr);
+        }
+        return true;
+    }
+    run_pivots_scalar(nullptr);
+    return true;
+}
+
 bool scalar_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t* const* input_ptrs,
                                size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u) [[unlikely]] {
+        return scalar_solve_strip_64_schur_y_impl<uint16_t>(
+            plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     if (plan->slot_inputs) {
         return scalar_solve_strip_64_impl<uint16_t>(
         plan, Wh3InputView{plan->slot_inputs}, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
@@ -1733,6 +2231,10 @@ bool scalar_solve_strip_64_u16(const Wh3SparseStripPlanU16* plan, const uint8_t*
 bool scalar_solve_strip_64_u32(const Wh3SparseStripPlanU32* plan, const uint8_t* const* input_ptrs,
                                size_t off, size_t strip_len, uint8_t* d_stripe, uint8_t* w_buf,
                                uint8_t* shared_stage, uint8_t* ab_buf) noexcept {
+    if ((plan->pad_reidx & WH3_STRIP_FLAG_SCHUR_Y) != 0u) [[unlikely]] {
+        return scalar_solve_strip_64_schur_y_impl<uint32_t>(
+            plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
+    }
     return scalar_solve_strip_64_impl<uint32_t>(
         plan, input_ptrs, off, strip_len, d_stripe, w_buf, shared_stage, ab_buf);
 }
