@@ -32,7 +32,7 @@ In the pinned single-core 3-codec shootout on an **AMD Ryzen Threadripper 9980X*
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
-In the standalone `wh3_bench` release grid ([`results/wh3_final_release_9980x.csv`](results/wh3_final_release_9980x.csv), `50%` loss), `8`-thread bulk throughput (`K = 64`, `S = 65,536 B`) reaches **`26.6 GB/s`** cold encode and **`20.1 GB/s`** full decode. Full methodology, standalone vs. shootout tables, multi-core scaling, and ARM64 (`Apple M5 Max` & `Neoverse-V2`) results live in **[BENCHMARKS.md](BENCHMARKS.md)**.
+See [BENCHMARKS.md](BENCHMARKS.md) for full methodology, multi-core scaling, and ARM64 results.
 
 ## Where Wirehair Fits
 
