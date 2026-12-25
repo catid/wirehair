@@ -1,4 +1,4 @@
-# PurrFEC Wirehair V3 Python Bindings (`purrfec-wirehair` 3.0.0)
+# PurrFEC Wirehair V3 Python Bindings (`purrfec-wirehair` 3.0.2)
 
 Zero-CMake, zero-runtime-dependency Python bindings (`wirehair_v3`) for **Wirehair V3** (`WIREHAIR_3.0`), wrapping all 26 C99 exports (including reusable `K`-only `EncoderPlan` and Direct-Form `W` tiny-`K` emission across supported ISA backends) with strict per-TU SIMD ISA isolation and GIL-free strip-parallel MT execution (`1..63` workers).
 

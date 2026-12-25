@@ -18,7 +18,7 @@ Under the default profile (`seed = 0`) with consecutive prefix repairs (`K .. K 
 
 ## Wirehair vs. Classical Erasure Codes
 
-| Capability | Wirehair (`WIREHAIR_3.0`) | RFC 6330 RaptorQ | `GF(256)` Reed–Solomon |
+| Capability | Wirehair | RFC 6330 RaptorQ | `GF(256)` Reed–Solomon |
 | :--- | :--- | :--- | :--- |
 | **Packets per Block (`K`)** | **`2` – `262,144`** | Up to `56,403` | Up to `255` (data + parity) |
 | **Packet / Chunk Size** | **`7 B` – `64 MiB`** (`1 B` min final packet) | Up to `65,535 B` | Arbitrary |
@@ -28,7 +28,7 @@ Under the default profile (`seed = 0`) with consecutive prefix repairs (`K .. K 
 
 ## Performance at a Glance
 
-In the pinned single-core 3-codec shootout on an **AMD Ryzen Threadripper 9980X** ([`results/wh3_vs_raptorq_9980x.csv`](results/wh3_vs_raptorq_9980x.csv), `1,408 B` UDP payloads, `50%` packet loss), Wirehair reaches **`5.49 / 5.19 GB/s`** encode / full decode at `K = 256` and **`5.44 / 5.16 GB/s`** at `K = 1,024`, keeping `1T` zero-copy decoder arena overhead to `8.6%–13.6%` across measured `K ≥ 1,024`:
+In the pinned single-core 3-codec shootout on an **AMD Ryzen Threadripper 9980X** ([`results/wh3_vs_raptorq_9980x.csv`](results/wh3_vs_raptorq_9980x.csv), `1,408 B` UDP payloads, `50%` packet loss), Wirehair reaches **`5.49 / 5.19 GB/s`** encode / full decode at `K = 256` and **`5.44 / 5.16 GB/s`** at `K = 1,024`, keeping `1T` zero-copy decoder arena overhead to `8.3%–13.6%` across measured `K ≥ 1,024`:
 
 ![Wirehair vs RFC 6330 RaptorQ](docs/charts/wh3_vs_raptorq.png)
 
@@ -98,7 +98,7 @@ int main() {
 
 ## Documentation & Formal Proofs
 
-- **[docs/USAGE.md](docs/USAGE.md)** — C99 caller-owned arena quick start, reusable encoder plans, strided batch emission, and zero-copy socket receive.
+- **[docs/USAGE.md](docs/USAGE.md)** — C99 caller-owned arena quick start, reusable encoder and small-loss decoder plans, strided batch emission, and zero-copy socket receive.
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and freestanding **[WebAssembly `SIMD128`](bindings/wasm/)** (`wirehair.mjs` / `wirehair.d.ts`) packages, plus SwiftPM, Android/iOS scripts, and CMake.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — x86-64, ARM64 (`Apple M5 Max` & `Neoverse-V2`), multi-core scaling, memory overhead, and RFC 6330 RaptorQ shootout tables.
 - **[code_details.md](code_details.md)** — Step-by-step walkthrough with 6 shaded text matrix diagrams covering encoding, decoding, and L3 cache regimes.

@@ -8,7 +8,7 @@ Wirehair V3 (`WIREHAIR_3.0`) maps `K = 2 .. 262,144` source blocks (`S = 7 B .. 
 
 ## 1. The Matrix (Sizes, Layout & Density)
 
-> **Shading:** `·` ultra-sparse (`5` or `6` ones/row) · `:` sparse `GF(2)` · `▓` dense `GF(2)` · `█` dense `GF(2⁶⁴)` pencil (`a ⊕ θ·b`, where binary planes `A` and `B` each average `~50%` ones)
+> **Shading:** `·` low-weight (`5` or `6` ones/row) · `:` sparse `GF(2)` · `▓` dense `GF(2)` · `█` dense `GF(2⁶⁴)` pencil (`a ⊕ θ·b`, where binary planes `A` and `B` each average `~50%` ones)
 
 ```text
 ORIGINAL THREE-LAYER SYSTEM  —  (M_rx + S_LDPC + h) rows x N cols   (N = K + S_LDPC + h)
@@ -87,7 +87,7 @@ STEP 4: PURE-XOR BACK-SUBSTITUTION -> STRIP-MAJOR d_table_64[L][N][64 B] (+ opti
 
 3. **Step 5 — On-demand sparse packet emission (`0` field multiplies):** SipHash-2-4 maps `(seed ⊕ c(K), K, id)` to `w ∈ {5, 6}` columns and XORs `Y[id] = D[c0] ⊕ ... ⊕ D[c_{w-1}]` (`wh3_multi_stripes.hpp`). Large batches (`count ≥ 512` when `d_table_64 > 32 MiB` with `1 MiB < 64N ≤ 24 MiB`, or `AVX-512` streaming; [Ch. 4 §4.4](docs/math/04-unpadded-tail-and-parallel.md)) put strips outside `512`-packet tiles.
 
-### 2.2 Plan-Backed Tiny-`K` `Direct-W` Mode (`K ≤ 32`)
+### 2.2 Plan-Backed `Direct-W`, Small-Loss Cache & Strip-Resident Bulk Encode
 
 For a `WirehairV3EncoderPlan` at **`K ≤ 32`** (`Pc16`) when `max_workers > 1`, `K < 12`, `S < 1,024 B`, or `plan.prefix_supp_count < K` ([Ch. 4 §4.4](docs/math/04-unpadded-tail-and-parallel.md)), the plan pre-solves `⌈K / 8⌉` identity strips once to store the `N × K` `GF(2⁶⁴)` operator `W`. `encoder_init_with_plan` retains an internal copy of `M` (so callers can free `msg` immediately) and skips `d_table_64`:
 
@@ -97,6 +97,10 @@ TINY-K DIRECT-W BYPASS (K <= 32 — Skips Per-Message d_table_64 Build)
   Per message:       id < K   -> memcpy from encoder's internal source snapshot M[id]
                      id >= K  -> Y[id] = w_0*M[0] ⊕ w_1*M[1] ⊕ ... ⊕ w_{K-1}*M[K-1]
 ```
+
+Two additional opt-in fastpaths cut memory or small-loss latency ([Ch. 4 §4.4](docs/math/04-unpadded-tail-and-parallel.md)):
+- **Plan small-loss decoder cache (`WIREHAIR_V3_DECODER_WITH_PLAN(plan)`):** `wirehair_v3_plan_init` solves a `1`-strip transposed-adjoint pass to cache `r_cache = min(prefix_supp_count, 4)` dense `GF(2⁶⁴)` rows (`32 * K` B at `r_cache = 4`), letting decoders sharing `(profile_id, K, seed)` resolve `m ≤ r_cache` losses repaired within `[K, K + r_cache)` directly in `O(K)` (`+0 B` decoder arena).
+- **Strip-resident bulk encoder (`WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT`, `K ≥ 4,096`):** Borrows caller `message` by reference instead of allocating `num_strips_64 * N * 64 B` for `d_table_64`, solving `G`-strip L3 Schur waves on demand across serialized `emit_*` calls.
 
 ---
 
