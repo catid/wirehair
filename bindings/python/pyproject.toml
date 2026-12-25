@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "purrfec-wirehair"
-version = "3.0.0"
+version = "3.0.1"
 description = "Zero-allocation rateless fountain erasure coding over GF(2) and GF(2^16) (WIREHAIR_3.0)"
 readme = "README.md"
 license = "BSD-3-Clause"
