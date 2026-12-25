@@ -546,16 +546,18 @@ struct Wh3EncoderPlanBase {
     bool                  has_composed_panels;
     bool                  has_direct_w;
     uint8_t               direct_count;
+    uint8_t               direct_r4_count;
     const Wh3KernelTable* kernels;
     Wh3EmitDirectWFn      direct_w_fn;
     uint8_t*              arena_base;
     size_t                arena_cap;
     Wh3PcParams           pm;
     Wh3PrfKeys            keys;
-    const void*           compiled_plan; // immutable CompiledSystemT<uint16_t or uint32_t>*
-    const void*           prefix_supp;   // immutable [prefix_supp_count][max_supp_deg] ColIdx
-    const uint64_t*       direct_w;      // immutable [n * K] GF(2^64) matrix when has_direct_w
-    const uint64_t*       direct_prefix; // [direct_count] masks, then [direct_count][K] packed coefficients
+    const void*           compiled_plan;  // immutable CompiledSystemT<uint16_t or uint32_t>*
+    const void*           prefix_supp;    // immutable [prefix_supp_count][max_supp_deg] ColIdx
+    const uint64_t*       direct_w;       // immutable [n * K] GF(2^64) matrix when has_direct_w
+    const uint64_t*       direct_prefix;  // [direct_count] masks, then [direct_count][K] packed coefficients
+    const uint64_t*       direct_r4_rows; // immutable [direct_r4_count * K] uncompacted GF(2^64) rows
     uint8_t*              plan_ws;       // compile scratch & persistent compiled_plan slice
     size_t                plan_ws_bytes;
 };
@@ -618,9 +620,10 @@ struct Wh3DecoderBase {
     uint32_t               block_bytes;
     uint32_t               final_block_bytes;
     uint32_t               max_extra_repairs;
-    WirehairV3Exec         exec;
-    const Wh3KernelTable*  kernels;
-    uint8_t*               arena_base;
+    WirehairV3Exec            exec;
+    const Wh3KernelTable*     kernels;
+    const Wh3EncoderPlanBase* ext_plan;
+    uint8_t*                  arena_base;
     size_t                 arena_cap;
     Wh3PcParams            pm;
     Wh3PrfKeys             keys;
@@ -831,6 +834,8 @@ WirehairV3Result wh3_pc_decoder_prevalidate(Wh3DecoderBase* dec,
 WirehairV3Result wh3_pc_decoder_execute(Wh3DecoderBase* dec,
                                         void* compiled_sys,
                                         size_t arena_used) noexcept;
+
+WirehairV3Result wh3_pc_try_direct_r4_decode(Wh3DecoderBase* dec, bool* out_handled) noexcept;
 
 }  // namespace v3
 }  // namespace wirehair

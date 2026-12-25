@@ -2808,6 +2808,17 @@ Wh3EmitFourFn select_wh3_four_emitter(uint32_t isa_id) noexcept {
     }
 }
 
+Wh3DirectR4DotFn select_wh3_direct_r4_dot(uint32_t isa_id) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__) && defined(WH3_COMPILED_AVX512_GFNI)
+    if (isa_id == static_cast<uint32_t>(WirehairV3Isa_AVX512_GFNI)) {
+        return &wh3_direct_r4_dot_avx512_gfni;
+    }
+#else
+    (void)isa_id;
+#endif
+    return nullptr;
+}
+
 Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept {
     switch (isa_id) {
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)

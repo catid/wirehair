@@ -76,7 +76,7 @@ done:
 
 ## 2. Reusable Encoder Plans & Batch Repair Emission
 
-Both `wirehair_v3_encoder_init` and `wirehair_v3_encoder_init_with_plan` consume the source buffer before returning, so callers can release `msg` immediately after initialization. To amortize symbolic graph compilation across messages that share `(profile, block_count, seed)`, build one `WirehairV3EncoderPlan` (`wirehair::Plan`) and reuse it across any block size `S`. Keep the plan arena alive while any encoder initialized from it remains active.
+Both `wirehair_v3_encoder_init` and `wirehair_v3_encoder_init_with_plan` consume the source buffer before returning, so callers can release `msg` immediately after initialization. To amortize symbolic graph compilation across messages that share `(profile, block_count, seed)`, build one `WirehairV3EncoderPlan` (`wirehair::Plan`) and reuse it across any block size `S`. Receivers sharing that `(profile, block_count, seed)` plan can also bind it via `WIREHAIR_V3_DECODER_WITH_PLAN(plan)` or `WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan)` (`decoder.init(desc, options, &plan)` in C++20) to accelerate `1`–`4` packet small-loss recovery from the plan's precomputed `4`-row `GF(2⁶⁴)` repair cache with `0` extra decoder arena bytes. Keep the plan arena alive while any encoder or decoder initialized from it remains active.
 
 For high-rate senders (`sendmmsg`, GSO, or ring buffers), emit repair packets (`id >= K`) in batches:
 - `wirehair_v3_encoder_emit_range` (`Encoder::emit_range`): Emits `count` consecutive repair IDs `[first_id, first_id + count)` where `first_id >= K` and the exclusive end `first_id + count` fits in `uint32_t`.
@@ -131,4 +131,18 @@ To reconstruct directly into caller memory without an arena output buffer, compu
 ### Low-memory bulk encoding
 
 For large blocks (`K >= 4,096`, `S >= 16 KiB`), setting `WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT` in `WirehairV3EncoderOptions::isa_override` solves `G`-strip L3 waves on demand directly from the caller-retained message buffer instead of storing the full intermediate table, reducing encoder workspace from ~1.2 GiB to ~3.9 MiB at `K = 16,384, S = 64 KiB` (`1T`) while emitting bit-identical wire packets.
+
+### Leading-zero front-shortening for certified burst guarantees
+
+Callers whose real block count `k` sits up to ~15% below a burst-certified mother block count `M` (`z = M - k`, `z / k <= 0.15`) can inherit `M`'s zero-overhead contiguous-burst, `2`-burst, `(r - 2) + 2` mixed-burst, and `3-of-8` repair-triple guarantees with zero wire-format or decoder changes (`seed = 0` on `WIREHAIR_V3_PROFILE_DEFAULT`):
+
+| Certified Mother `M` | Zero-Overhead Burst Width `r` | Recommended Real `k` Window (`z / k <= 0.15`) | Notes |
+| ---: | ---: | :--- | :--- |
+| `512` | `r <= 64` | `446 .. 511` (`z = 1 .. 66`) | `64`-packet burst & `(62) + 2` mixed-burst recovery at `0` extra packets. |
+| `2,049` | `r <= 118` | `1,782 .. 2,048` (`z = 1 .. 267`) | Includes `3-of-8` repair-triple certification; `k = 2,048 → M = 2,049` (`z = 1`, `+0.05%` block count) also steps from the `48`-row to the `32`-row `GF(2⁶⁴)` pencil, speeding up bulk `STRIP_RESIDENT` encoding and `80`-packet burst decoding. |
+| `4,096` | `r <= 80` | `3,562 .. 4,095` (`z = 1 .. 534`) | `80`-packet burst & `(78) + 2` mixed-burst recovery at `0` extra packets. |
+
+To front-shorten `k` real blocks (`real_bytes = (k - 1) * S + S_final`, `1 <= S_final <= S`) into mother `M`:
+1. **Descriptor & encoder:** Initialize the descriptor with `message_bytes = z * S + real_bytes`, `block_bytes = S`, and `seed = 0` (`block_count == M`, `final_block_bytes == S_final`). Place `z * S` zero bytes ahead of the `real_bytes` payload when initializing the encoder, emit repair packets at IDs `M + r` (`r >= 0`), and transmit **only** the `k` real systematic packets (`0 .. k - 1` on the wire) plus repairs (never transmit the `z` virtual zeros).
+2. **Decoder:** Initialize the decoder with the same `M`-block descriptor, push a single shared `S`-byte all-zero buffer for virtual packet IDs `0 .. z - 1` in natural order, push surviving real packets at shifted IDs `z + i` (`0 <= i < k`, with `S_final` bytes on packet `M - 1`) and received repairs at `M + r`, and read the recovered `real_bytes` slice starting at byte offset `z * S` of `message_view`.
 
