@@ -239,14 +239,36 @@ typedef struct WirehairV3EncoderOptions_t
     size_t         isa_override;
 } WirehairV3EncoderOptions;
 
+/* Optional helper macros encoding a 64B-aligned immutable `const WirehairV3EncoderPlan*`
+   into `WirehairV3DecoderOptions::use_external_output` (0 ABI / struct-layout change):
+     - Enables the plan's precomputed `r_cache = 4` (`32 * K` B) direct `GF(2^64)` small-loss
+       (`m <= 4`) decoder fastpath across reusable `(profile_id, block_count, seed)` sessions
+       (`plan` must outlive the decoder handle and match descriptor `(profile_id, K, seed)`).
+     - Use `WIREHAIR_V3_DECODER_WITH_PLAN(plan)` for arena-internal output, or
+       `WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan)` when pairing with `external_output_buf`
+       (also safe in `wirehair_v3_decoder_requirements` when sizing external output). */
+#if defined(__cplusplus)
+#  define WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) \
+      (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<const WirehairV3EncoderPlan*>(plan_ptr))))
+#  define WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan_ptr) \
+      (WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) | static_cast<uint64_t>(1u))
+#else
+#  define WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) \
+      ((uint64_t)(uintptr_t)(const WirehairV3EncoderPlan*)(plan_ptr))
+#  define WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan_ptr) \
+      (WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) | (uint64_t)1u)
+#endif
+
 typedef struct WirehairV3DecoderOptions_t
 {
     uint64_t              external_output_bytes;
     uint32_t              max_extra_repairs; /* 0 selects 16 */
     WirehairV3IsaOverride isa_override;
-    /* Set use_external_output for sizing without a buffer. Init requires
-       external_output_buf and its capacity in bytes for external storage.
-       A non-null buffer implies external storage even when the flag is 0. */
+    /* Low bit (0 or 1): set for sizing external output without a buffer (init
+       requires external_output_buf and its capacity in bytes; a non-null buffer
+       implies external storage even when bit 0 is 0). Upper bits (>= bit 6)
+       optionally carry a 64B-aligned const WirehairV3EncoderPlan* via
+       WIREHAIR_V3_DECODER_WITH_PLAN / WIREHAIR_V3_DECODER_EXT_WITH_PLAN. */
     uint64_t              use_external_output;
     WirehairV3Exec        exec;
     void*                 external_output_buf;

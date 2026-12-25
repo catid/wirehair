@@ -619,6 +619,31 @@ using Wh3EmitDirectWFn = void (*)(const uint64_t* w_coeffs,
 
 Wh3EmitDirectWFn select_wh3_direct_w_emitter(uint32_t isa_id) noexcept;
 
+// Arena-tiled single-read multi-row (1 <= m_out <= 4) GF(2^64) (0x1B) lazy-reduction
+// direct decoder kernel (0 stack %zmm arrays, 0 %zmm spills, <= 256 B stack frame).
+using Wh3DirectR4DotFn = void (*)(const uint64_t* beta_m_by_k,
+                                  const uint8_t* const* in_ptrs,
+                                  uint32_t k_total,
+                                  uint32_t m_out,
+                                  uint8_t* const* out_ptrs,
+                                  size_t vec_beg,
+                                  size_t vec_end,
+                                  uint32_t tail_lanes,
+                                  uint8_t* tile_scratch,
+                                  size_t tile_scratch_bytes) noexcept;
+
+Wh3DirectR4DotFn select_wh3_direct_r4_dot(uint32_t isa_id) noexcept;
+void wh3_direct_r4_dot_avx512_gfni(const uint64_t* beta_m_by_k,
+                                   const uint8_t* const* in_ptrs,
+                                   uint32_t k_total,
+                                   uint32_t m_out,
+                                   uint8_t* const* out_ptrs,
+                                   size_t vec_beg,
+                                   size_t vec_end,
+                                   uint32_t tail_lanes,
+                                   uint8_t* tile_scratch,
+                                   size_t tile_scratch_bytes) noexcept;
+
 // Four dense coefficient rows in row-major order. The caller separates
 // zero and unit coefficients and handles short strips separately.
 using Wh3EmitFourFn = void (*)(const uint64_t* w, const uint8_t* const* src, uint32_t k,

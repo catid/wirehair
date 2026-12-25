@@ -66,6 +66,7 @@ inline uint32_t capacity(size_t n) noexcept {
 // must outlive all uses of the corresponding handle, including outstanding slots.
 class Plan {
     friend class Encoder;
+    friend class Decoder;
     detail::Arena<WirehairV3EncoderPlan> arena_;
 public:
     [[nodiscard]] Result init(uint32_t blocks, uint32_t seed,
@@ -182,6 +183,7 @@ public:
 };
 
 class Decoder {
+    Plan plan_;
     detail::Arena<WirehairV3Decoder> arena_;
 public:
     Decoder() noexcept = default;
@@ -190,13 +192,22 @@ public:
     Decoder(Decoder&&) noexcept = default;
     Decoder& operator=(Decoder&&) noexcept = default;
 
-    [[nodiscard]] Result init(const Descriptor& desc, WirehairV3DecoderOptions options = {}) noexcept {
+    [[nodiscard]] Result init(const Descriptor& desc, WirehairV3DecoderOptions options = {},
+                              const Plan* plan = nullptr) noexcept {
+        auto* raw = plan ? plan->arena_.get() : nullptr;
+        if (plan && !raw) return WirehairV3_InvalidInput;
+        if (raw) {
+            if ((options.use_external_output & ~uint64_t{1u}) != 0u) return WirehairV3_InvalidInput;
+            options.use_external_output |= WIREHAIR_V3_DECODER_WITH_PLAN(raw);
+        }
         WirehairV3Requirements req{};
         auto rc = wirehair_v3_decoder_requirements(&desc, &options, &req);
         if (rc != WirehairV3_Success) return rc;
-        return arena_.create(req.arena_bytes, [&](void* p, size_t n, auto out) {
+        rc = arena_.create(req.arena_bytes, [&](void* p, size_t n, auto out) {
             return wirehair_v3_decoder_init(&desc, &options, p, n, out);
         });
+        if (rc == WirehairV3_Success) plan_ = plan ? *plan : Plan{};
+        return rc;
     }
     [[nodiscard]] Result reserve_slot(ReservedSlot& slot) noexcept {
         if (slot.owner_.get()) return WirehairV3_InvalidInput;

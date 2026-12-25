@@ -426,14 +426,32 @@ WirehairV3Result validate_encoder_options(const WirehairV3EncoderOptions* option
     return WirehairV3_Success;
 }
 
+WirehairV3Result decode_optional_decoder_plan(uint64_t raw_use_ext,
+                                              const Wh3EncoderPlanBase*& out_plan) noexcept {
+    out_plan = nullptr;
+    const uint64_t plan_bits = raw_use_ext & ~uint64_t{1u};
+    if (plan_bits == 0ULL) return WirehairV3_Success;
+    if ((plan_bits & (WIREHAIR_V3_ARENA_ALIGNMENT - 1ULL)) != 0ULL ||
+        plan_bits > static_cast<uint64_t>(~uintptr_t{0u})) {
+        return WirehairV3_InvalidInput;
+    }
+    const auto* p = reinterpret_cast<const Wh3EncoderPlanBase*>(static_cast<uintptr_t>(plan_bits));
+    if (p->magic != WH3_PLAN_MAGIC) return WirehairV3_InvalidInput;
+    out_plan = p;
+    return WirehairV3_Success;
+}
+
 WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* options,
                                           uint32_t K,
                                           uint32_t block_bytes,
-                                          WirehairV3DecoderOptions& norm_out) noexcept {
+                                          const WirehairV3Descriptor* desc,
+                                          WirehairV3DecoderOptions& norm_out,
+                                          const Wh3EncoderPlanBase*& out_plan) noexcept {
     norm_out = {};
     norm_out.max_extra_repairs = 16u;
     norm_out.isa_override      = WirehairV3Isa_Auto;
     norm_out.exec.max_workers  = 1u;
+    out_plan                   = nullptr;
 
     if (options == nullptr) return WirehairV3_Success;
     WirehairV3Exec norm_exec{};
@@ -446,7 +464,14 @@ WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* option
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
         return WirehairV3_UnsupportedIsa;
     }
-    if (options->use_external_output > 1u) return WirehairV3_InvalidInput;
+    const WirehairV3Result pres = decode_optional_decoder_plan(options->use_external_output, out_plan);
+    if (pres != WirehairV3_Success) return pres;
+    if (out_plan != nullptr && desc != nullptr) {
+        const uint64_t eff_prof = (desc->profile_id == 0ULL) ? WIREHAIR_V3_PROFILE_DEFAULT : desc->profile_id;
+        if (out_plan->K != K || out_plan->seed != desc->seed || out_plan->profile_id != eff_prof) {
+            return WirehairV3_InvalidInput;
+        }
+    }
     if (options->max_extra_repairs > 1024u) return WirehairV3_InvalidSize;
     if (options->external_output_buf != nullptr) {
         if (options->external_output_bytes > static_cast<uint64_t>(~size_t{0u})) {
@@ -459,11 +484,18 @@ WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* option
         if (static_cast<size_t>(options->external_output_bytes) < min_ext) {
             return WirehairV3_BufferTooSmall;
         }
+        if (out_plan != nullptr &&
+            wh3_ranges_overlap(options->external_output_buf,
+                               static_cast<size_t>(options->external_output_bytes),
+                               out_plan->arena_base, out_plan->arena_cap)) {
+            return WirehairV3_InvalidInput;
+        }
     } else if (options->external_output_bytes != 0ULL) {
         return WirehairV3_InvalidInput;
     }
-    norm_out      = *options;
-    norm_out.exec = norm_exec;
+    norm_out                     = *options;
+    norm_out.use_external_output = (options->use_external_output & 1ULL);
+    norm_out.exec                = norm_exec;
     if (norm_out.max_extra_repairs == 0u) norm_out.max_extra_repairs = 16u;
     return WirehairV3_Success;
 }
@@ -1590,8 +1622,17 @@ WirehairV3Result wirehair_v3_decoder_requirements(
     if (res != WirehairV3_Success) return res;
 
     WirehairV3DecoderOptions norm{};
-    res = validate_decoder_options(options, K, desc->block_bytes, norm);
+    const Wh3EncoderPlanBase* ext_plan = nullptr;
+    res = validate_decoder_options(options, K, desc->block_bytes, desc, norm, ext_plan);
     if (res != WirehairV3_Success) return res;
+    if (ext_plan != nullptr) {
+        if (wh3_ranges_overlap(req_out, sizeof(*req_out), ext_plan->arena_base, ext_plan->arena_cap)) {
+            return WirehairV3_InvalidInput;
+        }
+        if (norm.isa_override == WirehairV3Isa_Auto) {
+            norm.isa_override = static_cast<WirehairV3IsaOverride>(ext_plan->kernels->isa_id);
+        }
+    }
 
     Wh3PcParams pm{};
     if (!wh3_get_pc_params(K, &pm)) return WirehairV3_InvalidSize;
@@ -1639,6 +1680,12 @@ WirehairV3Result wirehair_v3_decoder_init(
                 return WirehairV3_InvalidInput;
             }
         }
+        const Wh3EncoderPlanBase* pre_plan = nullptr;
+        if (decode_optional_decoder_plan(options->use_external_output, pre_plan) == WirehairV3_Success &&
+            pre_plan != nullptr &&
+            wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), pre_plan->arena_base, pre_plan->arena_cap)) {
+            return WirehairV3_InvalidInput;
+        }
     }
     *decoder_out = nullptr;
     if (desc == nullptr || arena == nullptr) return WirehairV3_InvalidInput;
@@ -1653,8 +1700,17 @@ WirehairV3Result wirehair_v3_decoder_init(
     if (res != WirehairV3_Success) return res;
 
     WirehairV3DecoderOptions norm{};
-    res = validate_decoder_options(options, K_chk, desc_snap.block_bytes, norm);
+    const Wh3EncoderPlanBase* ext_plan = nullptr;
+    res = validate_decoder_options(options, K_chk, desc_snap.block_bytes, &desc_snap, norm, ext_plan);
     if (res != WirehairV3_Success) return res;
+    if (ext_plan != nullptr) {
+        if (wh3_ranges_overlap(arena, arena_bytes, ext_plan->arena_base, ext_plan->arena_cap)) {
+            return WirehairV3_InvalidInput;
+        }
+        if (norm.isa_override == WirehairV3Isa_Auto) {
+            norm.isa_override = static_cast<WirehairV3IsaOverride>(ext_plan->kernels->isa_id);
+        }
+    }
 
     if (norm.use_external_output && !norm.external_output_buf) return WirehairV3_InvalidInput;
     Wh3PcParams pm_init{};
@@ -1745,6 +1801,7 @@ WirehairV3Result wirehair_v3_decoder_init(
     dec->max_extra_repairs       = norm.max_extra_repairs;
     dec->exec                    = norm.exec;
     dec->kernels                 = kt_init;
+    dec->ext_plan                = ext_plan;
     dec->arena_base              = static_cast<uint8_t*>(arena);
     dec->arena_cap               = arena_bytes;
     dec->displaced_count         = 0u;
@@ -1912,6 +1969,18 @@ WirehairV3Result wirehair_v3_decoder_try_decode(WirehairV3Decoder* decoder) {
         return finalize_l0_systematic_complete(dec);
     }
     if (dec->committed_count < dec->K) return WirehairV3_NeedMore;
+
+    if (dec->ext_plan != nullptr) {
+        bool direct_handled = false;
+        const WirehairV3Result dres = wh3_pc_try_direct_r4_decode(dec, &direct_handled);
+        if (direct_handled) {
+            if (dres == WirehairV3_Success) {
+                std::memset(dec->extra_pkt_ids, 0xff, sizeof(uint32_t) * dec->max_extra_repairs);
+                finalize_post_decode_slots(dec);
+            }
+            return dres;
+        }
+    }
 
     const uint32_t S = dec->block_bytes;
 
