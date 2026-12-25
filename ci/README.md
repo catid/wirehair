@@ -1,6 +1,6 @@
 # Wirehair CI Entry Points
 
-`ci/run_ci.py` and `ci/run_portability.py` run the repository's local and GitHub Actions verification lanes for **Wirehair V3 (`WIREHAIR_3.0`, 24 C99 ABI exports)**:
+`ci/run_ci.py` and `ci/run_portability.py` run the repository's local and GitHub Actions verification lanes for **Wirehair V3 (`WIREHAIR_3.0`, 26 C99 ABI exports)**:
 
 ```bash
 # Source, ISA-auditor, and performance-gate self-tests:

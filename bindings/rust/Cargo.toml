@@ -1,6 +1,6 @@
 [package]
 name = "purrfec-wirehair"
-version = "3.0.0"
+version = "3.0.2"
 edition = "2021"
 license = "BSD-3-Clause"
 repository = "https://github.com/catid/wirehair"
@@ -22,4 +22,4 @@ include = [
 members = ["wirehair-sys"]
 
 [dependencies]
-purrfec-wirehair-sys = { version = "3.0.0", path = "wirehair-sys" }
+purrfec-wirehair-sys = { version = "3.0.2", path = "wirehair-sys" }

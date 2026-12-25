@@ -1,6 +1,6 @@
 # Wirehair V3 vs RFC 6330 RaptorQ Shootout Harness
 
-Self-contained, apples-to-apples single-thread (`1T`) shootout comparing **Wirehair V3 (`WIREHAIR_3.0`)** against two state-of-the-art, AVX-512+GFNI RFC 6330 RaptorQ implementations inside a single unified binary:
+Self-contained, apples-to-apples single-thread (`1T`) shootout comparing **Wirehair V3** against two AVX-512+GFNI RFC 6330 RaptorQ implementations inside a single unified binary:
 
 | Codec | Source & Pinned Revision | Language | Active x86-64 SIMD (Zen 5) | Single-Block Limits |
 | :--- | :--- | :--- | :--- | :--- |

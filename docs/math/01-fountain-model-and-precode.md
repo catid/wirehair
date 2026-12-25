@@ -35,7 +35,7 @@ where $`G_{\mathrm{rx}} \in \mathbb{F}_2^{M_{\mathrm{rx}} \times N}`$, $`H_{\mat
 
 ## 1.2 Domain-Separated SipHash-2-4 Key Schedule
 
-Under the certified `"WHV3K002"` profile (`0x574856334B303032`, retiring `"WHV3K001"`), all graph edges derive deterministically from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ alone ($`K = \lceil B_{\mathrm{msg}} / S \rceil`$) via a bijective per-$`K`$ XOR seed-offset involution $`c(K) = \mathrm{wh3\_default\_seed\_offset}(K)`$ packed into 128-bit SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)):
+Under the certified `"WHV3K002"` profile (`0x574856334B303032`), all graph edges derive deterministically from $`(\mathrm{profile\_id}, \mathrm{seed}, K)`$ alone ($`K = \lceil B_{\mathrm{msg}} / S \rceil`$) via a bijective per-$`K`$ XOR seed-offset involution $`c(K) = \mathrm{wh3\_default\_seed\_offset}(K)`$ packed into 128-bit SipHash-2-4 ([Aumasson & Bernstein, 2012](#ref-siphash)):
 
 ```math
 m_0 = \mathrm{profile\_id}, \qquad
