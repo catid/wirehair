@@ -573,13 +573,18 @@ struct Wh3EncoderBase {
     bool                      use_u32;
     bool                      encoded_ready;
     bool                      use_direct_w;
-    uint8_t                   pad0;
+    bool                      strip_resident;
+    uint8_t                   wave_strips;
+    uint8_t                   pad0[3];
+    uint32_t                  supp_cap_pkts;
     WirehairV3Exec            exec;
     const Wh3KernelTable*     kernels;
     Wh3EmitDirectWFn          direct_w_fn;
     const Wh3EncoderPlanBase* ext_plan;
-    uint8_t*                  owned_msg;     // [K * block_bytes] for Direct-W
-    const uint8_t**           src_ptrs;      // [K] persistent source pointer array for plan-backed encoders
+    uint8_t*                  owned_msg;     // [K * block_bytes] for Direct-W (nullptr when strip_resident)
+    const uint8_t*            borrowed_msg;  // borrowed caller message when strip_resident
+    const uint8_t**           src_ptrs;      // [K] persistent source pointer array
+    void*                     supp_scratch;  // [supp_cap_pkts * max_supp_deg] ColIdx when strip_resident
     uint8_t*                  arena_base;
     size_t                    arena_cap;
     Wh3PcParams               pm;
@@ -752,14 +757,16 @@ bool wh3_pc_encoder_layout_with_plan(const Wh3EncoderPlanBase& ext_plan,
                                      uint32_t final_block_bytes,
                                      uint32_t max_workers,
                                      Wh3LayoutPlanner& layout,
-                                     Wh3EncoderBase* enc) noexcept;
+                                     Wh3EncoderBase* enc,
+                                     bool strip_resident = false) noexcept;
 
 bool wh3_pc_encoder_layout(const Wh3PcParams& pm,
                            uint32_t block_bytes,
                            uint32_t final_block_bytes,
                            uint32_t max_workers,
                            Wh3LayoutPlanner& plan,
-                           Wh3EncoderBase* enc) noexcept;
+                           Wh3EncoderBase* enc,
+                           bool strip_resident = false) noexcept;
 
 WirehairV3Result wh3_pc_encoder_compile_plan(Wh3EncoderBase* enc) noexcept;
 WirehairV3Result wh3_pc_encoder_encode(Wh3EncoderBase* enc, const uint8_t* message) noexcept;

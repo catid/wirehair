@@ -378,7 +378,9 @@ static_assert(std::is_trivial_v<Wh3SparseStripPlanU16> && std::is_trivial_v<Wh3S
 // |                  ==> ds[0 .. p0-1] == L^{-1}(b ^ U_top w) == d_peel      |
 // +--------------------------------------------------------------------------+
 inline constexpr uint8_t WH3_STRIP_FLAG_PREGATHERED  = 0x01u; // ds[0..p0-1] pre-gathered to b in Sub-phase A
+inline constexpr uint8_t WH3_STRIP_FLAG_SCHUR_Y      = 0x02u; // WH-ALG-R4-01: w_buf passes disjoint y_stripe (0 backward unpeel!)
 inline constexpr uint8_t WH3_STRIP_FLAG_WANT_UNPEEL  = 0x04u; // large-K (+0 B) backward-unpeel + far prefetch
+inline constexpr uint8_t WH3_STRIP_FLAG_PART_P0      = 0x08u; // WH-ALG-R4-01: Pc16 piv4/piv5 cols partitioned [< p0 | >= p0]
 inline constexpr uint8_t WH3_STRIP_FLAG_UNPEEL_MASK  =
     static_cast<uint8_t>(WH3_STRIP_FLAG_PREGATHERED | WH3_STRIP_FLAG_WANT_UNPEEL);
 

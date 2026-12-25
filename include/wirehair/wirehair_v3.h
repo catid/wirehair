@@ -220,10 +220,22 @@ typedef struct WirehairV3Descriptor_t
 /* Options & Arena Requirements (Explicitly Aligned for Zero -Wpadded)        */
 /*----------------------------------------------------------------------------*/
 
+/* Optional bitflag OR'd into `WirehairV3EncoderOptions::isa_override` to select
+   Strip-Resident Schur wave execution (WH-ALG-R4-01):
+     - Eliminates the persistent `num_strips_64 * N * 64 B` encoder D-table
+       (e.g., 1,186 MB -> 3.47 MB payload workspace at K = 16,384, S = 64 KiB, 1T),
+       solving G-strip L3 waves on demand during repair emission.
+     - Contract when set: caller `message` is borrowed by reference and MUST remain
+       live and unmodified across all `emit_*` calls on that encoder handle, and
+       `emit_*` calls on the same handle must be serialized by the caller (internal
+       `options->exec` multi-worker strip parallelism remains active). */
+#define WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT 0x10000u
+
 typedef struct WirehairV3EncoderOptions_t
 {
     WirehairV3Exec exec;
-    /* Pointer-sized strictly to eliminate tail padding under -Wpadded; accepts WirehairV3IsaOverride values. */
+    /* Pointer-sized strictly to eliminate tail padding under -Wpadded; accepts
+       WirehairV3IsaOverride values optionally OR'd with WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT. */
     size_t         isa_override;
 } WirehairV3EncoderOptions;
 
