@@ -116,7 +116,8 @@ pub struct WirehairV3Descriptor {
 #[derive(Debug, Copy, Clone, Default)]
 pub struct WirehairV3EncoderOptions {
     pub exec: WirehairV3Exec,
-    pub isa_override: usize,
+    pub isa_override: WirehairV3IsaOverride,
+    pub strip_resident: u32,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -124,9 +125,10 @@ pub struct WirehairV3DecoderOptions {
     pub external_output_bytes: u64,
     pub max_extra_repairs: u32,
     pub isa_override: WirehairV3IsaOverride,
-    pub use_external_output: u64,
     pub exec: WirehairV3Exec,
     pub external_output_buf: *mut c_void,
+    pub plan: *const WirehairV3EncoderPlan,
+    pub use_external_output: usize,
 }
 
 impl Default for WirehairV3DecoderOptions {
@@ -135,9 +137,10 @@ impl Default for WirehairV3DecoderOptions {
             external_output_bytes: 0,
             max_extra_repairs: 0,
             isa_override: WirehairV3Isa_Auto,
-            use_external_output: 0,
             exec: WirehairV3Exec::default(),
             external_output_buf: core::ptr::null_mut(),
+            plan: core::ptr::null(),
+            use_external_output: 0,
         }
     }
 }
@@ -203,9 +206,9 @@ const _: () = {
     assert!(core::mem::size_of::<WirehairV3Requirements>() == 40);
     let ptr = core::mem::size_of::<*mut c_void>();
     assert!(core::mem::size_of::<WirehairV3Exec>() == 3 * ptr);
-    assert!(core::mem::size_of::<WirehairV3EncoderOptions>() == 4 * ptr);
-    assert!(core::mem::size_of::<WirehairV3DecoderOptions>() == 24 + 4 * ptr);
-    assert!(core::mem::offset_of!(WirehairV3DecoderOptions, exec) == 24);
+    assert!(core::mem::size_of::<WirehairV3EncoderOptions>() == 8 + 3 * ptr);
+    assert!(core::mem::size_of::<WirehairV3DecoderOptions>() == 16 + 6 * ptr);
+    assert!(core::mem::offset_of!(WirehairV3DecoderOptions, exec) == 16);
 };
 
 extern "C" {

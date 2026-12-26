@@ -10193,8 +10193,9 @@ WirehairV3Result pc_decoder_execute_impl(Wh3DecoderBase* dec,
         }
         if constexpr (sizeof(ColIdx) == 2u) {
             return run_decoder_phase4_stack<ColIdx, Phase4StackMode1T::kHiMissAndAb>(dec, sys, &arena);
+        } else {
+            return run_decoder_phase4_stack<ColIdx, Phase4StackMode1T::kAbOnly>(dec, sys, &arena);
         }
-        return run_decoder_phase4_stack<ColIdx, Phase4StackMode1T::kAbOnly>(dec, sys, &arena);
     }
     return run_decoder_phase4_core<ColIdx>(dec, sys, nullptr, nullptr, 0u, nullptr, &arena);
 }

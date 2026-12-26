@@ -99,8 +99,8 @@ TINY-K DIRECT-W BYPASS (K <= 32 — Skips Per-Message d_table_64 Build)
 ```
 
 Two additional opt-in fastpaths cut memory or small-loss latency ([Ch. 4 §4.4](docs/math/04-unpadded-tail-and-parallel.md)):
-- **Plan small-loss decoder cache (`WIREHAIR_V3_DECODER_WITH_PLAN(plan)`):** `wirehair_v3_plan_init` solves a `1`-strip transposed-adjoint pass to cache `r_cache = min(prefix_supp_count, 4)` dense `GF(2⁶⁴)` rows (`32 * K` B at `r_cache = 4`), letting decoders sharing `(profile_id, K, seed)` resolve `m ≤ r_cache` losses repaired within `[K, K + r_cache)` directly in `O(K)` (`+0 B` decoder arena).
-- **Strip-resident bulk encoder (`WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT`, `K ≥ 4,096`):** Borrows caller `message` by reference instead of allocating `num_strips_64 * N * 64 B` for `d_table_64`, solving `G`-strip L3 Schur waves on demand across serialized `emit_*` calls.
+- **Plan small-loss decoder cache (`WirehairV3DecoderOptions::plan`):** `wirehair_v3_plan_init` solves a `1`-strip transposed-adjoint pass to cache `r_cache = min(prefix_supp_count, 4)` dense `GF(2⁶⁴)` rows (`32 * K` B at `r_cache = 4`), letting decoders sharing `(profile_id, K, seed)` resolve `m ≤ r_cache` losses repaired within `[K, K + r_cache)` directly in `O(K)` (`+0 B` decoder arena).
+- **Strip-resident bulk encoder (`WirehairV3EncoderOptions::strip_resident = 1`, `K ≥ 4,096`):** Borrows caller `message` by reference instead of allocating `num_strips_64 * N * 64 B` for `d_table_64`, solving `G`-strip L3 Schur waves on demand across serialized `emit_*` calls.
 
 ---
 

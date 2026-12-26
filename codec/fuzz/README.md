@@ -1,6 +1,6 @@
-# Wirehair V3 Fuzz Target (`WIREHAIR_3.0`)
+# Wirehair V3 Fuzz Targets (`WIREHAIR_3.0`)
 
-`wirehair_v3_stateful_fuzz` (`V3StatefulFuzz.cpp`, seeded from `test/vectors/wirehair_v3_reference_vectors.json` and `codec/fuzz/corpus/v3_stateful/`) exercises all `26/26` `WIREHAIR_3.0` C99 ABI exports:
+`wirehair_v3_stateful_fuzz` (`V3StatefulFuzz.cpp`) and `wirehair_v3_boundary_fuzz` (`V3BoundaryFuzz.cpp`), seeded from `test/vectors/wirehair_v3_reference_vectors.json` and `codec/fuzz/corpus/v3_stateful/`, exercise all `26/26` `WIREHAIR_3.0` C99 ABI exports and the `<wirehair/wirehair.hpp>` C++20 RAII wrapper across all active host ISAs:
 
 - Untrusted 32-byte wire descriptors (`wirehair_v3_descriptor_validate` / `serialize` / `init`),
 - Reusable `WirehairV3EncoderPlan` and Direct-Form `W` (`wirehair_v3_plan_requirements` / `plan_init` / `encoder_requirements_with_plan` / `encoder_init_with_plan`),

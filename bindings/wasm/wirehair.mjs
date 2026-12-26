@@ -310,7 +310,7 @@ export class WirehairEncoder {
             let srcPtr = srcPtrIn;
             if (srcPtr === 0) {
                 if (msgIsOwnWasm) {
-                    if (msgOwnOffset !== 0) {
+                    if (msgOwnOffset !== 0 && !ctx.overlapsScratch(msgOwnOffset, msgOwnLength)) {
                         srcPtr = msgOwnOffset;
                     } else {
                         tempMsg = ctx.allocAligned(msgOwnLength, 64);
@@ -665,7 +665,7 @@ export class WirehairDecoder {
         }
         const len = packetData.byteLength;
         const ctx = this._ctx;
-        if (packetData.buffer === ctx.memory.buffer) {
+        if (packetData.buffer === ctx.memory.buffer && packetData.byteOffset !== 0) {
             if (len > 0xFFFFFFFF) {
                 return WirehairResult.InvalidSize;
             }
@@ -789,6 +789,10 @@ export async function loadWirehairModule(wasmSource) {
         return new DataView(memory.buffer);
     }
 
+    function overlapsScratch(byteOffset, byteLength) {
+        return byteLength > 0 && byteOffset < (scratchRaw + 320) && (byteOffset + byteLength) > scratchRaw;
+    }
+
     function allocAligned(byteLength, alignment = WIREHAIR_ARENA_ALIGNMENT) {
         if (typeof byteLength !== 'number' || !Number.isInteger(byteLength) ||
             byteLength < 0 || byteLength > MAX_WASM_ALLOC_BYTES) {
@@ -838,11 +842,12 @@ export async function loadWirehairModule(wasmSource) {
     function writeEncoderOptions(ptr, isaOverride = WirehairIsaOverride.Auto) {
         const isaU32 = assertU32(isaOverride, 'isaOverride');
         const v = dv();
-        // ILP32 WirehairV3EncoderOptions (16 B): exec (12 B = 0, 0, 1) + size_t isa_override (4 B)
+        // ILP32 WirehairV3EncoderOptions (20 B): exec (12 B = 0, 0, 1) + i32 isa_override @12 + u32 strip_resident (0) @16
         v.setUint32(ptr + 0, 0, true);
         v.setUint32(ptr + 4, 0, true);
         v.setUint32(ptr + 8, 1, true);
         v.setUint32(ptr + 12, isaU32, true);
+        v.setUint32(ptr + 16, 0, true);
     }
 
     function writePlanOptions(ptr, isaOverride = WirehairIsaOverride.Auto, prefixRepairCache = 0) {
@@ -869,20 +874,22 @@ export async function loadWirehairModule(wasmSource) {
         const extBytes = assertU64BigInt(externalOutputBytes, 'externalOutputBytes');
         const v = dv();
         // ILP32 WirehairV3DecoderOptions (40 B):
-        //   u64 external_output_bytes @0
-        //   u32 max_extra_repairs     @8
-        //   u32 isa_override          @12
-        //   u64 use_external_output   @16
-        //   exec (12 B)               @24
-        //   void* external_output_buf @36
+        //   u64 external_output_bytes      @0
+        //   u32 max_extra_repairs          @8
+        //   i32 isa_override               @12
+        //   exec (12 B)                    @16
+        //   void* external_output_buf      @28
+        //   const WirehairV3EncoderPlan*   @32
+        //   size_t use_external_output     @36
         v.setBigUint64(ptr + 0, extBytes, true);
         v.setUint32(ptr + 8, extraU32, true);
         v.setUint32(ptr + 12, isaU32, true);
-        v.setBigUint64(ptr + 16, extPtr !== 0 ? 1n : 0n, true);
-        v.setUint32(ptr + 24, 0, true);
-        v.setUint32(ptr + 28, 0, true);
-        v.setUint32(ptr + 32, 1, true);
-        v.setUint32(ptr + 36, extPtr, true);
+        v.setUint32(ptr + 16, 0, true);
+        v.setUint32(ptr + 20, 0, true);
+        v.setUint32(ptr + 24, 1, true);
+        v.setUint32(ptr + 28, extPtr, true);
+        v.setUint32(ptr + 32, 0, true);
+        v.setUint32(ptr + 36, extPtr !== 0 ? 1 : 0, true);
     }
 
     function readRequirements(ptr) {
@@ -920,6 +927,7 @@ export async function loadWirehairModule(wasmSource) {
         OFF_OUT1,
         OFF_OUT2,
         dv,
+        overlapsScratch,
         allocAligned,
         writeDescriptor,
         writeEncoderOptions,
@@ -950,7 +958,10 @@ export async function loadWirehairModule(wasmSource) {
             if (!(wireBytes32 instanceof Uint8Array) || wireBytes32.byteLength !== WIREHAIR_DESCRIPTOR_BYTES) {
                 throw new RangeError('Wirehair descriptor must be a 32-byte Uint8Array');
             }
-            new Uint8Array(memory.buffer, OFF_OUT0, WIREHAIR_DESCRIPTOR_BYTES).set(wireBytes32);
+            const srcDesc = (wireBytes32.buffer === memory.buffer && overlapsScratch(wireBytes32.byteOffset, wireBytes32.byteLength))
+                ? wireBytes32.slice()
+                : wireBytes32;
+            new Uint8Array(memory.buffer, OFF_OUT0, WIREHAIR_DESCRIPTOR_BYTES).set(srcDesc);
             const rc = ex.wirehair_v3_descriptor_validate(OFF_OUT0, WIREHAIR_DESCRIPTOR_BYTES, OFF_DESC);
             checkStatus(ex, memory, rc, 'wirehair_v3_descriptor_validate');
             const v = dv();

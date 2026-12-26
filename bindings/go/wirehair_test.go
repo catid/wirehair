@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -938,4 +939,73 @@ func TestR3ResourceExhaustedOnAllocAndPoolFailure(t *testing.T) {
 		t.Fatalf("NewThreadPool failure = %v, want ErrResourceExhausted", err)
 	}
 	goPoolCreate = savedPool
+}
+
+func TestR6ISAFlagRejectionAndNilZeroReceiverSafety(t *testing.T) {
+	desc, err := NewDescriptor(64*64, 64, 11)
+	if err != nil {
+		t.Fatalf("NewDescriptor: %v", err)
+	}
+	msg := makePayload(64*64, 0x601)
+
+	// Bitflag / negative / out-of-range ISAOverride values (incl. legacy 0x10000 STRIP_RESIDENT)
+	// must be rejected cleanly with ErrInvalidInput and never borrow Go slice memory.
+	for _, badISA := range []ISAOverride{-1, -0x10000, 11, 99, 0x10000, 0x10001, math.MinInt32, math.MaxInt32} {
+		if _, err := EncoderRequirements(desc, EncoderOptions{ISAOverride: badISA}); err != ErrInvalidInput {
+			t.Fatalf("EncoderRequirements(ISA=%#x) = %v, want ErrInvalidInput", int32(badISA), err)
+		}
+		if _, err := NewEncoder(desc, msg, EncoderOptions{ISAOverride: badISA}); err != ErrInvalidInput {
+			t.Fatalf("NewEncoder(ISA=%#x) = %v, want ErrInvalidInput", int32(badISA), err)
+		}
+		if _, err := NewPlan(64, 11, PlanOptions{ISAOverride: badISA}); err != ErrInvalidInput {
+			t.Fatalf("NewPlan(ISA=%#x) = %v, want ErrInvalidInput", int32(badISA), err)
+		}
+		if _, err := NewDecoder(desc, DecoderOptions{ISAOverride: badISA}); err != ErrInvalidInput {
+			t.Fatalf("NewDecoder(ISA=%#x) = %v, want ErrInvalidInput", int32(badISA), err)
+		}
+	}
+
+	// Nil and zero-value ReservedSlot / Encoder / Decoder receivers must never panic.
+	var nilSlot *ReservedSlot
+	var zeroSlot ReservedSlot
+	if nilSlot.SlotID() != 0 || zeroSlot.SlotID() != 0 {
+		t.Fatalf("expected 0 SlotID on nil/zero ReservedSlot")
+	}
+	if nilSlot.Payload() != nil || zeroSlot.Payload() != nil {
+		t.Fatalf("expected nil Payload on nil/zero ReservedSlot")
+	}
+	if _, err := nilSlot.Commit(0, 64); err != ErrInvalidInput {
+		t.Fatalf("nilSlot.Commit = %v, want ErrInvalidInput", err)
+	}
+	if err := zeroSlot.Abort(); err != ErrInvalidInput {
+		t.Fatalf("zeroSlot.Abort = %v, want ErrInvalidInput", err)
+	}
+
+	var nilEnc *Encoder
+	var nilDec *Decoder
+	var zeroDec Decoder
+	if nilEnc.Descriptor().BlockCount() != 0 || nilEnc.Requirements().BlockCount != 0 {
+		t.Fatalf("nilEnc Descriptor/Requirements non-zero")
+	}
+	if nilDec.Descriptor().BlockCount() != 0 || nilDec.Requirements().BlockCount != 0 {
+		t.Fatalf("nilDec Descriptor/Requirements non-zero")
+	}
+	if _, err := zeroDec.Recover(); err != ErrInvalidInput {
+		t.Fatalf("zeroDec.Recover = %v, want ErrInvalidInput", err)
+	}
+
+	// Unready and closed Decoder.Recover() must return ErrNotReady / ErrInvalidInput before allocation.
+	dec, err := NewDecoder(desc, DecoderOptions{})
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	if _, err := dec.Recover(); err != ErrNotReady {
+		t.Fatalf("unready dec.Recover = %v, want ErrNotReady", err)
+	}
+	if err := dec.Close(); err != nil {
+		t.Fatalf("dec.Close: %v", err)
+	}
+	if _, err := dec.Recover(); err != ErrInvalidInput {
+		t.Fatalf("closed dec.Recover = %v, want ErrInvalidInput", err)
+	}
 }

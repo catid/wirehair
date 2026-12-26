@@ -831,7 +831,8 @@ fn build_raw_encoder_options(
         }
     };
     Ok(sys::WirehairV3EncoderOptions {
-        isa_override: options.isa_override.to_raw() as usize,
+        isa_override: options.isa_override.to_raw(),
+        strip_resident: 0,
         exec,
     })
 }
@@ -862,9 +863,10 @@ fn build_raw_decoder_options(
     Ok(sys::WirehairV3DecoderOptions {
         max_extra_repairs: options.max_extra_repairs,
         isa_override: options.isa_override.to_raw(),
-        use_external_output: options.use_external_output as u64,
+        use_external_output: usize::from(options.use_external_output),
         external_output_buf: ext_ptr,
         external_output_bytes: ext_bytes,
+        plan: std::ptr::null(),
         exec,
     })
 }
@@ -959,18 +961,6 @@ impl PlanOptions {
         self.pool = None;
         self.workers = workers;
         self
-    }
-
-    /// Alias for [`PlanOptions::with_workers`] (`0..=63`; `0` or `1` runs single-threaded).
-    pub fn with_max_threads(mut self, max_threads: u32) -> Self {
-        self.pool = None;
-        self.workers = max_threads;
-        self
-    }
-
-    /// Configured maximum worker thread count (`0..=63`; `0` or `1` runs single-threaded).
-    pub const fn max_threads(&self) -> u32 {
-        self.workers
     }
 }
 
@@ -2316,23 +2306,22 @@ mod tests {
     }
 
     #[test]
-    fn plan_options_max_threads_alias_and_bounds() {
-        let opts = PlanOptions::default().with_max_threads(4);
-        assert_eq!(opts.max_threads(), 4);
+    fn plan_options_workers_and_raw_option_bounds() {
+        let opts = PlanOptions::default().with_workers(4);
         assert_eq!(opts.workers, 4);
         let plan = EncoderPlan::new(48, 7, opts).expect("4-thread plan init");
         assert_eq!(plan.info().block_count, 48);
 
-        let zero_opts = PlanOptions::default().with_max_threads(0);
-        assert_eq!(zero_opts.max_threads(), 0);
+        let zero_opts = PlanOptions::default().with_workers(0);
+        assert_eq!(zero_opts.workers, 0);
         assert!(EncoderPlan::new(48, 7, zero_opts).is_ok());
 
-        let max_ok = PlanOptions::default().with_max_threads(MAX_WORKERS);
-        assert_eq!(max_ok.max_threads(), MAX_WORKERS);
+        let max_ok = PlanOptions::default().with_workers(MAX_WORKERS);
+        assert_eq!(max_ok.workers, MAX_WORKERS);
         assert!(EncoderPlan::requirements(48, 7, max_ok).is_ok());
 
-        let bad_opts = PlanOptions::default().with_max_threads(MAX_WORKERS + 1);
-        assert_eq!(bad_opts.max_threads(), MAX_WORKERS + 1);
+        let bad_opts = PlanOptions::default().with_workers(MAX_WORKERS + 1);
+        assert_eq!(bad_opts.workers, MAX_WORKERS + 1);
         assert_eq!(
             EncoderPlan::requirements(48, 7, bad_opts.clone()).unwrap_err(),
             Error::InvalidInput
@@ -2340,6 +2329,33 @@ mod tests {
         assert_eq!(
             EncoderPlan::new(48, 7, bad_opts).unwrap_err(),
             Error::InvalidInput
+        );
+
+        let desc = Descriptor::new(48 * 64, 64, 7).expect("desc");
+        let mut raw_req = sys::WirehairV3Requirements::default();
+        let bad_eopts = sys::WirehairV3EncoderOptions {
+            strip_resident: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { sys::wirehair_v3_encoder_requirements(desc.as_raw(), &bad_eopts, &mut raw_req) },
+            sys::WirehairV3_InvalidInput
+        );
+        let bad_dopts = sys::WirehairV3DecoderOptions {
+            use_external_output: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { sys::wirehair_v3_decoder_requirements(desc.as_raw(), &bad_dopts, &mut raw_req) },
+            sys::WirehairV3_InvalidInput
+        );
+        let ok_dopts = sys::WirehairV3DecoderOptions {
+            plan: plan.as_raw(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { sys::wirehair_v3_decoder_requirements(desc.as_raw(), &ok_dopts, &mut raw_req) },
+            sys::WirehairV3_Success
         );
     }
 
@@ -2431,6 +2447,7 @@ mod tests {
         // WH-BUG-06: manual Default on WirehairV3DecoderOptions initializes raw pointers to null.
         let raw_dec_opts = sys::WirehairV3DecoderOptions::default();
         assert!(raw_dec_opts.external_output_buf.is_null());
+        assert!(raw_dec_opts.plan.is_null());
         assert!(raw_dec_opts.exec.exec_ctx.is_null());
         assert_eq!(raw_dec_opts.exec.max_workers, 1);
 

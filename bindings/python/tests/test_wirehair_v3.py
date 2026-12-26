@@ -1372,6 +1372,46 @@ class TestWirehairV3(unittest.TestCase):
             self.assertIs(type(b_last), bytes)
             self.assertEqual(b_last, small_msg[(k - 1) * 64 :])
 
+    def test_r6_settled_slot_precedence_and_flag_isa_rejection(self) -> None:
+        desc = wh3.Descriptor(16 * 64, 64, seed=7)
+        msg = make_payload(16 * 64, 0xA601)
+        for bad_isa in (-1, 11, 99, 0x10000, -0x10000):
+            with self.assertRaises(wh3.WirehairError) as ctx_e:
+                wh3.Encoder(desc, msg, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(ctx_e.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as ctx_p:
+                wh3.EncoderPlan(16, seed=7, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(ctx_p.exception.result, wh3.Result.INVALID_INPUT)
+            with self.assertRaises(wh3.WirehairError) as ctx_d:
+                wh3.Decoder(desc, isa_override=bad_isa)  # type: ignore[arg-type]
+            self.assertEqual(ctx_d.exception.result, wh3.Result.INVALID_INPUT)
+
+        with wh3.Encoder(desc, msg) as enc, wh3.Decoder(desc) as dec:
+            # Already-aborted slot must raise INVALID_INPUT even when data_bytes is wrong (0 or 999).
+            s1 = dec.reserve_slot()
+            s1.abort()
+            for bad_len in (0, 63, 65, 999):
+                with self.assertRaises(wh3.WirehairError) as ctx_s1:
+                    s1.commit(0, bad_len)
+                self.assertEqual(ctx_s1.exception.result, wh3.Result.INVALID_INPUT)
+
+            # Already-committed slot must raise INVALID_INPUT even when data_bytes is wrong.
+            s2 = dec.reserve_slot()
+            s2.payload[:] = enc.emit_packet(0)
+            self.assertFalse(s2.commit(0, 64))
+            for bad_len in (0, 63, 65):
+                with self.assertRaises(wh3.WirehairError) as ctx_s2:
+                    s2.commit(0, bad_len)
+                self.assertEqual(ctx_s2.exception.result, wh3.Result.INVALID_INPUT)
+
+            # Slot on an already-closed decoder must raise INVALID_INPUT even when data_bytes is wrong.
+            s3 = dec.reserve_slot()
+            dec.close()
+            with self.assertRaises(wh3.WirehairError) as ctx_s3:
+                s3.commit(1, 0)
+            self.assertEqual(ctx_s3.exception.result, wh3.Result.INVALID_INPUT)
+            s3.abort()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,5 +75,41 @@ int main() {
     CHECK(dec.push_packet(16, View(a).first(64)) == WirehairV3_Success);
     a[1] ^= 1;
     CHECK(dec.push_packet(16, View(a).first(64)) == WirehairV3_DuplicateConflict);
+
+    // ReservedSlot must retain BOTH Decoder arena AND Plan arena even when
+    // Plan and Decoder are destroyed while ReservedSlot remains open, and Decoder::init must
+    // reject raw unretained `options.plan` pointers when `plan == nullptr`.
+    {
+        WirehairV3DecoderOptions raw_bypass{};
+        raw_bypass.plan = reinterpret_cast<const WirehairV3EncoderPlan*>(alignof(std::max_align_t) * 64u);
+        Decoder bad_dec;
+        CHECK(bad_dec.init(desc, raw_bypass, nullptr) == WirehairV3_InvalidInput);
+
+        ReservedSlot outliving_commit;
+        ReservedSlot outliving_abort;
+        {
+            Decoder scoped_dec;
+            {
+                Plan scoped_plan;
+                WirehairV3PlanOptions po{};
+                po.prefix_repair_cache = 64;
+                CHECK(scoped_plan.init(16, 3, po) == WirehairV3_Success);
+                CHECK(scoped_dec.init(desc, opts, &scoped_plan) == WirehairV3_Success);
+            }
+            for (uint32_t i = 1; i < 16; ++i) {
+                std::array<uint8_t, 64> p{};
+                uint32_t pn = 0;
+                CHECK(enc.emit_packet(i, p, &pn) == WirehairV3_Success);
+                CHECK(scoped_dec.push_packet(i, View(p).first(pn)) == WirehairV3_NeedMore);
+            }
+            CHECK(scoped_dec.reserve_slot(outliving_commit) == WirehairV3_Success);
+            CHECK(scoped_dec.reserve_slot(outliving_abort) == WirehairV3_Success);
+            uint32_t rn = 0;
+            CHECK(enc.emit_repair(16, outliving_commit.payload(), &rn) == WirehairV3_Success && rn == 64);
+        }
+        ReservedSlot moved_commit(std::move(outliving_commit));
+        CHECK(moved_commit.commit(16, 64) == WirehairV3_NeedMore);
+        CHECK(outliving_abort.abort() == WirehairV3_Success);
+    }
     return 0;
 }

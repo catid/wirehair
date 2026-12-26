@@ -220,58 +220,44 @@ typedef struct WirehairV3Descriptor_t
 /* Options & Arena Requirements (Explicitly Aligned for Zero -Wpadded)        */
 /*----------------------------------------------------------------------------*/
 
-/* Optional bitflag OR'd into `WirehairV3EncoderOptions::isa_override` to select
-   Strip-Resident Schur wave execution (WH-ALG-R4-01):
-     - Eliminates the persistent `num_strips_64 * N * 64 B` encoder D-table
-       (e.g., 1,186 MB -> 3.47 MB payload workspace at K = 16,384, S = 64 KiB, 1T),
-       solving G-strip L3 waves on demand during repair emission.
-     - Contract when set: caller `message` is borrowed by reference and MUST remain
-       live and unmodified across all `emit_*` calls on that encoder handle, and
-       `emit_*` calls on the same handle must be serialized by the caller (internal
-       `options->exec` multi-worker strip parallelism remains active). */
-#define WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT 0x10000u
-
+/* Encoder configuration options (zero padding on LP64, LLP64, and ILP32):
+     - `isa_override`: runtime SIMD kernel override (`WirehairV3Isa_Auto` = 0).
+     - `strip_resident`:
+         0 = arena-owned intermediate D-table (default; `message` is consumed
+             synchronously during init and concurrent `emit_*` calls on the
+             handle into disjoint output buffers are safe);
+         1 = Strip-Resident Schur wave execution (`K >= 4,096`), eliminating the
+             persistent `num_strips_64 * N * 64 B` encoder D-table by solving
+             G-strip L3 waves on demand directly from caller `message` (`message`
+             is borrowed by reference and MUST remain live and unmodified across
+             all `emit_*` calls, and `emit_*` calls on that handle must be
+             serialized by the caller while internal `exec` strip parallelism
+             remains active). Values > 1 fail with `WirehairV3_InvalidInput`. */
 typedef struct WirehairV3EncoderOptions_t
 {
-    WirehairV3Exec exec;
-    /* Pointer-sized strictly to eliminate tail padding under -Wpadded; accepts
-       WirehairV3IsaOverride values optionally OR'd with WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT. */
-    size_t         isa_override;
+    WirehairV3Exec        exec;
+    WirehairV3IsaOverride isa_override;
+    uint32_t              strip_resident;
 } WirehairV3EncoderOptions;
 
-/* Optional helper macros encoding a 64B-aligned immutable `const WirehairV3EncoderPlan*`
-   into `WirehairV3DecoderOptions::use_external_output` (0 ABI / struct-layout change):
-     - Enables the plan's precomputed `r_cache = 4` (`32 * K` B) direct `GF(2^64)` small-loss
-       (`m <= 4`) decoder fastpath across reusable `(profile_id, block_count, seed)` sessions
-       (`plan` must outlive the decoder handle and match descriptor `(profile_id, K, seed)`).
-     - Use `WIREHAIR_V3_DECODER_WITH_PLAN(plan)` for arena-internal output, or
-       `WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan)` when pairing with `external_output_buf`
-       (also safe in `wirehair_v3_decoder_requirements` when sizing external output). */
-#if defined(__cplusplus)
-#  define WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) \
-      (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<const WirehairV3EncoderPlan*>(plan_ptr))))
-#  define WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan_ptr) \
-      (WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) | static_cast<uint64_t>(1u))
-#else
-#  define WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) \
-      ((uint64_t)(uintptr_t)(const WirehairV3EncoderPlan*)(plan_ptr))
-#  define WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan_ptr) \
-      (WIREHAIR_V3_DECODER_WITH_PLAN(plan_ptr) | (uint64_t)1u)
-#endif
-
+/* Decoder configuration options (zero padding on LP64, LLP64, and ILP32):
+     - `plan`: optional immutable `const WirehairV3EncoderPlan*` matching
+       descriptor `(profile_id, K, seed)`; enables the plan's precomputed
+       4-row `GF(2^64)` small-loss (`m <= 4`) direct decoder fastpath with
+       0 extra decoder arena bytes (`plan` must outlive the decoder handle).
+     - `use_external_output` (0 or 1): set to 1 to size or bind caller-owned
+       `external_output_buf` (`>= K * block_bytes`; passing a non-NULL
+       `external_output_buf` to `decoder_init` also enables external storage).
+       Values > 1 fail with `WirehairV3_InvalidInput`. */
 typedef struct WirehairV3DecoderOptions_t
 {
-    uint64_t              external_output_bytes;
-    uint32_t              max_extra_repairs; /* 0 selects 16 */
-    WirehairV3IsaOverride isa_override;
-    /* Low bit (0 or 1): set for sizing external output without a buffer (init
-       requires external_output_buf and its capacity in bytes; a non-null buffer
-       implies external storage even when bit 0 is 0). Upper bits (>= bit 6)
-       optionally carry a 64B-aligned const WirehairV3EncoderPlan* via
-       WIREHAIR_V3_DECODER_WITH_PLAN / WIREHAIR_V3_DECODER_EXT_WITH_PLAN. */
-    uint64_t              use_external_output;
-    WirehairV3Exec        exec;
-    void*                 external_output_buf;
+    uint64_t                     external_output_bytes;
+    uint32_t                     max_extra_repairs; /* 0 selects 16; max 1,024 */
+    WirehairV3IsaOverride        isa_override;
+    WirehairV3Exec               exec;
+    void*                        external_output_buf;
+    const WirehairV3EncoderPlan* plan;
+    size_t                       use_external_output;
 } WirehairV3DecoderOptions;
 
 typedef struct WirehairV3PlanOptions_t
@@ -317,9 +303,10 @@ typedef char wirehair_v3_assert_req_sz_[(sizeof(WirehairV3Requirements) == 40u) 
 typedef char wirehair_v3_assert_exec_sz_[(sizeof(WirehairV3Exec) == (3u * sizeof(void*))) ? 1 : -1];
 typedef char wirehair_v3_assert_popt_sz_[(sizeof(WirehairV3PlanOptions) == (8u + sizeof(WirehairV3Exec))) ? 1 : -1];
 typedef char wirehair_v3_assert_preq_sz_[(sizeof(WirehairV3PlanRequirements) == 32u) ? 1 : -1];
-typedef char wirehair_v3_assert_eopt_sz_[(sizeof(WirehairV3EncoderOptions) == (sizeof(void*) + sizeof(WirehairV3Exec))) ? 1 : -1];
-typedef char wirehair_v3_assert_dopt_sz_[(sizeof(WirehairV3DecoderOptions) == (24u + sizeof(void*) + sizeof(WirehairV3Exec))) ? 1 : -1];
+typedef char wirehair_v3_assert_eopt_sz_[(sizeof(WirehairV3EncoderOptions) == (8u + sizeof(WirehairV3Exec))) ? 1 : -1];
+typedef char wirehair_v3_assert_dopt_sz_[(sizeof(WirehairV3DecoderOptions) == (16u + 3u * sizeof(void*) + sizeof(WirehairV3Exec))) ? 1 : -1];
 typedef char wirehair_v3_assert_dopt_ext_off_[(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 0u) ? 1 : -1];
+typedef char wirehair_v3_assert_dopt_exec_off_[(offsetof(WirehairV3DecoderOptions, exec) == 16u) ? 1 : -1];
 
 /*----------------------------------------------------------------------------*/
 /* Diagnostics & Descriptor API                                               */
@@ -387,8 +374,10 @@ WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_requirements(
     const WirehairV3EncoderOptions* options,
     WirehairV3Requirements* req_out);
 
-/* Both init functions consume the complete message synchronously. The input
-   can be released on return. Concurrent emission is safe with disjoint outputs. */
+/* Both init functions consume `message` synchronously unless `options->strip_resident == 1`,
+   which borrows `message` by reference across serialized `emit_*` calls. When
+   `strip_resident == 0` (the default), `message` may be released on return and
+   concurrent emission into disjoint output buffers is safe. */
 WIREHAIR_V3_EXPORT WirehairV3Result wirehair_v3_encoder_init(
     const WirehairV3Descriptor* desc,
     const void* message,

@@ -1209,6 +1209,16 @@ class ReservedSlot(_NonCopyableNativeMixin):
         _check_owner_pid(self._owner_pid, "ReservedSlot")
         pid = _check_u32(packet_id)
         dbytes = _check_nonbool_int(data_bytes)
+        with self._slot_lock:
+            if (
+                self._committed
+                or self._mv is None
+                or self._buf is None
+                or self._token is None
+                or self._decoder._closing
+                or not self._decoder._raw
+            ):
+                raise WirehairError(Result.INVALID_INPUT)
         if dbytes != self._decoder._expected_packet_bytes(pid):
             self.abort()
             raise WirehairError(Result.INVALID_SIZE)

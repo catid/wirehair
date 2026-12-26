@@ -2030,7 +2030,7 @@ void test_descriptor_and_edge_contracts() {
     WirehairV3Requirements ereq{}, dreq{};
     {
         WirehairV3EncoderOptions bad_eo{};
-        bad_eo.isa_override = UINT32_MAX;
+        bad_eo.isa_override = static_cast<WirehairV3IsaOverride>(UINT32_MAX);
         WH3_REQUIRE(wirehair_v3_encoder_requirements(&d300, &bad_eo, &ereq) == WirehairV3_InvalidInput);
     }
     WH3_REQUIRE(wirehair_v3_encoder_requirements(&d300, nullptr, &ereq) == WirehairV3_Success);
@@ -6033,6 +6033,10 @@ void dump_reference_vectors_json(const char* out_path) {
 class WaveSplitNtPool {
 public:
     WaveSplitNtPool() {
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            pair_epoch_[p].store(0u, std::memory_order_relaxed);
+            next_pair_epoch_[p] = 0u;
+        }
         for (uint32_t w = 0u; w < 4u; ++w) {
             done_epoch_[w].store(0u, std::memory_order_relaxed);
         }
@@ -6043,7 +6047,8 @@ public:
 
     ~WaveSplitNtPool() {
         stop_.store(true, std::memory_order_release);
-        epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        pair_epoch_[0].fetch_add(1u, std::memory_order_acq_rel);
+        pair_epoch_[1].fetch_add(1u, std::memory_order_acq_rel);
         for (uint32_t w = 0u; w < 4u; ++w) {
             if (threads_[w].joinable()) threads_[w].join();
         }
@@ -6062,6 +6067,12 @@ public:
     }
 
 private:
+    struct PairDesc {
+        WirehairV3TaskFn fn{nullptr};
+        void*            ctx{nullptr};
+        uint32_t         count{0u};
+    };
+
     static void trampoline(void* exec_ctx, uint32_t task_count, WirehairV3TaskFn fn, void* task_ctx) {
         if (task_count == 0u || fn == nullptr) return;
         auto* self = static_cast<WaveSplitNtPool*>(exec_ctx);
@@ -6069,15 +6080,15 @@ private:
             fn(task_ctx, 0u);
             return;
         }
-        const uint32_t wave = self->wave_counter_.fetch_add(1u, std::memory_order_relaxed);
-        const uint32_t pair_base = ((wave & 1u) == 0u) ? 0u : 2u;
-        self->task_fn_     = fn;
-        self->task_ctx_    = task_ctx;
-        self->task_count_  = task_count;
-        self->active_base_ = pair_base;
-        const uint32_t ep  = self->epoch_.load(std::memory_order_relaxed) + 1u;
+        const uint32_t wave      = self->wave_counter_.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t pair_idx  = wave & 1u;
+        const uint32_t pair_base = pair_idx * 2u;
+        self->pair_desc_[pair_idx].fn    = fn;
+        self->pair_desc_[pair_idx].ctx   = task_ctx;
+        self->pair_desc_[pair_idx].count = task_count;
+        const uint32_t ep = ++self->next_pair_epoch_[pair_idx];
         // Release work descriptor strictly via store-release (zero lock-prefixed RMW).
-        self->epoch_.store(ep, std::memory_order_release);
+        self->pair_epoch_[pair_idx].store(ep, std::memory_order_release);
 
         // Join active worker pair strictly via load-acquire spin (zero lock-prefixed RMW on join!).
         while (self->done_epoch_[pair_base].load(std::memory_order_acquire) < ep ||
@@ -6087,40 +6098,36 @@ private:
     }
 
     void worker_loop(uint32_t wid) {
+        const uint32_t pair_idx = wid >> 1u;
+        const uint32_t lane     = wid & 1u;
         uint32_t seen = 0u;
         for (;;) {
-            uint32_t ep = epoch_.load(std::memory_order_acquire);
+            uint32_t ep = pair_epoch_[pair_idx].load(std::memory_order_acquire);
             while (ep == seen) {
                 if (stop_.load(std::memory_order_acquire)) return;
                 std::this_thread::yield();
-                ep = epoch_.load(std::memory_order_acquire);
+                ep = pair_epoch_[pair_idx].load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
             seen = ep;
-            const uint32_t base = active_base_;
-            if (wid == base || wid == base + 1u) {
-                const uint32_t lane = wid - base;
-                const uint32_t n    = task_count_;
-                WirehairV3TaskFn fn = task_fn_;
-                void* ctx           = task_ctx_;
-                for (uint32_t idx = lane; idx < n; idx += 2u) {
-                    fn(ctx, idx);
-                }
-                // Signal completion strictly via release store (no XCHG/LOCK barrier!).
-                done_epoch_[wid].store(ep, std::memory_order_release);
+            const uint32_t n    = pair_desc_[pair_idx].count;
+            WirehairV3TaskFn fn = pair_desc_[pair_idx].fn;
+            void* ctx           = pair_desc_[pair_idx].ctx;
+            for (uint32_t idx = lane; idx < n; idx += 2u) {
+                fn(ctx, idx);
             }
+            // Signal completion strictly via release store (no XCHG/LOCK barrier!).
+            done_epoch_[wid].store(ep, std::memory_order_release);
         }
     }
 
     std::thread threads_[4];
-    std::atomic<uint32_t> epoch_{0u};
+    alignas(64) std::atomic<uint32_t> pair_epoch_[2];
     alignas(64) std::atomic<uint32_t> done_epoch_[4];
+    alignas(64) PairDesc pair_desc_[2];
+    uint32_t next_pair_epoch_[2]{0u, 0u};
     std::atomic<uint32_t> wave_counter_{0u};
     std::atomic<bool> stop_{false};
-    WirehairV3TaskFn task_fn_{nullptr};
-    void* task_ctx_{nullptr};
-    uint32_t task_count_{0u};
-    uint32_t active_base_{0u};
 };
 
 void test_round3_regressions(bool fast_mode) {
@@ -7034,7 +7041,7 @@ void test_wave6_wh3k002_and_projection_regressions(bool fast_mode) {
                 }
 
                 WirehairV3EncoderOptions eop{};
-                eop.isa_override = static_cast<size_t>(ov);
+                eop.isa_override = ov;
                 if (c.mt) eop.exec = ex4;
                 WirehairV3Requirements ereq{};
                 WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &eop, &ereq) == WirehairV3_Success);
@@ -7251,13 +7258,10 @@ void test_r4_strip_resident_schur(bool fast_mode) {
         WirehairV3EncoderPlan* plan = nullptr;
         WH3_REQUIRE(wirehair_v3_plan_init(0ULL, K, 0x7711u, nullptr, parena.ptr, parena.len, &plan) == WirehairV3_Success);
 
-        // Unknown flags or out-of-range low ISA byte must fail closed with InvalidInput
-        for (size_t bad_isa : {size_t{0x20000u},
-                               size_t{0x80000000u},
-                               static_cast<size_t>(UINT32_MAX),
-                               static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT | 99u)}) {
+        // Out-of-range ISA overrides or non-boolean strip_resident (> 1) must fail closed with InvalidInput
+        for (uint32_t bad_isa : {11u, 99u, 0x10000u, 0x20000u, 0x80000000u, UINT32_MAX}) {
             WirehairV3EncoderOptions bad_eo{};
-            bad_eo.isa_override = bad_isa;
+            bad_eo.isa_override = static_cast<WirehairV3IsaOverride>(bad_isa);
             WirehairV3Requirements r_tmp{};
             WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &bad_eo, &r_tmp) == WirehairV3_InvalidInput);
             WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &bad_eo, &r_tmp) == WirehairV3_InvalidInput);
@@ -7269,13 +7273,21 @@ void test_r4_strip_resident_schur(bool fast_mode) {
             WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan, &desc, msg.ptr, &bad_eo, dummy.ptr, dummy.len, &e_tmp) == WirehairV3_InvalidInput);
             WH3_REQUIRE(e_tmp == nullptr);
         }
+        for (uint32_t bad_sr : {2u, 3u, 0x10000u, UINT32_MAX}) {
+            WirehairV3EncoderOptions bad_eo{};
+            bad_eo.strip_resident = bad_sr;
+            WirehairV3Requirements r_tmp{};
+            WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &bad_eo, &r_tmp) == WirehairV3_InvalidInput);
+            WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &bad_eo, &r_tmp) == WirehairV3_InvalidInput);
+        }
 
-        // Unavailable explicit ISA OR'd with STRIP_RESIDENT must return UnsupportedIsa
+        // Unavailable explicit ISA paired with strip_resident = 1 must return UnsupportedIsa
         for (WirehairV3IsaOverride cand : {WirehairV3Isa_SSSE3, WirehairV3Isa_AVX512_GFNI,
                                            WirehairV3Isa_NEON, WirehairV3Isa_WASM_SIMD128}) {
             if (wirehair_v3_active_isa_name(cand) != nullptr) continue;
             WirehairV3EncoderOptions unsup_eo{};
-            unsup_eo.isa_override = static_cast<size_t>(cand) | WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+            unsup_eo.isa_override   = cand;
+            unsup_eo.strip_resident = 1u;
             WirehairV3Requirements r_tmp{};
             WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &unsup_eo, &r_tmp) == WirehairV3_UnsupportedIsa);
             WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &unsup_eo, &r_tmp) == WirehairV3_UnsupportedIsa);
@@ -7287,7 +7299,7 @@ void test_r4_strip_resident_schur(bool fast_mode) {
         eo_r4.exec.parallel_for = ReentrantClaimProbe::parallel_for_cb;
         eo_r4.exec.exec_ctx     = &probe;
         eo_r4.exec.max_workers  = 2u;
-        eo_r4.isa_override      = WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+        eo_r4.strip_resident    = 1u;
 
         WirehairV3Requirements req_r4{};
         WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &eo_r4, &req_r4) == WirehairV3_Success);
@@ -7333,7 +7345,7 @@ void test_r4_strip_resident_schur(bool fast_mode) {
             WH3_REQUIRE(wirehair_v3_plan_init(0ULL, K, 0x1234u, nullptr, parena.ptr, parena.len, &plan) == WirehairV3_Success);
 
             WirehairV3EncoderOptions eo_base{}, eo_r4{};
-            eo_r4.isa_override = WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+            eo_r4.strip_resident = 1u;
 
             WirehairV3Requirements r_plan_base{}, r_plan_r4{}, r_solo_base{}, r_solo_r4{};
             WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &eo_base, &r_plan_base) == WirehairV3_Success);
@@ -7354,7 +7366,7 @@ void test_r4_strip_resident_schur(bool fast_mode) {
             WirehairV3Descriptor desc{};
             WH3_REQUIRE(wirehair_v3_descriptor_init(&desc, 0ULL, mb, S, 0x5678u) == WirehairV3_Success);
             WirehairV3EncoderOptions eo_r4{};
-            eo_r4.isa_override = WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+            eo_r4.strip_resident = 1u;
             WirehairV3Requirements r_solo_r4{};
             WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &eo_r4, &r_solo_r4) == WirehairV3_Success);
             const uint64_t cap_mb = (K_big == 65536u) ? (24ULL << 20) : (96ULL << 20);
@@ -7508,7 +7520,8 @@ void test_r4_strip_resident_schur(bool fast_mode) {
 
                 WirehairV3EncoderOptions eo_cand{};
                 if (tc.mt) eo_cand.exec = ex4;
-                eo_cand.isa_override = static_cast<size_t>(ov) | WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+                eo_cand.isa_override   = ov;
+                eo_cand.strip_resident = 1u;
 
                 WirehairV3Requirements r_cand{};
                 if (tc.with_plan) {
@@ -7659,24 +7672,27 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
         WH3_REQUIRE(wirehair_v3_plan_init(0ULL, K, 0u, nullptr, pa.ptr, pa.len, &plan) == WirehairV3_Success);
 
         WirehairV3Requirements dreq{};
-        for (uint64_t bad_ueo : {uint64_t{2u}, uint64_t{3u}, uint64_t{62u}, uint64_t{63u},
-                                 WIREHAIR_V3_DECODER_WITH_PLAN(plan) | uint64_t{2u}}) {
+        for (size_t bad_ueo : {size_t{2u}, size_t{3u}, size_t{62u}, size_t{63u}, ~size_t{0u}}) {
             WirehairV3DecoderOptions dop{};
             dop.use_external_output = bad_ueo;
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_InvalidInput);
         }
-        // Uninitialized magic at 64B-aligned buffer -> InvalidInput
+        // Misaligned plan pointer or uninitialized magic at 64B-aligned buffer -> InvalidInput
         AlignedBuf fake_pa(256u);
         std::memset(fake_pa.ptr, 0, fake_pa.len);
         {
+            WirehairV3DecoderOptions dop_unaligned{};
+            dop_unaligned.plan = reinterpret_cast<const WirehairV3EncoderPlan*>(pa.ptr + 8u);
+            WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop_unaligned, &dreq) == WirehairV3_InvalidInput);
+
             WirehairV3DecoderOptions dop{};
-            dop.use_external_output = WIREHAIR_V3_DECODER_WITH_PLAN(reinterpret_cast<const WirehairV3EncoderPlan*>(fake_pa.ptr));
+            dop.plan = reinterpret_cast<const WirehairV3EncoderPlan*>(fake_pa.ptr);
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_InvalidInput);
         }
         // Mismatched K or seed -> InvalidInput
         {
             WirehairV3DecoderOptions dop{};
-            dop.use_external_output = WIREHAIR_V3_DECODER_WITH_PLAN(plan);
+            dop.plan = plan;
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc_bad_k, &dop, &dreq) == WirehairV3_InvalidInput);
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc_bad_seed, &dop, &dreq) == WirehairV3_InvalidInput);
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_Success);
@@ -7694,7 +7710,8 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
             WH3_REQUIRE(wirehair_v3_decoder_init(&desc, &dop, pa.ptr, pa.len, &dec) == WirehairV3_InvalidInput);
 
             WirehairV3DecoderOptions dop_ext{};
-            dop_ext.use_external_output   = WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan);
+            dop_ext.use_external_output   = 1u;
+            dop_ext.plan                  = plan;
             dop_ext.external_output_buf   = pa.ptr;
             dop_ext.external_output_bytes = static_cast<uint64_t>(K) * S;
             if (pa.len >= static_cast<size_t>(K) * S) {
@@ -7752,14 +7769,15 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
 
                         WirehairV3DecoderOptions dop{};
                         dop.isa_override          = isa.ov;
-                        dop.use_external_output   = WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan);
+                        dop.use_external_output   = 1u;
+                        dop.plan                  = plan;
                         dop.external_output_buf   = ext_out.ptr;
                         dop.external_output_bytes = ext_out.len;
                         if (mt == 1) dop.exec = pool4.make_exec();
 
                         WirehairV3Requirements dreq{}, dreq_no_plan{};
                         WirehairV3DecoderOptions dop_np = dop;
-                        dop_np.use_external_output = 1u;
+                        dop_np.plan = nullptr;
                         WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_Success);
                         WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop_np, &dreq_no_plan) == WirehairV3_Success);
                         // 0 extra decoder arena bytes when binding a plan!
@@ -7805,7 +7823,8 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
                     std::memset(ext_out.ptr, 0x3C, ext_out.len);
                     WirehairV3DecoderOptions dop{};
                     dop.isa_override          = isa.ov;
-                    dop.use_external_output   = WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan);
+                    dop.use_external_output   = 1u;
+                    dop.plan                  = plan;
                     dop.external_output_buf   = ext_out.ptr;
                     dop.external_output_bytes = ext_out.len;
                     WirehairV3Requirements dreq{};
@@ -7875,7 +7894,7 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
             ths.emplace_back([&, t]() {
                 const uint32_t m = 1u + (t % 4u);
                 WirehairV3DecoderOptions dop{};
-                dop.use_external_output = WIREHAIR_V3_DECODER_WITH_PLAN(ro_plan);
+                dop.plan = ro_plan;
                 WirehairV3Requirements dr{};
                 WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dr) == WirehairV3_Success);
                 AlignedBuf da(static_cast<size_t>(dr.arena_bytes));
@@ -7928,8 +7947,8 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
             WH3_REQUIRE(wirehair_v3_encoder_emit_range(enc, K, 4u, reps.ptr, S) == WirehairV3_Success);
 
             WirehairV3DecoderOptions dop{};
-            dop.isa_override        = isa.ov;
-            dop.use_external_output = WIREHAIR_V3_DECODER_WITH_PLAN(plan);
+            dop.isa_override = isa.ov;
+            dop.plan         = plan;
             dop.exec                = ex63;
             WirehairV3Requirements dreq{};
             WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_Success);
@@ -8051,7 +8070,7 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
         WirehairV3Descriptor desc2{};
         WH3_REQUIRE(wirehair_v3_descriptor_init(&desc2, 0ULL, virt_b, S2, 0u) == WirehairV3_Success);
         WirehairV3EncoderOptions eop2{};
-        eop2.isa_override = WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT;
+        eop2.strip_resident = 1u;
         WirehairV3DecoderOptions dop2{};
         dop2.max_extra_repairs = 128u;
         WirehairV3Requirements er2{}, dr2{};
@@ -8095,6 +8114,105 @@ static void test_plan_direct_r4_and_front_shortening(bool fast_mode) {
         WH3_REQUIRE(vlen == virt_b);
         WH3_REQUIRE(std::memcmp(static_cast<const uint8_t*>(vptr) + z2 * S2,
                                 virt2.ptr + z2 * S2, static_cast<size_t>(real_b)) == 0);
+    }
+
+    // 17e. Typed option-field bounds, forged plan-handle hardening, C++20 ReservedSlot plan retention,
+    //      and latched CorruptPayload precedence on direct-R4 tail corruption.
+    {
+        constexpr uint32_t K = 33u, S = 64u, fb = 37u;
+        const uint64_t mb = static_cast<uint64_t>(K - 1u) * S + fb;
+        WirehairV3Descriptor desc{};
+        WH3_REQUIRE(wirehair_v3_descriptor_init(&desc, 0ULL, mb, S, 0u) == WirehairV3_Success);
+
+        WirehairV3PlanRequirements preq{};
+        WirehairV3PlanOptions bad_pop{};
+        bad_pop.isa_override = static_cast<WirehairV3IsaOverride>(0x10000);
+        WH3_REQUIRE(wirehair_v3_plan_requirements(0ULL, K, 0u, &bad_pop, &preq) == WirehairV3_InvalidInput);
+        WH3_REQUIRE(wirehair_v3_plan_requirements(0ULL, K, 0u, nullptr, &preq) == WirehairV3_Success);
+        AlignedBuf pa(static_cast<size_t>(preq.arena_bytes));
+        WirehairV3EncoderPlan* plan = nullptr;
+        WH3_REQUIRE(wirehair_v3_plan_init(0ULL, K, 0u, nullptr, pa.ptr, pa.len, &plan) == WirehairV3_Success);
+
+        WirehairV3Requirements req{};
+        WirehairV3EncoderOptions bad_eop{};
+        bad_eop.isa_override = static_cast<WirehairV3IsaOverride>(0x10000);
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &bad_eop, &req) == WirehairV3_InvalidInput);
+        WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &bad_eop, &req) == WirehairV3_InvalidInput);
+        bad_eop = WirehairV3EncoderOptions{};
+        bad_eop.strip_resident = 2u;
+        WH3_REQUIRE(wirehair_v3_encoder_requirements(&desc, &bad_eop, &req) == WirehairV3_InvalidInput);
+        WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, &bad_eop, &req) == WirehairV3_InvalidInput);
+
+        WirehairV3DecoderOptions bad_dop{};
+        bad_dop.isa_override = static_cast<WirehairV3IsaOverride>(0x10000);
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &bad_dop, &req) == WirehairV3_InvalidInput);
+        bad_dop = WirehairV3DecoderOptions{};
+        bad_dop.use_external_output = 2u;
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &bad_dop, &req) == WirehairV3_InvalidInput);
+
+        // Forged plan arena (zeroed header) must be rejected by decoder_requirements and decoder_init
+        AlignedBuf forged_pa(static_cast<size_t>(preq.arena_bytes));
+        std::memset(forged_pa.ptr, 0, forged_pa.len);
+        bad_dop = WirehairV3DecoderOptions{};
+        bad_dop.plan = reinterpret_cast<const WirehairV3EncoderPlan*>(forged_pa.ptr);
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &bad_dop, &req) == WirehairV3_InvalidInput);
+
+        // C++20 wrapper: reject unretained raw options.plan when plan wrapper pointer is omitted,
+        // and retain Plan across Decoder & Plan destruction while ReservedSlot remains outstanding.
+        {
+            WirehairV3DecoderOptions raw_dop{};
+            raw_dop.plan = plan;
+            wirehair::Decoder rej_dec;
+            WH3_REQUIRE(rej_dec.init(desc, raw_dop, nullptr) == WirehairV3_InvalidInput);
+        }
+        {
+            wirehair::ReservedSlot outliving_slot;
+            {
+                wirehair::Decoder tmp_dec;
+                {
+                    wirehair::Plan tmp_plan;
+                    WH3_REQUIRE(tmp_plan.init(K, 0u) == WirehairV3_Success);
+                    WH3_REQUIRE(tmp_dec.init(desc, {}, &tmp_plan) == WirehairV3_Success);
+                }
+                WH3_REQUIRE(tmp_dec.reserve_slot(outliving_slot) == WirehairV3_Success);
+                std::memset(outliving_slot.payload().data(), 0, outliving_slot.payload().size());
+            }
+            WH3_REQUIRE(outliving_slot.abort() == WirehairV3_Success);
+        }
+
+        // Direct-R4 tail corruption latches CorruptPayload across push_packet/reserve/commit/try_decode while allowing abort_slot
+        AlignedBuf msg(static_cast<size_t>(mb)), rep(S);
+        fill_pattern(msg.ptr, msg.len, 0x17E0064ULL);
+        WirehairV3Requirements ereq{}, dreq{};
+        WH3_REQUIRE(wirehair_v3_encoder_requirements_with_plan(plan, &desc, nullptr, &ereq) == WirehairV3_Success);
+        AlignedBuf ea(static_cast<size_t>(ereq.arena_bytes));
+        WirehairV3Encoder* enc = nullptr;
+        WH3_REQUIRE(wirehair_v3_encoder_init_with_plan(plan, &desc, msg.ptr, nullptr, ea.ptr, ea.len, &enc) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_encoder_emit_repair(enc, K, rep.ptr, S, nullptr) == WirehairV3_Success);
+
+        WirehairV3DecoderOptions dop{};
+        dop.plan = plan;
+        dop.max_extra_repairs = 4u;
+        WH3_REQUIRE(wirehair_v3_decoder_requirements(&desc, &dop, &dreq) == WirehairV3_Success);
+        AlignedBuf da(static_cast<size_t>(dreq.arena_bytes));
+        WirehairV3Decoder* dec = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_init(&desc, &dop, da.ptr, da.len, &dec) == WirehairV3_Success);
+
+        uint32_t held_abort = 0u, held_commit = 0u, cap = 0u;
+        void *p_abort = nullptr, *p_commit = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &held_abort, &p_abort, &cap) == WirehairV3_Success);
+        WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &held_commit, &p_commit, &cap) == WirehairV3_Success);
+        for (uint32_t i = 0u; i + 1u < K; ++i) {
+            WH3_REQUIRE(wirehair_v3_decoder_push_packet(dec, i, msg.ptr + static_cast<size_t>(i) * S, S) == WirehairV3_NeedMore);
+        }
+        rep.ptr[S - 1u] ^= 0x01u; // corrupt zero-padded tail byte of missing final block K-1
+        WH3_REQUIRE(wirehair_v3_decoder_push_packet(dec, K, rep.ptr, S) == WirehairV3_CorruptPayload);
+        WH3_REQUIRE(wirehair_v3_decoder_push_packet(dec, K + 1u, rep.ptr, S - 1u) == WirehairV3_CorruptPayload);
+        uint32_t dummy_sl = 0u; void* dummy_p = nullptr;
+        WH3_REQUIRE(wirehair_v3_decoder_reserve_slot(dec, &dummy_sl, &dummy_p, &cap) == WirehairV3_CorruptPayload);
+        WH3_REQUIRE(wirehair_v3_decoder_commit_slot(dec, held_commit, K + 2u, S) == WirehairV3_CorruptPayload);
+        WH3_REQUIRE(wirehair_v3_decoder_try_decode(dec) == WirehairV3_CorruptPayload);
+        WH3_REQUIRE(wirehair_v3_decoder_abort_slot(dec, held_abort) == WirehairV3_Success);
     }
 }
 
