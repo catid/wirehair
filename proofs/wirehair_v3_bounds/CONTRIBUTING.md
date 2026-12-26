@@ -1,57 +1,86 @@
-# Contributing to WirehairV3Bounds
+# How to contribute to the Wirehair proofs
 
-1. Keep `Challenge.lean` as a concise, self-contained human-auditable statement
-   surface importing only `Mathlib.*` (`<= 1,000` physical lines, `<= 102,400`
-   bytes). Every advertised theorem in `Challenge.lean` remains statement-only
-   (`by sorry`), while its complete proof lives under `WirehairV3Bounds/` and is
-   re-exported through `WirehairV3Bounds.lean` and `Solution.lean`.
-2. Keep all `17` public definitions (`16` `def` declarations and `1` `abbrev`)
-   in `WirehairV3Bounds/Defs.lean` and `WirehairV3Bounds/KrylovDefs.lean`
-   definitionally identical to their counterparts in `Challenge.lean`, and
-   ensure `comparator.json` and `formalization.yaml` list all `18` advertised
-   theorems with `definition_names: []` and
-   `permitted_axioms: ["propext", "Quot.sound", "Classical.choice"]`.
-3. Do not introduce `sorry` outside `Challenge.lean`, custom axioms, or
-   `native_decide` (`Lean.ofReduceBool` / `Lean.trustCompiler`).
-4. **Licensing & Palomar Orphan-Branch Packaging:** On `master` of
-   `catid/wirehair` (whose C99/C++20 library root is `BSD-3-Clause`),
-   `proofs/wirehair_v3_bounds/` is licensed under `Apache-2.0`
-   (`proofs/wirehair_v3_bounds/LICENSE`) by sole copyright holder Christopher
-   Taylor. Because Palomar Registry intake detects the license at the
-   repository root and requires it to match `project.license` (Palomar accepts
-   `Apache-2.0` and `BSD-3-Clause`, among others; `Apache-2.0` is this proof
-   package's chosen license), Palomar submissions are published
-   from the standalone **Apache-2.0 orphan root branch
-   `palomar/wirehair-v3-bounds`**, which promotes `proofs/wirehair_v3_bounds/`
-   to `/` so `LICENSE` (`Apache-2.0`), `formalization.yaml`
-   (`project.license: "Apache-2.0"`), `comparator.json`, and
-   `.github/workflows/ci.yml` sit at the repository root. Verify metadata with
-   `ruby scripts/validate-formalization.rb formalization.yaml` and
-   `ruby test/validate_formalization_test.rb`.
-5. If Lean or Mathlib dependencies change, run `lake update` and
-   `(cd docbuild && MATHLIB_NO_CACHE_ON_UPDATE=1 lake update)` and commit both
-   `lake-manifest.json` files.
-6. Before opening a pull request or updating `palomar/wirehair-v3-bounds`, run:
-   - `python3 -B scripts/check-lean-sources.py`
-   - `ruby scripts/validate-formalization.rb formalization.yaml`
-   - `lake build Challenge WirehairV3Bounds Solution AxiomAudit`
-   - `lake env leanchecker Solution`
-   - `lake env leanchecker AxiomAudit`
-   - `(cd docbuild && lake build WirehairV3Bounds:docs)`
-   - `./scripts/verify-comparator.sh`
+Suppose you improve a proof of the companion recurrence. If its statement stays the same, edit the proof in [`KrylovCompanion.lean`](WirehairV3Bounds/KrylovCompanion.lean). You can check that module first with `lake build WirehairV3Bounds.KrylovCompanion`.
 
-## Module system and file sizes
+The [proof guide](README.md) maps every advertised theorem to its module. Run the commands here from the directory containing [`lakefile.toml`](lakefile.toml).
 
-Every regular `.lean` source file in the submitted repository must use Lean's
-module system and contain at most **10,000 physical lines**. This includes
-Challenge, Solution, AxiomAudit, unused source files, generated certificates,
-contained projects, and local path dependencies. Ordinary comments may precede
-the `module` header; module documentation belongs after it. Blank and comment
-lines count. LF and CRLF each delimit one line; an unterminated final line
-counts, and a final newline does not add an empty line.
+## What has to match?
 
-Lake configuration files named `lakefile.lean` are exempt from the module
-header requirement, but still have the 10,000-line cap. Files below `.git` or
-`.lake` are excluded; submitted `.lean` symbolic links are rejected so a link
-cannot hide an oversized source file. The Challenge limits of **1,000 lines and
-100 KiB (`102,400` bytes)** also apply.
+[`Challenge.lean`](Challenge.lean) lists the mathematical objects and statements a reader can check independently. [`Solution.lean`](Solution.lean) re-exports the proof library through [`WirehairV3Bounds.lean`](WirehairV3Bounds.lean). Keep these environments independent.
+
+| If you change… | Keep in sync |
+| --- | --- |
+| A public definition | The type and body in `Challenge.lean` and [`Defs.lean`](WirehairV3Bounds/Defs.lean) or [`KrylovDefs.lean`](WirehairV3Bounds/KrylovDefs.lean) |
+| A theorem statement | Its type in both environments, the proof, its witness and the explanation in [`formalization.yaml`](formalization.yaml) |
+| An advertised name or order | `publicTheorems` in [`AxiomAudit.lean`](AxiomAudit.lean), `theorem_names` in [`comparator.json`](comparator.json) and the YAML alignment entries |
+| A dependency | Both Lake manifests and the compatible toolchain and documentation pins |
+
+The audit checks 17 unique public definitions (16 `def` declarations and one `abbrev`), 18 unique theorems and 18 concrete witnesses. Lean checks definitional equality across environments. Keep the YAML `lean: "…"` entries in the same order and format because the audit reads them line by line.
+
+Limit the challenge imports to Mathlib modules. Give complete definitions and state the theorems with `by sorry` there, then supply complete proofs in the solution. The comparator's `definition_names` list stays empty because the audit separately compares definitions.
+
+## Which constructs can the proofs use?
+
+The only permitted axioms are `propext`, `Quot.sound` and `Classical.choice`. Check the dependencies of helpers too. The audit follows transitive axiom use in the advertised theorems and witnesses.
+
+Keep `sorry` out of the proof library. Avoid custom axioms, opaque or unsafe declarations and `native_decide`. The project scan rejects references to `sorryAx`, `Lean.ofReduceBool` and `Lean.trustCompiler`.
+
+<details>
+<summary>How does the source checker count lines?</summary>
+
+[`check-lean-sources.py`](scripts/check-lean-sources.py) scans UTF-8 `.lean` files throughout the package, including generated certificates, unused files and nested projects. It skips `.git` and `.lake`, does not follow directory symlinks and rejects symlinked Lean files.
+
+| File | Maximum physical lines | Other limits |
+| --- | ---: | --- |
+| `Challenge.lean` | 1,000 | 102,400 bytes, `module` required |
+| `lakefile.lean` | 10,000 | `module` optional |
+| Other Lean sources | 10,000 | `module` required |
+
+Blank and comment lines count. LF and CRLF each delimit one line. An unterminated last line counts and a trailing newline adds no empty line.
+
+Ordinary comments may precede `module`. Put documentation comments after it.
+
+</details>
+
+## How do I check a change?
+
+Use the pinned [Lean toolchain](lean-toolchain), Python 3 and Ruby. On a fresh checkout, allow Lake to fetch dependencies. The [proof workflow](https://github.com/catid/wirehair/blob/master/.github/workflows/lean-proofs.yml) also checks that the package license is Apache-2.0.
+
+```sh
+python3 -B scripts/check-lean-sources.py
+ruby test/validate_formalization_test.rb
+ruby scripts/validate-formalization.rb formalization.yaml
+lake exe cache get
+lake build Challenge WirehairV3Bounds Solution AxiomAudit
+lake env leanchecker Solution
+lake env leanchecker AxiomAudit
+```
+
+Before proposing a change, also build the API documentation and run the independent comparator. The latter needs Linux, Bash and working Bubblewrap namespaces. See the [comparator instructions](README.md#how-do-i-check-the-proofs).
+
+```sh
+(cd docbuild && lake build WirehairV3Bounds:docs)
+./scripts/verify-comparator.sh
+```
+
+The comparator script adds `nanoda_bin` and `con-ron` from the toolchain to a temporary configuration. Leave `external_kernels` out of the checked-in `comparator.json`.
+
+<details>
+<summary>How do I update Lean, Mathlib or doc-gen4?</summary>
+
+Keep [`lean-toolchain`](lean-toolchain) and [`docbuild/lean-toolchain`](docbuild/lean-toolchain) identical. Choose compatible [Mathlib](lakefile.toml) and [doc-gen4](docbuild/lakefile.toml) pins and refresh both dependency graphs.
+
+```sh
+lake update
+(cd docbuild && MATHLIB_NO_CACHE_ON_UPDATE=1 lake update)
+```
+
+Review [`lake-manifest.json`](lake-manifest.json) and [`docbuild/lake-manifest.json`](docbuild/lake-manifest.json) together. Include both updated manifests with the change and rerun the checks.
+
+</details>
+
+## How is the proof package distributed?
+
+The library repository keeps these files under `proofs/wirehair_v3_bounds/`. The standalone `palomar/wirehair-v3-bounds` branch places the package at the root.
+
+Keep the package [license](LICENSE) and `project.license` in `formalization.yaml` aligned on `Apache-2.0`. The library's own license is BSD-3-Clause.

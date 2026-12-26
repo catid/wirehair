@@ -1,19 +1,73 @@
-# Wirehair V3 Rust Bindings (`purrfec-wirehair` + `purrfec-wirehair-sys`)
+# Wirehair for Rust
 
-Zero-CMake, safe, idiomatic Rust bindings for **Wirehair V3 (`WIREHAIR_3.0`)**.
+Use `purrfec-wirehair` for a safe Rust interface to the native codec. Cargo builds the C++20 sources through [`purrfec-wirehair-sys`](wirehair-sys/README.md) with the `cc` crate. You need a C++20 compiler and a Rust toolchain.
 
-- **`purrfec-wirehair-sys`**: Compiles `codec/v3/` directly via `cc` with strict per-TU ISA isolation (`-std=c++20 -fno-exceptions -fno-rtti -fno-lto`) and exposes all 26 `WIREHAIR_3.0` C99 symbols across supported ISA backends (including runtime-gated `NEON_PMULL`).
-- **`purrfec-wirehair`**: Zero-`unsafe` public API covering `Descriptor`, reusable `K`-only `EncoderPlan` (with Direct-Form `W` tiny-`K` fastpath), `Encoder`, shared `Arc<ThreadPool>`, `Decoder`, RAII zero-copy `ReservedSlot<'a>`, external zero-copy output buffers, and built-in synchronous `1T`/`MT` execution (`1..=63` workers).
+## How do I recover two missing packets?
 
-## Build, Test & Run
+Here we split 32 bytes into four 8-byte originals. Keep 0 and 3, then send repairs 4 and 5. The default profile with seed 0 [covers any two losses with those first two repairs](../../docs/math/01-fountain-model-and-precode.md#which-losses-does-seed-zero-cover).
 
-From the repository root (automatic source discovery):
+```rust
+use purrfec_wirehair::{DecodeStatus, Decoder, Descriptor, Encoder, Result};
 
-```bash
+fn main() -> Result<()> {
+    let mut message = [0u8; 32];
+    message[0] = 0x11;
+    message[8] = 0x22;
+    message[16] = 0x37;
+    message[24] = 0x44;
+
+    let desc = Descriptor::new(message.len() as u64, 8, 0)?;
+    let enc = Encoder::new(desc, &message, Default::default())?;
+    let mut dec = Decoder::new(desc, Default::default())?;
+    let mut packet = [0u8; 8];
+    for id in [0, 3, 4, 5] {
+        let n = enc.emit_packet_into(id, &mut packet)?;
+        if dec.push_packet(id, &packet[..n])? == DecodeStatus::Decoded {
+            break;
+        }
+    }
+    assert_eq!(dec.message_view()?, &message[..]);
+    Ok(())
+}
+```
+
+For general losses, keep sending fresh IDs while `push_packet` returns `DecodeStatus::NeedMore`. The last original may be shorter than the rest. Carry the exact payload, packet ID and message identity, and exchange the 32-byte descriptor using `serialize` and `Descriptor::validate`.
+
+## Which operations copy data?
+
+| Need | Use |
+| --- | --- |
+| Own a packet | `emit_packet` or `emit_repair` returns a `Vec<u8>` |
+| Reuse a buffer | `emit_packet_into` or `emit_repair_into` returns the written length |
+| Batch repairs | `emit_range_into` or `emit_repairs_into` with zero stride for packed output |
+| Read directly into decoder storage | `reserve_slot` → `payload_mut` → `commit`, then `try_decode` after a batch |
+| Borrow the decoded message | `message_view` returns a slice tied to the decoder |
+| Own the message | `recover` copies. With `with_external_output(true)`, `into_external_output` consumes the decoder and returns its vector without copying. |
+
+A `ReservedSlot<'_>` holds an exclusive borrow of the decoder. Commit or abort consumes the reservation. Dropping an unsettled reservation aborts it.
+
+<details>
+<summary>How do I reuse a plan or a pool?</summary>
+
+Wrap `EncoderPlan::new(block_count, seed, options)?` in an `Arc`. Pass a clone to `Encoder::with_plan` with a matching descriptor, message and options. The encoder keeps its reference alive, and you can reuse your `Arc` for other block sizes with the same profile, block count and seed.
+
+`ThreadPool::new(4)?` returns an `Arc<ThreadPool>` that you can share through `with_pool` on the encoder and decoder options. For a private pool use `with_workers`. The maximum is 63 workers.
+
+`DecoderOptions::with_max_memory_bytes` limits arena plus external output. The default is 4 GiB on 64-bit systems and 1 GiB on 32-bit systems. `Decoder::requirements` reports the arena separately.
+
+</details>
+
+## How do I run the tests?
+
+From the repository root, use
+
+```sh
 cd bindings/rust
-cargo test --release
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run --release --example demo
 ```
 
-To point at an out-of-tree Wirehair V3 checkout, set `WIREHAIR_SRC_DIR=/path/to/wirehair`.
+The [demo](examples/demo.rs) shares a pool, drops every fifth original and takes ownership of the recovered buffer. To compile against a different checkout, set `WIREHAIR_SRC_DIR` to its root.
+
+[Rust API](src/lib.rs) · [Framing and recovery limits](../../docs/USAGE.md) · [How the codec works](../../codec_details.md)

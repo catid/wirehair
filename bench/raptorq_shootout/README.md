@@ -1,47 +1,87 @@
-# Wirehair V3 vs RFC 6330 RaptorQ Shootout Harness
+# How does Wirehair compare with RaptorQ?
 
-Self-contained, apples-to-apples single-thread (`1T`) shootout comparing **Wirehair V3** against two AVX-512+GFNI RFC 6330 RaptorQ implementations inside a single unified binary:
+Take a 1,441,792-byte message, split it into 1,024 packets of 1,408 bytes and simulate 50% loss. The sender benchmark prepares each codec and emits 512 repairs. The shared loss pattern drops 519 originals, so the first 1,024 inputs to each decoder are **505 originals and 519 repairs**.
 
-| Codec | Source & Pinned Revision | Language | Active x86-64 SIMD (Zen 5) | Single-Block Limits |
-| :--- | :--- | :--- | :--- | :--- |
-| **`wirehair_v3`** | Local tree (`bindings/rust/wirehair-sys`) | C++20 / C99 ABI | `AVX512_GFNI` | `K <= 262,144`, `S <= 64 MiB` |
-| **`raptorq_rust`** | `cberner/raptorq` @ `3bec7755fe01c9ad232355838d4a9cc56ca8f386` (`v2.0.2+`) | Rust (`edition = 2024`) | `AVX512_GFNI` (`vgf2p8affineqb` 64B/insn) | `K <= 56,403`, `T <= 65,535` (RFC 6330 `u16`) |
-| **`nanorq_c`** | `ursoid-tech/nanorq` @ `873ce1827ab3c8941a37a2bb98a0f1ad19f129ed` (MIT) | C11 (`libnanorq_core`) | `AVX512_GFNI` (`oblas_lite`, 64B align) | `K <= 56,403`, `T` (`u32` stride) |
+In the [single-core comparison](../../results/wh3_vs_raptorq_9980x.csv), Wirehair decoded that message at **5.16 GB/s**, nanorq at **2.12 GB/s** and Rust raptorq at **1.17 GB/s**. See [benchmarks](../../BENCHMARKS.md) for other sizes, including a small message where nanorq decoded faster.
 
-## Fair End-to-End Methodology
+## What runs in the same process?
 
-All three codecs share identical deterministic payloads (`SplitMix64`), identical erasure masks (`10%`, `50%`, `99%` systematic loss), identical `Instant` timing, and strict output verification (every decoded message is checked byte-for-byte against the original message, timed cold encoding checks final-chunk packet digests against reference data, and standalone batch emission checks every emitted repair packet):
+| CSV name | Implementation | Single-block comparison limit |
+| --- | --- | --- |
+| `wirehair_v3` | [Local C++ codec via Rust FFI](../../bindings/rust/wirehair-sys/) | 262,144 sources, up to 64 MiB per packet |
+| `raptorq_rust` | [cberner/raptorq v2.0.2+](https://github.com/cberner/raptorq/tree/3bec7755fe01c9ad232355838d4a9cc56ca8f386) at [locked revision](Cargo.lock) `3bec7755` | 56,403 sources, up to 65,535 bytes per symbol |
+| `nanorq_c` | [ursoid-tech/nanorq](https://github.com/ursoid-tech/nanorq/tree/873ce1827ab3c8941a37a2bb98a0f1ad19f129ed) at `873ce182` through a [C shim](csrc/nanorq_shim.c) | 56,403 sources. The core accepts a wider stride. |
 
-1. **Full End-to-End Cold Encode (`cold_enc_gbs`, `GB/s`, `1e9 B/s`):**
-   - Fresh encoder initialization + full symbolic/algebraic solve + emitting all `n_rep = max(1, floor(K * loss_pct / 100))` repair symbols.
-   - Explicitly bypasses `cberner/raptorq`'s internal static `SourceBlockEncodingPlan` cache (`SourceBlockEncodingPlan::generate(K)` + `SourceBlockEncoder::with_encoding_plan` + `repair_packets`) so every rep is genuinely end-to-end cold.
-2. **Full End-to-End Decode (`full_dec_gbs`, `GB/s`, `1e9 B/s`):**
-   - Fresh decoder initialization + ingesting `K` received packets (+ incremental extra repair packets if rank-deficient) + full reconstruction of all `K * S` output bytes, verified byte-for-byte (`out == msg`).
-3. **Secondary CSV Metrics:**
-   - `batch_emit_gbs`: Repair symbol generation throughput (`min(K, 4096)` repairs from ready intermediate symbols).
-   - `enc_ram_x`, `dec_ram_x`: Peak live RAM overhead as multiples of message size `M = K * S` (Wirehair V3 exact arena + message with `0` hot allocations; `cberner/raptorq` measured via custom `GlobalAlloc` peak tracker; `nanorq_c` exact tight prepared arena + message).
-   - `succ_k0_pct`, `succ_k1_pct`, `succ_k2_pct`: Cumulative byte-verified decode success rate at `K + 0`, `K + 1`, and `K + 2` received packets over deterministic multi-trial sweeps.
+The two RaptorQ implementations target [RFC 6330](https://www.rfc-editor.org/rfc/rfc6330). Its 16-bit symbol size makes **65,472 bytes** the largest multiple of 64 for a three-way comparison. At 65,536 bytes the harness exercises nanorq's lower-level API outside that wire limit.
 
-## RFC 6330 Protocol Ceiling Transparency
+Filter on `status = OK` and `verified = 1`. Rows marked `UNSUPPORTED_RFC6330_U16_T`, `UNSUPPORTED_RFC6330_K_MAX` or `SKIPPED_LOW_RAM` carry no measurement.
 
-- **Symbol size `S`:** RFC 6330 Section 3.3.2 encodes `T` (symbol size) as a 16-bit integer (`T <= 65,535`), so `cberner/raptorq` cannot encode `S = 65,536 B`. The matrix therefore benchmarks:
-  - `S = 1,408 B` (UDP MTU — all 3 codecs)
-  - `S = 65,472 B` (maximum 64-byte-aligned RFC 6330 `u16` payload, `99.90%` of 64 KiB — all 3 codecs matched byte-for-byte)
-  - `S = 65,536 B` (exact 64 KiB bulk — `wirehair_v3` & `nanorq_c`; `raptorq_rust` emits `UNSUPPORTED_RFC6330_U16_T`)
-- **Block count `K`:** RFC 6330 caps single-block `K <= 56,403`; `K = 262,144` (`4.65x` larger) runs on `wirehair_v3` while both RaptorQ implementations emit `UNSUPPORTED_RFC6330_K_MAX`.
+Each codec decodes its own repairs. They share the original message and packet IDs.
 
-## One-Command Pinned Run (AMD Ryzen Threadripper 9980X)
+## Can I run it from this checkout?
 
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-CORE=16 bench/raptorq_shootout/run_shootout.sh results/wh3_vs_raptorq_9980x.csv
+**Cargo currently stops at dependency resolution.** [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) name `wirehair-sys`. The [local manifest](../../bindings/rust/wirehair-sys/Cargo.toml) names the package `purrfec-wirehair-sys`.
+
+The dependency needs that package name under its existing alias and a matching lockfile. The [native Wirehair benchmark](../../BENCHMARKS.md#how-do-i-measure-my-machine) builds independently.
+
+Once the dependency is aligned, the Linux wrapper expects Rust with edition 2024 support, C and C++20 compilers, Git, `taskset`, `objdump` and an AVX-512+GFNI machine. From the repository root, choose an available CPU and pass an **absolute output path**. The script changes directories and its default output overwrites the published CSV.
+
+```sh
+CORE=16 bench/raptorq_shootout/run_shootout.sh /tmp/wirehair-comparison.csv \
+  --quick --only-k 64,1024 --only-s 1408 --only-loss 50
 ```
 
-Optional flags forwarded after the CSV path:
-- `--quick`: faster smoke run (`5` reps, smaller overhead trial counts)
-- `--only-k 64,256,1024,4096,16384,56403,262144`
-- `--only-s 1408,65472,65536`
-- `--only-loss 10,50,99`
-- `--only-codec wirehair_v3,raptorq_rust,nanorq_c`
-- `--verify-simd --require-avx512-gfni`: probe CPU + codec SIMD dispatch and exit
-- Environment overrides: `NANORQ_SRC_DIR=/path/to/nanorq` (skip git clone), `NANORQ_DISABLE=1` (build without C `nanorq`).
+Remove the filters and `--quick` for the full run. The largest input alone occupies 16 GiB. The harness also holds packets, workspaces and output, so check available memory before running it.
+
+<details><summary>Which settings control the run?</summary>
+
+| Setting | Effect |
+| --- | --- |
+| `--only-k` | Defaults to `64,256,1024,4096,16384,56403,262144`. |
+| `--only-s` | Defaults to `1408,65472,65536`. The default grid omits `K = 262144` at 65,472 bytes. |
+| `--only-loss` | Defaults to `10,50,99`. |
+| `--only-codec` | Comma-separated names from the table above. |
+| `--quick` | Targets five timing samples and reduces recovery trial counts. |
+| `--phase-budget-secs` | Sets the adaptive timing budget, normally 25 seconds per measurement. |
+| `NANORQ_SRC_DIR` | Uses a local checkout. [build.rs](build.rs) checks its layout, so verify the revision yourself. |
+| `NANORQ_DISABLE=1` | Omits the C implementation. |
+
+[run_shootout.sh](run_shootout.sh) builds with `-C target-cpu=native` and runs `--verify-simd --require-avx512-gfni` before timing. Wirehair reports the selected kernel. The RaptorQ probes infer the label from CPU features.
+
+The script also requires at least 100 ZMM `vgf2p8affineqb` instructions in the combined executable. That count cannot tell which instructions ran in each codec.
+
+</details>
+
+## What does the clock include?
+
+[The driver](src/main.rs) fills the message deterministically, drops each original according to the requested loss rate and supplies surviving originals followed by ascending repair IDs. If the mask drops nothing, it removes the first original. Timed decode can request up to 32 extra repairs.
+
+| CSV column | Work timed | Bytes counted |
+| --- | --- | --- |
+| `cold_enc_gbs` | Prepare the encoder and generate `max(1, floor(K × loss_pct / 100))` repairs in chunks of up to 4,096 | Original message |
+| `full_dec_gbs` | Initialize, ingest from prepared input, solve and reconstruct, including retries | Original message |
+| `batch_emit_gbs` | Generate `min(K, 4096)` repairs from prepared state | Repairs emitted |
+
+The Rust RaptorQ encoder calls `SourceBlockEncodingPlan::generate` each time to bypass its plan cache. Wirehair and nanorq reuse allocated storage.
+
+On receive, Wirehair copies input into reserved buffers inside the timer. Rust packet vectors are prepared before timing. These API costs matter when comparing small messages.
+
+The driver checks every decoded byte, compares digests of the last cold-encode chunk and checks every repair in the separate batch timing. It reports median times and records the smaller of the encode and decode sample counts in `reps`. A first sample lasting at least 15 seconds can stand alone.
+
+## Why do recovery percentages repeat across packet sizes?
+
+The `succ_k0_pct`, `succ_k1_pct` and `succ_k2_pct` columns come from a separate **64-byte** sweep. They count successes by the time the receiver gets `K`, `K + 1` or `K + 2` packets. `extra_pkts_used` describes the timed run.
+
+Count `oh_trials` **once per codec, K and loss rate**. The driver caches those results across sizes.
+
+The [main CSV](../../results/wh3_vs_raptorq_9980x.csv) records 1,080 Wirehair trials, all successful at `K`. Each RaptorQ implementation succeeded in 1,062 of 1,065 trials at `K` and all 1,065 by `K + 1`. These are finite deterministic samples.
+
+<details><summary>What does the memory estimate include?</summary>
+
+`enc_ram_x` and `dec_ram_x` divide the corresponding byte estimates by the message size. Wirehair uses the message plus the queried arena. The C shim adds prepared state, working storage, matrix bytes and the larger of estimated and used schedule space to the message.
+
+Rust RaptorQ uses a tracking global allocator. Its decode estimate subtracts unused packet buffers.
+
+These estimates exclude parts of the benchmark process and use different accounting methods. The Rust allocator cannot count arbitrary native allocations, and the RaptorQ rows set `hot_alloc` to zero unconditionally. Use [Wh3Bench.cpp](../Wh3Bench.cpp) on an unsanitized glibc build to check Wirehair's native allocation behavior.
+
+</details>
