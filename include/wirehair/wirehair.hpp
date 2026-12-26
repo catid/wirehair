@@ -93,6 +93,8 @@ class Encoder {
     }
 
 public:
+    // Consumes `src` synchronously unless `options.strip_resident == 1`, in which case `src`
+    // is borrowed by reference (must outlive `Encoder` unmodified) and `emit_*` must be serialized.
     [[nodiscard]] Result init(const Descriptor& desc, View src, WirehairV3EncoderOptions options = {},
                               const Plan* plan = nullptr) noexcept {
         if (src.size() != desc.message_bytes) return WirehairV3_InvalidSize;
@@ -140,6 +142,8 @@ public:
 
 class ReservedSlot {
     friend class Decoder;
+    // Declared before `owner_` so `owner_` drops before `plan_` on destruction.
+    Plan plan_;
     detail::Arena<WirehairV3Decoder> owner_;
     Bytes payload_;
     uint32_t slot_ = 0;
@@ -149,11 +153,12 @@ public:
     ReservedSlot(const ReservedSlot&) = delete;
     ReservedSlot& operator=(const ReservedSlot&) = delete;
     ReservedSlot(ReservedSlot&& other) noexcept
-        : owner_(std::move(other.owner_)), payload_(std::exchange(other.payload_, Bytes{})),
-          slot_(other.slot_) {}
+        : plan_(std::move(other.plan_)), owner_(std::move(other.owner_)),
+          payload_(std::exchange(other.payload_, Bytes{})), slot_(other.slot_) {}
     ReservedSlot& operator=(ReservedSlot&& other) noexcept {
         if (this != &other) {
             (void)abort();
+            plan_ = std::move(other.plan_);
             owner_ = std::move(other.owner_);
             payload_ = std::exchange(other.payload_, Bytes{});
             slot_ = other.slot_;
@@ -167,6 +172,7 @@ public:
     [[nodiscard]] Result abort() noexcept {
         if (!owner_.get()) return WirehairV3_InvalidInput;
         payload_ = {};
+        auto plan = std::move(plan_);
         auto owner = std::move(owner_);
         return wirehair_v3_decoder_abort_slot(owner.get(), slot_);
     }
@@ -177,6 +183,7 @@ public:
             return WirehairV3_InvalidSize;
         }
         payload_ = {};
+        auto plan = std::move(plan_);
         auto owner = std::move(owner_);
         return wirehair_v3_decoder_commit_slot(owner.get(), slot_, id, static_cast<uint32_t>(bytes));
     }
@@ -196,10 +203,8 @@ public:
                               const Plan* plan = nullptr) noexcept {
         auto* raw = plan ? plan->arena_.get() : nullptr;
         if (plan && !raw) return WirehairV3_InvalidInput;
-        if (raw) {
-            if ((options.use_external_output & ~uint64_t{1u}) != 0u) return WirehairV3_InvalidInput;
-            options.use_external_output |= WIREHAIR_V3_DECODER_WITH_PLAN(raw);
-        }
+        if (options.plan != nullptr && options.plan != raw) return WirehairV3_InvalidInput;
+        options.plan = raw;
         WirehairV3Requirements req{};
         auto rc = wirehair_v3_decoder_requirements(&desc, &options, &req);
         if (rc != WirehairV3_Success) return rc;
@@ -215,6 +220,7 @@ public:
         uint32_t n = 0;
         auto rc = wirehair_v3_decoder_reserve_slot(arena_.get(), &slot.slot_, &p, &n);
         if (rc == WirehairV3_Success) {
+            slot.plan_ = plan_;
             slot.owner_ = arena_;
             slot.payload_ = {static_cast<uint8_t*>(p), n};
         }

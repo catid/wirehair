@@ -212,7 +212,7 @@ jobs:
           --jobs 2
 
   v3-libfuzzer-smoke:
-    name: V3 Stateful libFuzzer + ASan+UBSan Smoke (24/24 Exports)
+    name: V3 Stateful libFuzzer + ASan+UBSan Smoke (26/26 Exports)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

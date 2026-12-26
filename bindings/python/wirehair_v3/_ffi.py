@@ -37,7 +37,11 @@ class WirehairV3Descriptor(ctypes.Structure):
 
 
 class WirehairV3EncoderOptions(ctypes.Structure):
-    _fields_ = [("exec", WirehairV3Exec), ("isa_override", ctypes.c_size_t)]
+    _fields_ = [
+        ("exec", WirehairV3Exec),
+        ("isa_override", ctypes.c_int32),
+        ("strip_resident", ctypes.c_uint32),
+    ]
 
 
 class WirehairV3DecoderOptions(ctypes.Structure):
@@ -45,9 +49,10 @@ class WirehairV3DecoderOptions(ctypes.Structure):
         ("external_output_bytes", ctypes.c_uint64),
         ("max_extra_repairs", ctypes.c_uint32),
         ("isa_override", ctypes.c_int32),
-        ("use_external_output", ctypes.c_uint64),
         ("exec", WirehairV3Exec),
         ("external_output_buf", ctypes.c_void_p),
+        ("plan", ctypes.c_void_p),
+        ("use_external_output", ctypes.c_size_t),
     ]
 
 
@@ -88,9 +93,9 @@ assert ctypes.sizeof(WirehairV3Requirements) == 40
 assert ctypes.sizeof(WirehairV3Exec) == 3 * ctypes.sizeof(ctypes.c_void_p)
 assert ctypes.sizeof(WirehairV3PlanOptions) == 8 + ctypes.sizeof(WirehairV3Exec)
 assert ctypes.sizeof(WirehairV3PlanRequirements) == 32
-assert ctypes.sizeof(WirehairV3EncoderOptions) == 4 * ctypes.sizeof(ctypes.c_void_p)
-assert ctypes.sizeof(WirehairV3DecoderOptions) == 24 + 4 * ctypes.sizeof(ctypes.c_void_p)
-assert WirehairV3DecoderOptions.exec.offset == 24
+assert ctypes.sizeof(WirehairV3EncoderOptions) == 8 + ctypes.sizeof(WirehairV3Exec)
+assert ctypes.sizeof(WirehairV3DecoderOptions) == 16 + 6 * ctypes.sizeof(ctypes.c_void_p)
+assert WirehairV3DecoderOptions.exec.offset == 16
 
 
 def _find_library_path() -> Path:

@@ -306,6 +306,7 @@ func NewThreadPool(workers uint32) (*ThreadPool, error) {
 func (s *poolOwner) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	runtime.SetFinalizer(s, nil)
 	s.pool.release()
 	s.pool = nil
 }
@@ -330,11 +331,12 @@ func makeRawEncoderOptions(o EncoderOptions, pool *C.Wh3GoPool) (C.WirehairV3Enc
 		}
 		o.Workers = o.Pool.state.workers
 	}
-	if o.Workers > MaxWorkers {
+	if o.Workers > MaxWorkers || o.ISAOverride < ISAAuto || o.ISAOverride > ISAWASMSIMD128 {
 		return C.WirehairV3EncoderOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3EncoderOptions
-	raw.isa_override = C.size_t(o.ISAOverride)
+	raw.isa_override = C.WirehairV3IsaOverride(o.ISAOverride)
+	raw.strip_resident = 0
 	if pool != nil {
 		raw.exec = C.wh3_go_pool_exec(pool)
 	} else if o.Workers > 1 {
@@ -395,7 +397,7 @@ func makeRawPlanOptions(o PlanOptions, pool *C.Wh3GoPool) (C.WirehairV3PlanOptio
 		}
 		o.Workers = o.Pool.state.workers
 	}
-	if o.Workers > MaxWorkers {
+	if o.Workers > MaxWorkers || o.ISAOverride < ISAAuto || o.ISAOverride > ISAWASMSIMD128 {
 		return C.WirehairV3PlanOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3PlanOptions
@@ -692,8 +694,18 @@ func (e *Encoder) Close() error {
 	return nil
 }
 
-func (e *Encoder) Descriptor() Descriptor     { return e.desc }
-func (e *Encoder) Requirements() Requirements { return e.req }
+func (e *Encoder) Descriptor() Descriptor {
+	if e == nil {
+		return Descriptor{}
+	}
+	return e.desc
+}
+func (e *Encoder) Requirements() Requirements {
+	if e == nil {
+		return Requirements{}
+	}
+	return e.req
+}
 
 // EmitPacket emits any systematic (packetID < K) or repair (packetID >= K) packet.
 func (e *Encoder) EmitPacket(packetID uint32) ([]byte, error) {
@@ -849,7 +861,7 @@ func makeRawDecoderOptions(o DecoderOptions, pool *C.Wh3GoPool, extPtr unsafe.Po
 		}
 		o.Workers = o.Pool.state.workers
 	}
-	if o.Workers > MaxWorkers {
+	if o.Workers > MaxWorkers || o.ISAOverride < ISAAuto || o.ISAOverride > ISAWASMSIMD128 {
 		return C.WirehairV3DecoderOptions{}, ErrInvalidInput
 	}
 	var raw C.WirehairV3DecoderOptions
@@ -966,8 +978,18 @@ func (d *Decoder) Close() error {
 	return nil
 }
 
-func (d *Decoder) Descriptor() Descriptor     { return d.desc }
-func (d *Decoder) Requirements() Requirements { return d.req }
+func (d *Decoder) Descriptor() Descriptor {
+	if d == nil {
+		return Descriptor{}
+	}
+	return d.desc
+}
+func (d *Decoder) Requirements() Requirements {
+	if d == nil {
+		return Requirements{}
+	}
+	return d.req
+}
 
 // PushPacket ingests a received packet and attempts decode when ready.
 // Returns (true, nil) when recovery is complete, (false, nil) when more packets are needed,
@@ -1015,7 +1037,12 @@ type slotState struct {
 	settled bool
 }
 
-func (s *ReservedSlot) SlotID() uint32 { return s.slot }
+func (s *ReservedSlot) SlotID() uint32 {
+	if s == nil || s.slotState == nil {
+		return 0
+	}
+	return s.slot
+}
 
 // Payload is writable only until Commit, Abort or Close. Finish writing
 // before calling any of those operations.
@@ -1120,7 +1147,24 @@ func (d *Decoder) Recover() ([]byte, error) {
 	if d == nil {
 		return nil, ErrInvalidInput
 	}
-	out := make([]byte, d.desc.MessageBytes())
+	d.mu.RLock()
+	if d.raw == nil {
+		d.mu.RUnlock()
+		return nil, ErrInvalidInput
+	}
+	msgBytes := d.desc.MessageBytes()
+	if msgBytes > math.MaxInt {
+		d.mu.RUnlock()
+		return nil, ErrInvalidSize
+	}
+	var probe C.uint64_t
+	rc := C.wirehair_v3_decoder_recover(d.raw, nil, 0, &probe)
+	runtime.KeepAlive(d)
+	d.mu.RUnlock()
+	if rc != C.WirehairV3_BufferTooSmall && rc != C.WirehairV3_Success {
+		return nil, Error(rc)
+	}
+	out := make([]byte, int(msgBytes))
 	n, err := d.RecoverInto(out)
 	if err != nil {
 		return nil, err

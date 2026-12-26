@@ -686,7 +686,56 @@ async function main() {
     testPlanRefcountAndCrossInstanceGuard();
     testWasmBackedMessageDetachOnMemoryGrow();
     testR3EmitRepairsViewWasmBackedIdsDetachAndMaxMem();
-    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle, short-strip & memory.grow suite (TA-W01..13 + R2-001/004/005 + R3) verified.');
+    testR6IsaFlagRejectionAndZeroOffsetPushPacket();
+    console.log('[Wirehair WASM] PASS: Hostile contract, lifecycle, short-strip & memory.grow suite (TA-W01..13 + R2-001/004/005 + R3 + R6) verified.');
+
+    function testR6IsaFlagRejectionAndZeroOffsetPushPacket() {
+        const k = 16;
+        const blockBytes = 64;
+        const msg = new Uint8Array(k * blockBytes);
+        fillDeterministic(msg, 0xA6001);
+
+        // Passing legacy bitflag 0x10000 or out-of-range ISA overrides must fail closed with
+        // WirehairV3_InvalidInput instead of borrowing transient staging memory (UAF).
+        for (const badIsa of [11, 99, 0x10000, 0x10001, 0x7FFFFFFF, 0xFFFFFFFF]) {
+            assert.throws(
+                () => whSimd.createEncoder({ message: msg, blockBytes, seed: 3, isaOverride: badIsa }),
+                /WirehairV3_InvalidInput/
+            );
+            assert.throws(
+                () => whSimd.createPlan({ blockCount: k, seed: 3, isaOverride: badIsa }),
+                /WirehairV3_InvalidInput/
+            );
+            assert.throws(
+                () => whSimd.createDecoder({ messageBytes: msg.byteLength, blockBytes, seed: 3, isaOverride: badIsa }),
+                /WirehairV3_InvalidInput/
+            );
+        }
+
+        // Valid WASM linear-memory view starting at byteOffset === 0 must not fail as NULL in pushPacket.
+        const enc = whSimd.createEncoder({ message: msg, blockBytes, seed: 3 });
+        const dec = whSimd.createDecoder({ messageBytes: msg.byteLength, blockBytes, seed: 3 });
+        const pkt0 = enc.emitPacketView(0).slice();
+        const savedZero = new Uint8Array(whSimd.memory.buffer, 0, blockBytes).slice();
+        try {
+            const zeroView = new Uint8Array(whSimd.memory.buffer, 0, blockBytes);
+            zeroView.set(pkt0);
+            assert.equal(dec.pushPacket(0, zeroView), WirehairResult.NeedMore);
+        } finally {
+            new Uint8Array(whSimd.memory.buffer, 0, blockBytes).set(savedZero);
+        }
+        for (let pid = 1; pid < k; pid++) {
+            const rc = dec.pushPacket(pid, enc.emitPacketView(pid));
+            if (pid + 1 === k) {
+                assert.equal(rc, WirehairResult.Success);
+            } else {
+                assert.equal(rc, WirehairResult.NeedMore);
+            }
+        }
+        assert.ok(arraysEqual(dec.messageView(), msg));
+        dec.destroy();
+        enc.destroy();
+    }
 
     function testR3EmitRepairsViewWasmBackedIdsDetachAndMaxMem() {
         // WH-BUG-05: Pass a Uint32Array backed directly by whSimd.memory.buffer to emitRepairsView

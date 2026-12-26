@@ -18,6 +18,9 @@ static_assert(offsetof(WirehairV3Descriptor, message_bytes) == 16u, "Descriptor 
 static_assert(offsetof(WirehairV3Descriptor, block_bytes) == 24u, "Descriptor offset mismatch");
 static_assert(offsetof(WirehairV3Descriptor, seed) == 28u, "Descriptor offset mismatch");
 static_assert(sizeof(WirehairV3Requirements) == 40u, "WirehairV3Requirements ABI size mismatch");
+static_assert(sizeof(WirehairV3EncoderOptions) == 8u + sizeof(WirehairV3Exec), "WirehairV3EncoderOptions ABI size mismatch");
+static_assert(sizeof(WirehairV3DecoderOptions) == 16u + 3u * sizeof(void*) + sizeof(WirehairV3Exec), "WirehairV3DecoderOptions ABI size mismatch");
+static_assert(offsetof(WirehairV3DecoderOptions, exec) == 16u, "WirehairV3DecoderOptions exec offset mismatch");
 namespace {
 
 inline uint8_t* get_decoder_slot_ptr(const Wh3DecoderBase* dec, uint32_t slot) noexcept {
@@ -409,34 +412,29 @@ WirehairV3Result validate_encoder_options(const WirehairV3EncoderOptions* option
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    const size_t raw_isa = options->isa_override;
-    if ((raw_isa & ~static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT | 0xFFu)) != 0u) {
+    if (static_cast<uint32_t>(options->isa_override) > static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128)) {
         return WirehairV3_InvalidInput;
     }
-    const size_t base_isa = raw_isa & static_cast<size_t>(0xFFu);
-    if (base_isa > WirehairV3Isa_WASM_SIMD128) {
+    if (options->strip_resident > 1u) {
         return WirehairV3_InvalidInput;
     }
-    if (select_wh3_kernels(static_cast<uint32_t>(base_isa)) == nullptr) {
+    if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
         return WirehairV3_UnsupportedIsa;
     }
-    norm_out              = *options;
-    norm_out.exec         = norm_exec;
-    norm_out.isa_override = base_isa | (raw_isa & static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT));
+    norm_out      = *options;
+    norm_out.exec = norm_exec;
     return WirehairV3_Success;
 }
 
-WirehairV3Result decode_optional_decoder_plan(uint64_t raw_use_ext,
-                                              const Wh3EncoderPlanBase*& out_plan) noexcept {
+WirehairV3Result validate_optional_decoder_plan(const WirehairV3EncoderPlan* raw_plan,
+                                                const Wh3EncoderPlanBase*& out_plan) noexcept {
     out_plan = nullptr;
-    const uint64_t plan_bits = raw_use_ext & ~uint64_t{1u};
-    if (plan_bits == 0ULL) return WirehairV3_Success;
-    if ((plan_bits & (WIREHAIR_V3_ARENA_ALIGNMENT - 1ULL)) != 0ULL ||
-        plan_bits > static_cast<uint64_t>(~uintptr_t{0u})) {
+    if (raw_plan == nullptr) return WirehairV3_Success;
+    if ((reinterpret_cast<uintptr_t>(raw_plan) & (WIREHAIR_V3_ARENA_ALIGNMENT - 1u)) != 0u) {
         return WirehairV3_InvalidInput;
     }
-    const auto* p = reinterpret_cast<const Wh3EncoderPlanBase*>(static_cast<uintptr_t>(plan_bits));
-    if (p->magic != WH3_PLAN_MAGIC) return WirehairV3_InvalidInput;
+    const auto* p = reinterpret_cast<const Wh3EncoderPlanBase*>(raw_plan);
+    if (p->magic != WH3_PLAN_MAGIC || p->compiled_plan == nullptr) return WirehairV3_InvalidInput;
     out_plan = p;
     return WirehairV3_Success;
 }
@@ -458,13 +456,16 @@ WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* option
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    if (options->isa_override > WirehairV3Isa_WASM_SIMD128) {
+    if (static_cast<uint32_t>(options->isa_override) > static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128)) {
+        return WirehairV3_InvalidInput;
+    }
+    if (options->use_external_output > 1u) {
         return WirehairV3_InvalidInput;
     }
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
         return WirehairV3_UnsupportedIsa;
     }
-    const WirehairV3Result pres = decode_optional_decoder_plan(options->use_external_output, out_plan);
+    const WirehairV3Result pres = validate_optional_decoder_plan(options->plan, out_plan);
     if (pres != WirehairV3_Success) return pres;
     if (out_plan != nullptr && desc != nullptr) {
         const uint64_t eff_prof = (desc->profile_id == 0ULL) ? WIREHAIR_V3_PROFILE_DEFAULT : desc->profile_id;
@@ -493,9 +494,8 @@ WirehairV3Result validate_decoder_options(const WirehairV3DecoderOptions* option
     } else if (options->external_output_bytes != 0ULL) {
         return WirehairV3_InvalidInput;
     }
-    norm_out                     = *options;
-    norm_out.use_external_output = (options->use_external_output & 1ULL);
-    norm_out.exec                = norm_exec;
+    norm_out      = *options;
+    norm_out.exec = norm_exec;
     if (norm_out.max_extra_repairs == 0u) norm_out.max_extra_repairs = 16u;
     return WirehairV3_Success;
 }
@@ -514,7 +514,7 @@ WirehairV3Result validate_plan_options(const WirehairV3PlanOptions* options,
     const WirehairV3Result eres = validate_and_normalize_exec(options->exec, norm_exec);
     if (eres != WirehairV3_Success) return eres;
 
-    if (options->isa_override > WirehairV3Isa_WASM_SIMD128) {
+    if (static_cast<uint32_t>(options->isa_override) > static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128)) {
         return WirehairV3_InvalidInput;
     }
     if (select_wh3_kernels(static_cast<uint32_t>(options->isa_override)) == nullptr) {
@@ -572,7 +572,7 @@ bool compute_encoder_arena_layout(uint32_t K,
     const uint32_t mw = (opts.exec.parallel_for != nullptr && opts.exec.max_workers > 1u)
         ? static_cast<uint32_t>(opts.exec.max_workers)
         : 1u;
-    const bool strip_res = (opts.isa_override & static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT)) != 0u;
+    const bool strip_res = (opts.strip_resident != 0u);
 
     Wh3EncoderBase* enc = nullptr;
     if (!plan.alloc(&enc, 1u, WH3_PH_ALL)) return false;
@@ -1183,7 +1183,7 @@ WirehairV3Result wirehair_v3_encoder_requirements_with_plan(
     Wh3LayoutPlanner layout(nullptr, 0u);
     Wh3EncoderBase* dummy = nullptr;
     size_t total = 0u;
-    const bool strip_res = (norm.isa_override & static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT)) != 0u;
+    const bool strip_res = (norm.strip_resident != 0u);
     if (!layout.alloc(&dummy, 1u, WH3_PH_ALL) ||
         !wh3_pc_encoder_layout_with_plan(*p, desc->block_bytes, fb, mw, layout, nullptr, strip_res) ||
         !layout.finalize(total)) {
@@ -1255,7 +1255,7 @@ WirehairV3Result wirehair_v3_encoder_init_with_plan(
     Wh3EncoderBase* dummy_hdr = nullptr;
     Wh3LayoutPlanner layout(static_cast<uint8_t*>(arena), arena_bytes);
     size_t bound_bytes = 0u;
-    const bool strip_res = (norm.isa_override & static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT)) != 0u;
+    const bool strip_res = (norm.strip_resident != 0u);
     if (!layout.alloc(&dummy_hdr, 1u, WH3_PH_ALL) ||
         !wh3_pc_encoder_layout_with_plan(
             *p, desc_snap.block_bytes, final_block_bytes, mw, layout, &stack_enc, strip_res) ||
@@ -1273,7 +1273,7 @@ WirehairV3Result wirehair_v3_encoder_init_with_plan(
     copy_encoder_layout_fields(enc, stack_enc);
 
     // P1-04: Read normalized stack `norm.isa_override` (never dereference caller `options` post-placement-new!).
-    const uint32_t base_isa = static_cast<uint32_t>(norm.isa_override & static_cast<size_t>(0xFFu));
+    const uint32_t base_isa = static_cast<uint32_t>(norm.isa_override);
     const bool explicit_isa = (base_isa != WirehairV3Isa_Auto);
     enc->magic             = WH3_ENCODER_MAGIC;
     enc->regime            = p->regime;
@@ -1393,7 +1393,7 @@ WirehairV3Result wirehair_v3_encoder_init(
     Wh3EncoderBase* dummy_hdr = nullptr;
     Wh3LayoutPlanner plan(static_cast<uint8_t*>(arena), arena_bytes);
     size_t bound_bytes = 0u;
-    const bool strip_res = (norm.isa_override & static_cast<size_t>(WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT)) != 0u;
+    const bool strip_res = (norm.strip_resident != 0u);
     if (!plan.alloc(&dummy_hdr, 1u, WH3_PH_ALL) ||
         !wh3_pc_encoder_layout(pm_init, desc_snap.block_bytes, final_block_bytes, mw, plan, &stack_enc, strip_res) ||
         !plan.finalize(bound_bytes)) {
@@ -1419,7 +1419,7 @@ WirehairV3Result wirehair_v3_encoder_init(
     enc->block_bytes       = req.block_bytes;
     enc->final_block_bytes = req.final_block_bytes;
     enc->exec              = norm.exec;
-    enc->kernels           = select_wh3_kernels(static_cast<uint32_t>(norm.isa_override & static_cast<size_t>(0xFFu)));
+    enc->kernels           = select_wh3_kernels(static_cast<uint32_t>(norm.isa_override));
     enc->arena_base        = static_cast<uint8_t*>(arena);
     enc->arena_cap         = arena_bytes;
     enc->encoded_ready     = false;
@@ -1681,7 +1681,7 @@ WirehairV3Result wirehair_v3_decoder_init(
             }
         }
         const Wh3EncoderPlanBase* pre_plan = nullptr;
-        if (decode_optional_decoder_plan(options->use_external_output, pre_plan) == WirehairV3_Success &&
+        if (validate_optional_decoder_plan(options->plan, pre_plan) == WirehairV3_Success &&
             pre_plan != nullptr &&
             wh3_ranges_overlap(decoder_out, sizeof(*decoder_out), pre_plan->arena_base, pre_plan->arena_cap)) {
             return WirehairV3_InvalidInput;

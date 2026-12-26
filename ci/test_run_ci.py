@@ -412,7 +412,7 @@ class RunnerTests(unittest.TestCase):
     def test_export_map_is_versioned_header_abi_source_of_truth(self):
         versions, symbols = run_ci.load_wirehair_export_map()
         self.assertEqual(("WIREHAIR_3.0",), versions)
-        self.assertEqual(24, len(symbols))
+        self.assertEqual(26, len(symbols))
         self.assertEqual(run_ci.WIREHAIR_ABI_VERSIONS, versions)
         self.assertEqual("WIREHAIR_3.0", run_ci.WIREHAIR_ABI_VERSION)
         self.assertEqual(run_ci.WIREHAIR_C_API_EXPORTS, symbols)

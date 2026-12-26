@@ -66,9 +66,10 @@ WH3_C_STATIC_ASSERT(sizeof(WirehairV3Exec) == 3u * sizeof(void*),               
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3Exec) == WH3_C_ABI_ALIGNOF_PTR,              exec_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3Exec, max_workers) == 2u * sizeof(void*),        exec_off_mw);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 4u * sizeof(void*),       eopts_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3EncoderOptions) == 8u + 3u * sizeof(void*),  eopts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3EncoderOptions) == WH3_C_ABI_ALIGNOF_PTR,    eopts_align);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, exec) == 0u,                    eopts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3EncoderOptions, strip_resident) == 4u + 3u * sizeof(void*), eopts_off_sr);
 
 WH3_C_STATIC_ASSERT(sizeof(WirehairV3PlanOptions) == 8u + 3u * sizeof(void*),          popts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanOptions) == WH3_C_ABI_ALIGNOF_PTR,       popts_align);
@@ -79,11 +80,13 @@ WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3PlanRequirements) == WH3_C_ABI_ALIGN
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, block_count) == 16u,           preq_off_k);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3PlanRequirements, regime) == 28u,                preq_off_reg);
 
-WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 24u + 4u * sizeof(void*),       dopts_size);
+WH3_C_STATIC_ASSERT(sizeof(WirehairV3DecoderOptions) == 16u + 6u * sizeof(void*),       dopts_size);
 WH3_C_STATIC_ASSERT(WH3_C_ALIGNOF(WirehairV3DecoderOptions) == WH3_C_ABI_ALIGNOF_U64, dopts_align);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_buf) == 24u + 3u * sizeof(void*),     dopts_off_buf);
 WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_bytes) == 0u,   dopts_off_bytes);
-WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, exec) == 24u,                    dopts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, exec) == 16u,                    dopts_off_exec);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, external_output_buf) == 16u + 3u * sizeof(void*), dopts_off_buf);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, plan) == 16u + 4u * sizeof(void*), dopts_off_plan);
+WH3_C_STATIC_ASSERT(offsetof(WirehairV3DecoderOptions, use_external_output) == 16u + 5u * sizeof(void*), dopts_off_ueo);
 
 static void* alloc_aligned64(size_t bytes, void** raw_out)
 {
@@ -613,9 +616,10 @@ int main(void)
                 fprintf(stderr, "P1-02 emit_repairs plan_arena aliasing check failed\n");
                 goto plan_cleanup;
             }
-            /* Verify strict C99 WIREHAIR_V3_DECODER_WITH_PLAN / EXT_WITH_PLAN & negative option bounds */
+            /* Verify strict C99 WirehairV3DecoderOptions::plan & option bounds */
             {
                 WirehairV3DecoderOptions dop_p;
+                WirehairV3EncoderOptions eop_bad;
                 WirehairV3Requirements dr_p;
                 WirehairV3Decoder* dec_p = NULL;
                 void* dp_raw = NULL;
@@ -626,15 +630,23 @@ int main(void)
                 uint64_t dv_len = 0u;
                 uint32_t si;
 
+                memset(&eop_bad, 0, sizeof(eop_bad));
+                eop_bad.strip_resident = 2u;
+                if (wirehair_v3_encoder_requirements(&d16, &eop_bad, &dr_p) != WirehairV3_InvalidInput) {
+                    fprintf(stderr, "Invalid strip_resident=2 accepted\n");
+                    goto plan_cleanup;
+                }
+
                 memset(&dop_p, 0, sizeof(dop_p));
                 dop_p.use_external_output = 2u;
                 if (wirehair_v3_decoder_requirements(&d16, &dop_p, &dr_p) != WirehairV3_InvalidInput) {
                     fprintf(stderr, "Invalid use_external_output=2 accepted\n");
                     goto plan_cleanup;
                 }
-                dop_p.use_external_output = WIREHAIR_V3_DECODER_WITH_PLAN(plan16);
+                dop_p.use_external_output = 0u;
+                dop_p.plan                = plan16;
                 if (wirehair_v3_decoder_requirements(&d16, &dop_p, &dr_p) != WirehairV3_Success) {
-                    fprintf(stderr, "decoder_requirements WITH_PLAN failed\n");
+                    fprintf(stderr, "decoder_requirements with plan failed\n");
                     goto plan_cleanup;
                 }
                 dp_arena = (uint8_t*)alloc_aligned64((size_t)dr_p.arena_bytes, &dp_raw);
@@ -643,13 +655,13 @@ int main(void)
                     wirehair_v3_encoder_emit_repair(enc_p, 16u, r0_16, 64u, NULL) != WirehairV3_Success ||
                     wirehair_v3_encoder_emit_repair(enc_p, 17u, r1_16, 64u, NULL) != WirehairV3_Success) {
                     free(dp_raw);
-                    fprintf(stderr, "decoder_init WITH_PLAN failed\n");
+                    fprintf(stderr, "decoder_init with plan failed\n");
                     goto plan_cleanup;
                 }
                 for (si = 2u; si < 16u; ++si) {
                     if (wirehair_v3_decoder_push_packet(dec_p, si, msg16 + si * 64u, 64u) != WirehairV3_NeedMore) {
                         free(dp_raw);
-                        fprintf(stderr, "push_packet sys WITH_PLAN failed\n");
+                        fprintf(stderr, "push_packet sys with plan failed\n");
                         goto plan_cleanup;
                     }
                 }
@@ -658,11 +670,12 @@ int main(void)
                     wirehair_v3_decoder_message_view(dec_p, &dv_ptr, &dv_len) != WirehairV3_Success ||
                     dv_len != sizeof(msg16) || memcmp(dv_ptr, msg16, sizeof(msg16)) != 0) {
                     free(dp_raw);
-                    fprintf(stderr, "direct R4 decode WITH_PLAN mismatch\n");
+                    fprintf(stderr, "direct R4 decode with plan mismatch\n");
                     goto plan_cleanup;
                 }
                 memset(ext16, 0xCC, sizeof(ext16));
-                dop_p.use_external_output   = WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan16);
+                dop_p.use_external_output   = 1u;
+                dop_p.plan                  = plan16;
                 dop_p.external_output_buf   = ext16;
                 dop_p.external_output_bytes = sizeof(ext16);
                 if (wirehair_v3_decoder_requirements(&d16, &dop_p, &dr_p) != WirehairV3_Success ||

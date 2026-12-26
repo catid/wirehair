@@ -5,7 +5,7 @@
 
 #include "Wh3FuzzDriver.h"
 
-#include <wirehair/wirehair_v3.h>
+#include <wirehair/wirehair.hpp>
 
 #include <algorithm>
 #include <cstdlib>
@@ -126,7 +126,7 @@ bool ExerciseDiagnosticAndDescriptorSurface(
     }
     for (int isa = -1; isa <= 12; ++isa) {
         const char* name = wirehair_v3_active_isa_name(static_cast<WirehairV3IsaOverride>(isa));
-        if (isa >= 0 && isa <= 9) {
+        if (isa >= 0 && isa <= static_cast<int>(WirehairV3Isa_WASM_SIMD128)) {
             if ((!name && isa <= 1) || (name && name[0] == '\0')) return Fail(failure, "active_isa_name returned null/empty on valid ISA");
         } else {
             if (name != nullptr) return Fail(failure, "active_isa_name failed to return nullptr on invalid ISA");
@@ -254,13 +254,26 @@ bool FuzzV3StatefulCase(
 
     SyncExecCtx exec_ctx{};
     exec_ctx.reverse_order = input.U8();
+    WirehairV3IsaOverride live_isas[12]{};
+    uint32_t num_live_isas = 0u;
+    for (uint32_t cand = 0u; cand <= static_cast<uint32_t>(WirehairV3Isa_WASM_SIMD128); ++cand) {
+        const auto ov = static_cast<WirehairV3IsaOverride>(cand);
+        if (wirehair_v3_active_isa_name(ov) != nullptr) {
+            live_isas[num_live_isas++] = ov;
+        }
+    }
+    if (num_live_isas == 0u) {
+        return Fail(failure, "no live ISAs reported by wirehair_v3_active_isa_name");
+    }
+
     const bool use_mt = input.Bool();
     const bool use_plan = input.Bool();
     const bool use_ext_out = input.Bool();
     const bool sequential = input.Bool();
-    const WirehairV3IsaOverride isa_ov = input.Bool()
-        ? WirehairV3Isa_Auto
-        : WirehairV3Isa_Scalar;
+    const bool strip_res = ((input.U8() & 3u) == 0u);
+    const WirehairV3IsaOverride plan_isa = live_isas[input.U8() % num_live_isas];
+    const WirehairV3IsaOverride enc_isa = live_isas[input.U8() % num_live_isas];
+    const WirehairV3IsaOverride dec_isa = live_isas[input.U8() % num_live_isas];
 
     WirehairV3Exec exec_cfg{};
     if (use_mt) {
@@ -275,13 +288,14 @@ bool FuzzV3StatefulCase(
     // plan_requirements, plan_init, encoder_requirements(_with_plan), encoder_init(_with_plan)
     WirehairV3PlanOptions popts{};
 
-    popts.isa_override = isa_ov;
+    popts.isa_override = plan_isa;
     popts.prefix_repair_cache = input.Bool() ? 32u : 0u;
     popts.exec = exec_cfg;
 
     WirehairV3EncoderOptions eopts{};
 
-    eopts.isa_override = isa_ov;
+    eopts.isa_override = enc_isa;
+    eopts.strip_resident = strip_res ? 1u : 0u;
     eopts.exec = exec_cfg;
 
     AlignedArena plan_arena(64u);
@@ -372,10 +386,13 @@ bool FuzzV3StatefulCase(
 
     WirehairV3DecoderOptions dopts{};
 
+    const bool use_dec_plan = (plan != nullptr) && input.Bool();
     dopts.max_extra_repairs = max_extra;
-    dopts.isa_override = isa_ov;
+    dopts.isa_override = dec_isa;
     dopts.external_output_buf = use_ext_out ? ext_out.ptr : nullptr;
     dopts.external_output_bytes = use_ext_out ? ext_out.len : 0u;
+    dopts.plan = use_dec_plan ? plan : nullptr;
+    dopts.use_external_output = use_ext_out ? 1u : 0u;
     dopts.exec = exec_cfg;
 
     WirehairV3Requirements dreq{};
@@ -454,7 +471,8 @@ bool FuzzV3StatefulCase(
                 // Wrong length (must be rejected with InvalidSize without tainting honest payloads!)
                 const uint32_t bad_len = (out_len > 1u && input.Bool()) ? (out_len - 1u) : (out_len + 1u);
                 const WirehairV3Result rc = wirehair_v3_decoder_push_packet(dec, pid, pkt.data(), bad_len);
-                if (rc != WirehairV3_InvalidSize && rc != WirehairV3_InvalidInput) {
+                if (rc != WirehairV3_InvalidSize && rc != WirehairV3_InvalidInput &&
+                    !(tainted_by_corrupt_packet && rc == WirehairV3_CorruptPayload)) {
                     return Fail(failure, "wrong-length push_packet was not rejected");
                 }
             } else {
@@ -526,6 +544,41 @@ bool FuzzV3StatefulCase(
             if (!VerifyDecodedOutput(dec, msg, K, S, use_ext_out ? &ext_out : nullptr, failure)) {
                 return false;
             }
+        }
+    }
+
+    // Exercise C++20 RAII wrapper ReservedSlot outliving Plan & Decoder destruction
+    if (K <= 32u && (input.U8() & 7u) == 0u) {
+        wirehair::ReservedSlot held_cpp_slot;
+        {
+            wirehair::Decoder cpp_dec;
+            {
+                wirehair::Plan cpp_plan;
+                if (cpp_plan.init(K, seed, popts) != WirehairV3_Success) {
+                    return Fail(failure, "wirehair::Plan::init failed on certified seed");
+                }
+                WirehairV3DecoderOptions cpp_dopts{};
+                cpp_dopts.isa_override = dec_isa;
+                cpp_dopts.max_extra_repairs = 4u;
+                if (cpp_dec.init(rx_desc, cpp_dopts, &cpp_plan) != WirehairV3_Success) {
+                    return Fail(failure, "wirehair::Decoder::init failed");
+                }
+            }
+            if (cpp_dec.reserve_slot(held_cpp_slot) != WirehairV3_Success) {
+                return Fail(failure, "wirehair::Decoder::reserve_slot failed");
+            }
+            uint32_t out_n = 0u;
+            if (wirehair_v3_encoder_emit_packet(
+                    enc, K, held_cpp_slot.payload().data(),
+                    static_cast<uint32_t>(held_cpp_slot.payload().size()), &out_n) != WirehairV3_Success) {
+                return Fail(failure, "emit_packet into wirehair::ReservedSlot failed");
+            }
+        }
+        const WirehairV3Result crc = input.Bool()
+            ? held_cpp_slot.commit(K, S)
+            : held_cpp_slot.abort();
+        if (crc != WirehairV3_Success && crc != WirehairV3_NeedMore) {
+            return Fail(failure, "outliving wirehair::ReservedSlot settlement failed");
         }
     }
 

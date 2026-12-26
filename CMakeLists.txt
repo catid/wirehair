@@ -628,6 +628,42 @@ if(BUILD_TESTS)
             PROCESSORS 1)
     endif()
 
+    add_executable(wirehair_v3_boundary_fuzz
+        codec/fuzz/V3BoundaryFuzz.cpp
+        codec/fuzz/Wh3FuzzDriver.cpp
+        ${WIREHAIR_V3_FUZZ_OBJECT_EXPRESSIONS})
+    set_target_properties(wirehair_v3_boundary_fuzz PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(wirehair_v3_boundary_fuzz PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/codec/fuzz")
+    target_compile_definitions(wirehair_v3_boundary_fuzz PRIVATE
+        WIREHAIR_STATIC=1
+        "WIREHAIR_FUZZ_TARGET_NAME=\"wirehair_v3_boundary_fuzz\""
+        "WIREHAIR_FUZZ_CORPUS_MANIFEST=\"${PROJECT_SOURCE_DIR}/codec/fuzz/corpus/v3_stateful/manifest.txt\"")
+    wirehair_apply_driver_options(wirehair_v3_boundary_fuzz)
+    target_link_libraries(wirehair_v3_boundary_fuzz PRIVATE Threads::Threads)
+    if(UNIX)
+        target_link_libraries(wirehair_v3_boundary_fuzz PRIVATE m)
+    endif()
+    if(WIREHAIR_ENABLE_LIBFUZZER)
+        target_compile_definitions(wirehair_v3_boundary_fuzz PRIVATE WIREHAIR_ENABLE_LIBFUZZER=1)
+        target_compile_options(wirehair_v3_boundary_fuzz PRIVATE -fsanitize=fuzzer)
+        target_link_options(wirehair_v3_boundary_fuzz PRIVATE -fsanitize=fuzzer)
+    else()
+        add_test(NAME wirehair_v3_boundary_fuzz_test
+            COMMAND wirehair_v3_boundary_fuzz
+                --mutations 4000
+                --max-seconds 55
+                --seed 0x57485633424e4431
+                --trace-current
+                --artifact-dir "${_wh3_fuzz_artifacts}")
+        set_tests_properties(wirehair_v3_boundary_fuzz_test PROPERTIES
+            LABELS "fuzz;sanitizer;v3"
+            TIMEOUT 60
+            PROCESSORS 1)
+    endif()
+
     if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(WIREHAIR_ELF_SHARED_TARGET "")
         if(WIREHAIR_PRIMARY_VARIANT STREQUAL "SHARED")

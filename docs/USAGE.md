@@ -76,9 +76,9 @@ done:
 
 ## 2. Reusable Encoder Plans & Batch Repair Emission
 
-Both `wirehair_v3_encoder_init` and `wirehair_v3_encoder_init_with_plan` consume the source buffer before returning, so callers can release `msg` immediately after initialization (unless `WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT` is set to borrow `msg` in place for large-`K` L3-wave bulk encoding). To amortize symbolic graph compilation across messages that share `(profile, block_count, seed)`, build one `WirehairV3EncoderPlan` (`wirehair::Plan`) and reuse it across any block size `S`.
+Both `wirehair_v3_encoder_init` and `wirehair_v3_encoder_init_with_plan` consume the source buffer before returning, so callers can release `msg` immediately after initialization (unless `options.strip_resident = 1` is set to borrow `msg` in place for large-`K` L3-wave bulk encoding). To amortize symbolic graph compilation across messages that share `(profile, block_count, seed)`, build one `WirehairV3EncoderPlan` (`wirehair::Plan`) and reuse it across any block size `S`.
 
-Receivers sharing that `(profile, block_count, seed)` plan can also bind it via `WIREHAIR_V3_DECODER_WITH_PLAN(plan)` or `WIREHAIR_V3_DECODER_EXT_WITH_PLAN(plan)` (`decoder.init(desc, options, &plan)` in C++20) to accelerate `1`–`4` packet small-loss recovery from the plan's precomputed `4`-row `GF(2⁶⁴)` repair cache with `0` extra decoder arena bytes. Keep the plan arena alive while any encoder or decoder initialized from it remains active.
+Receivers sharing that `(profile, block_count, seed)` plan can also bind `options.plan = plan` (`decoder.init(desc, options, &plan)` in C++20) to accelerate `1`–`4` packet small-loss recovery from the plan's precomputed `4`-row `GF(2⁶⁴)` repair cache with `0` extra decoder arena bytes. Keep the plan arena alive while any encoder or decoder initialized from it remains active.
 
 For high-rate senders (`sendmmsg`, GSO, or ring buffers), emit repair packets (`id >= K`) in batches:
 - `wirehair_v3_encoder_emit_range` (`Encoder::emit_range`): Emits `count` consecutive repair IDs `[first_id, first_id + count)` where `first_id >= K` and the exclusive end `first_id + count` fits in `uint32_t`.
@@ -132,7 +132,7 @@ To reconstruct directly into caller memory without an arena output buffer, compu
 
 ### Low-memory bulk encoding
 
-For large blocks (`K >= 4,096`, `S >= 16 KiB`), setting `WIREHAIR_V3_ENCODER_OPT_STRIP_RESIDENT` in `WirehairV3EncoderOptions::isa_override` solves `G`-strip L3 waves on demand directly from the caller-retained message buffer instead of storing the full intermediate table, reducing encoder workspace from ~1.2 GiB to ~3.9 MiB at `K = 16,384, S = 64 KiB` (`1T`) while emitting bit-identical wire packets.
+For large blocks (`K >= 4,096`, `S >= 16 KiB`), setting `WirehairV3EncoderOptions::strip_resident = 1` solves `G`-strip L3 waves on demand directly from the caller-retained message buffer instead of storing the full intermediate table, reducing encoder workspace from ~1.2 GiB to ~3.9 MiB at `K = 16,384, S = 64 KiB` (`1T`) while emitting bit-identical wire packets.
 
 ### Leading-zero front-shortening for certified burst guarantees
 
