@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate clean, uncluttered benchmark charts for Wirehair V3 (WIREHAIR_3.0).
+"""Generate clean, uncluttered benchmark charts for Wirehair (WIREHAIR_3.0).
 
 Reads exclusively from verified CSV files (zero hardcoded performance numbers)
 and writes crisp 200-DPI PNGs using strictly honest one-shot Cold Encode and
 Full End-to-End Decode metrics (no reused-plan warm numbers or solve-only bars):
-  1. wh3_vs_raptorq.png   - Wirehair V3 vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, 1T, S = 1,408 B)
+  1. wh3_vs_raptorq.png   - Wirehair vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, 1T, S = 1,408 B)
   2. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, Cold Encode MTU & Full Decode Bulk)
   3. wh3_loss_and_ram.png - Loss-Rate Stability (Full Decode L10/L50/L99) & Zero-Copy RAM Overhead (%)
   4. wh3_isa_speedup.png  - Multi-ISA Speedup (Cold Encode & Full Decode, Scalar through AVX-512+GFNI)
@@ -384,7 +384,7 @@ def plot_chart_vs_raptorq(
     loss_pct: int,
     out_path: str,
 ) -> None:
-    """Headline Chart: Wirehair V3 vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, AVX-512+GFNI)."""
+    """Headline Chart: Wirehair vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, AVX-512+GFNI)."""
     ks = sorted({k for (c, k, s, l) in rq_idx if c == "wirehair_v3" and s == 1408 and l == loss_pct})
     x = np.arange(len(ks))
     xlabels = [fmt_k_short(k) for k in ks]
@@ -423,7 +423,7 @@ def plot_chart_vs_raptorq(
 
     # Panel A: Cold Encode
     ax_e.plot(x, wh3_e, color=NAVY, lw=2.8, marker="o", ms=6.8, mec="white", mew=1.0,
-              label="Wirehair V3 (C/C++)", zorder=5)
+              label="Wirehair (C/C++)", zorder=5)
     ax_e.plot(x, nrq_e, color=AMBER, lw=2.2, ls="--", marker="^", ms=6.4, mec="white", mew=0.9,
               label="nanorq (C, RFC 6330)", zorder=4)
     ax_e.plot(x, rq_e, color=CRIMSON, lw=2.1, ls="-.", marker="s", ms=5.8, mec="white", mew=0.9,
@@ -434,7 +434,7 @@ def plot_chart_vs_raptorq(
     ax_e.set_title("1T Cold Encode (GB/s)", pad=10, color=SLATE)
     ax_e.legend(loc="upper right", fontsize=8.6)
 
-    for i, off in {0: (0, 9), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
+    for i, off in {0: (-3, 10), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
         if i < len(ks):
             ax_e.annotate(
                 f"{wh3_e[i]:.2f}", (x[i], wh3_e[i]), xytext=off,
@@ -450,7 +450,7 @@ def plot_chart_vs_raptorq(
 
     # Panel B: Full End-to-End Decode
     ax_d.plot(x, wh3_d, color=NAVY, lw=2.8, marker="o", ms=6.8, mec="white", mew=1.0,
-              label="Wirehair V3 (C/C++)", zorder=5)
+              label="Wirehair (C/C++)", zorder=5)
     ax_d.plot(x, nrq_d, color=AMBER, lw=2.2, ls="--", marker="^", ms=6.4, mec="white", mew=0.9,
               label="nanorq (C, RFC 6330)", zorder=4)
     ax_d.plot(x, rq_d, color=CRIMSON, lw=2.1, ls="-.", marker="s", ms=5.8, mec="white", mew=0.9,
@@ -461,7 +461,7 @@ def plot_chart_vs_raptorq(
     ax_d.set_title(f"1T Full Decode ({loss_pct}% Loss, GB/s)", pad=10, color=SLATE)
     ax_d.legend(loc="upper right", fontsize=8.6)
 
-    for i, off in {0: (-2, 13), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
+    for i, off in {0: (2, -10), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
         if i < len(ks):
             va = "top" if off[1] < 0 else "bottom"
             ax_d.annotate(
@@ -485,7 +485,7 @@ def plot_chart_vs_raptorq(
     r_nrq = [rq_idx[("nanorq_c", k, 1408, loss_pct)]["dec_ram_x"] for k in ram_ks]
     r_rq = [rq_idx[("raptorq_rust", k, 1408, loss_pct)]["dec_ram_x"] for k in ram_ks]
 
-    b1 = ax_r.bar(xr - w - 0.015, r_wh3, width=w, color=NAVY, label="Wirehair V3", zorder=3)
+    b1 = ax_r.bar(xr - w - 0.015, r_wh3, width=w, color=NAVY, label="Wirehair", zorder=3)
     b2 = ax_r.bar(xr, r_nrq, width=w, color=AMBER, label="nanorq (C)", zorder=3)
     b3 = ax_r.bar(xr + w + 0.015, r_rq, width=w, color=CRIMSON, label="cberner/raptorq", zorder=3)
 
@@ -520,14 +520,14 @@ def plot_chart_vs_raptorq(
         for k in (1024, 4096, 16384, 56403)
     ]
     fig.suptitle(
-        f"Wirehair V3 vs. RFC 6330 RaptorQ: {min(sp_rq_d):.1f}×–{max(sp_rq_d):.1f}× Faster Decode Than cberner/raptorq, "
+        f"Wirehair vs. RFC 6330 RaptorQ: {min(sp_rq_d):.1f}×–{max(sp_rq_d):.1f}× Faster Decode Than cberner/raptorq, "
         f"{min(sp_nrq_d):.1f}×–{max(sp_nrq_d):.1f}× Than nanorq (K = 1K–56.4K)",
         fontsize=12.6, fontweight="bold", color="#0F172A",
     )
     fig.text(
         0.5, -0.04,
         f"Left & Center: Higher is better (strictly one-shot cold encode & full end-to-end decode, {loss_pct}% systematic loss, S = 1,408 B, 1T)\n"
-        "Right: Lower is better (live decoder RAM / message size)  ·  AMD Ryzen Threadripper 9980X, all 3 codecs verified AVX-512+GFNI  ·  Wirehair V3 scales to K = 262,144",
+        "Right: Lower is better (live decoder RAM / message size)  ·  AMD Ryzen Threadripper 9980X, all 3 codecs verified AVX-512+GFNI  ·  Wirehair scales to K = 262,144",
         ha="center", fontsize=8.8, color=MUTED,
     )
     fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
@@ -758,7 +758,7 @@ def plot_chart3_loss_and_ram(
         )
 
     fig.suptitle(
-        "Wirehair V3: Full Decode Stability Under High Loss and Zero-Copy Memory Overhead (1T)",
+        "Wirehair: Full Decode Stability Under High Loss and Zero-Copy Memory Overhead (1T)",
         fontsize=12.9, fontweight="bold", color="#0F172A",
     )
     fig.text(
@@ -981,7 +981,7 @@ def plot_chart5_large_k_l3(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate uncluttered Wirehair V3 benchmark PNG charts.")
+    ap = argparse.ArgumentParser(description="Generate uncluttered Wirehair benchmark PNG charts.")
     ap.add_argument("--csv", required=True, help="Primary 9980X benchmark CSV from Wh3Bench --csv")
     ap.add_argument("--isa-csv", default=None, help="Optional multi-ISA CSV (if separate from --csv)")
     ap.add_argument("--raptorq-csv", default=None, help="Optional RaptorQ shootout CSV for wh3_vs_raptorq.png")
