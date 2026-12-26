@@ -1,85 +1,135 @@
-# WirehairV3Bounds: Lean 4 Formalization of Binary Matrix-Pencil Rank Separation, Cyclic Krylov Companion Chains, and Unpadded `S-TAIL` Fields
+# What does Lean prove about Wirehair?
 
-Machine-checked **Lean 4 (`v4.35.0-rc2`) + Mathlib** formalization (`17` public definitions — `16` `def` declarations and `1` `abbrev` — plus `18` theorems and `18` constructive ground non-vacuity witnesses) of the algebraic results underlying [**Wirehair V3 (`catid/wirehair`)**](https://github.com/catid/wirehair). Prepared for submission to the [Palomar Registry](https://submit.palomar-registry.org/) with a self-contained statement surface (`Challenge.lean`), zero-`sorry` proof library (`WirehairV3Bounds/*`, re-exported by `Solution.lean`), compile-time cross-environment `isDefEq` and manifest/axiom audit (`AxiomAudit.lean`), and multi-kernel verification across Lean's default kernel, `leanchecker`, `nanoda`, and `con-ron`.
+Take a 1,409-byte repair. Wirehair uses 175 ordinary eight-byte words and one nine-byte word. Could a set of repair equations recover the first 1,400 bytes but lose rank on the last nine?
 
-> [!NOTE]
-> **Licensing & Palomar Orphan-Branch Packaging.** On `master` of `catid/wirehair` (whose C99/C++20 library root is `BSD-3-Clause`), this Lean formalization lives under `proofs/wirehair_v3_bounds/` under explicit `Apache-2.0` licensing (`proofs/wirehair_v3_bounds/LICENSE`) by sole copyright holder Christopher Taylor. Because Palomar Registry intake detects the repository-root `LICENSE` file and requires it to match `project.license` (Palomar accepts `Apache-2.0` and `BSD-3-Clause`, among others; `Apache-2.0` is this formalization package's chosen license), Palomar submissions use the standalone **`Apache-2.0` orphan root branch `palomar/wirehair-v3-bounds`**, which promotes `proofs/wirehair_v3_bounds/` to the repository root (`/`).
+**No.** After binary elimination, a nonzero determinant of a square submatrix has degree at most 48.
 
-## Scope and Mathematical Highlights
+The irreducible polynomials for the two word sizes have degrees 64 and 72. Neither can divide it. The same argument works for every word size in the codec.
 
-Rather than formalizing generic sparse-graph peeling bookkeeping, `WirehairV3Bounds` focuses on the three algebraic mechanisms that separate Wirehair V3's pure-binary inactivation + $`\mathbb{F}_{2^{64}}`$ Krylov matrix-pencil architecture from byte-field ($`\mathbb{F}_{2^8}`$) fountain codes:
+[`WirehairV3Bounds`](WirehairV3Bounds.lean) contains Lean 4 proofs of 18 statements about that argument, the solver and its fields. Start with the [math overview](https://github.com/catid/wirehair/blob/master/math.md) for a numerical example or read the [exact statements](Challenge.lean).
 
-### Pillar I — Binary Matrix-Pencil Rank-Deficit Separation ($`m = 64`$ vs $`m = 8`$ & General $`m`$)
+[Run the checks](#how-do-i-check-the-proofs) · [Rank](#when-does-the-field-preserve-rank) · [Chains](#why-does-one-product-solve-a-chain) · [Word sizes](#which-word-sizes-are-covered) · [Contribute](CONTRIBUTING.md)
 
-Inactivation peeling and binary Schur elimination reduce recovery of $`f \le h \le 48`$ dense active variables to a binary matrix pencil $`A + \theta B`$ with $`A, B \in \mathbb{F}_2^{h \times f}`$ evaluated at a field generator $`\theta \in \mathbb{F}_{2^m}`$ (`WirehairV3Bounds/BinaryPencilSeparation.lean`, `6` theorems):
+## What are the limits of the proofs?
 
-1. **Polynomial-Determinant Degree & Schwartz–Zippel Root Bound (`binary_pencil_schwartz_zippel_root_bound`):** For any square $`A, B \in \mathbb{F}_2^{f \times f}`$ with $`\det(A + X B) \neq 0 \in \mathbb{F}_2[X]`$ and any finite extension $`L / \mathbb{F}_2`$, $`\deg \det(A + X B) \le f`$ and at most $`\deg \det(A + X B) \le f`$ evaluation points $`\alpha \in L`$ make $`A + \alpha B`$ singular (bounding singular evaluations by $`f / \lvert L \rvert \le H / 2^m`$).
-2. **Fixed-Generator Bad Irreducible-Moduli Ceiling (`binary_pencil_bad_irreducible_moduli_bound`):** Under $`\det(A + X B) \neq 0`$ and $`m \ge 1`$, over $`\mathbb{F}_2[X]/(p)`$ with $`\theta_p = X \bmod p`$, $`\det(A + \theta_p B) = 0 \iff p \mid \det(A + X B)`$. Consequently, any finite set $`S`$ of monic irreducible degree-$`m`$ moduli on which $`A + \theta_p B`$ collapses satisfies $`m \cdot \lvert S \rvert \le \deg \det(A + X B)`$ and $`\lvert S \rvert \le \lfloor f / m \rfloor`$, collapsing unconditionally to $`S = \emptyset`$ whenever $`f \lt m`$.
-3. **Rectangular Minor-to-Extension Rank Equivalence (`rectangular_binary_pencil_full_col_rank_iff_of_deg_gt`):** For any $`A, B \in \mathbb{F}_2^{h \times f}`$ and any root $`\theta \in L`$ of an irreducible $`p \in \mathbb{F}_2[X]`$ with $`\deg p \gt f`$, $`A + \theta B`$ is column-injective over $`L`$ if and only if $`A + X B`$ possesses a nonzero $`f \times f`$ minor in $`\mathbb{F}_2[X]`$.
-4. **Simultaneous Small-Field Collapse Witness Construction (`binary_pencil_small_field_collapse_and_tight_moduli`):** For any set $`S`$ of up to $`\lfloor H / m \rfloor`$ distinct monic irreducible degree-$`m`$ polynomials (attaining the $`\lfloor H / m \rfloor`$ ceiling whenever at least $`\lfloor H / m \rfloor`$ monic irreducibles of degree $`m`$ exist over $`\mathbb{F}_2`$, as holds at $`m = 8`$ where $`30 \ge \lfloor 48 / 8 \rfloor = 6`$), constructs an explicit $`H \times H`$ binary pencil $`(A, B)`$ with $`\det(A + X B) = \prod_{p \in S} p \neq 0`$ that simultaneously collapses over $`\mathbb{F}_2[X]/(p)`$ for every $`p \in S`$ while remaining invertible over $`\mathbb{F}_2[X]/(q)`$ for every irreducible $`q`$ with $`\deg q \gt m`$.
-5. **Concrete `GF(2^8)` (`0x11D`) vs `GF(2^64)` (`0x1B`) Separation at $`H \in \{32, 48\}`$ (`gf256_0x11D_vs_gf2_64_0x1B_concrete_separation`):** At both Wirehair V3 production heavy-core heights $`H \in \{32, 48\}`$, proves irreducibility of `rsBytePoly8` ($`X^8 + X^4 + X^3 + X^2 + 1`$) and `wh3MainPoly64` ($`X^{64} + X^4 + X^3 + X + 1`$), establishes exact minor-to-$`\mathbb{F}_{2^{64}}`$ full-column-rank equivalence for all $`f \le H`$, and exhibits an $`H \times H`$ full-$`\mathbb{F}_2[X]`$-rank binary pencil that collapses over $`\mathbb{F}_{2^8}`$ while remaining invertible over $`\mathbb{F}_{2^{64}}`$.
-6. **Galois / Frobenius Orbit Invariance (`frobenius_orbit_binary_pencil_invariance_and_nonsingularity`):** Proves $`\det(A + \theta^{2^k} B) = (\det(A + \theta B))^{2^k}`$ for all $`k \in \mathbb{N}`$ because $`A, B`$ have $`\mathbb{F}_2`$ entries, guaranteeing simultaneous nonsingularity across all Frobenius conjugates whenever $`\det(A + X B) \neq 0`$ and the Frobenius orbit cardinality exceeds $`f`$.
+A binary matrix pencil is a matrix `A + X·B` with bit matrices `A` and `B`. The solver substitutes the field element `θ` for `X`. At most 48 variables reach this solve in a system the heavy checks can resolve.
 
-### Pillar II — Binary Singular-$`B'`$ Involution Deflation & Cyclic Krylov Companion Chains
+With **full polynomial column rank**, there is at most one solution. A consistent right side then has exactly one.
 
-Rather than running $`O(H^3)`$ dense Gaussian elimination over $`\mathbb{F}_{2^{64}}`$, Wirehair V3 deflates singular-$`B'`$ directions over $`\mathbb{F}_2`$ and solves upper block-triangular cyclic Krylov companion chains (`WirehairV3Bounds/KrylovCompanion.lean`, `6` theorems, corresponding by inspection to [Ch. 3](https://github.com/catid/wirehair/blob/master/docs/math/03-binary-pencil-and-krylov.md) and `codec/v3/wh3_pencil_solver.cpp`):
+For a square pencil with that rank, every right side has exactly one. A tall system needs a consistency check.
 
-7. **One-Step Involutive Binary Singular-$`B'`$ Deflation (`singular_B_binary_deflation_step`, Ch. 3 Theorem 3.1):** Given $`v \in \ker(B)`$ with $`v_q = 1`$, proves that $`A v = 0`$ yields a universal nonzero nullvector of $`A + \theta B`$, whereas $`(A v)_p = 1`$ yields binary involutions $`V^2 = I_f`$ and $`E^2 = I_h`$ that annihilate column $`q`$ of $`E B V`$, place unit vector $`e_p`$ in column $`q`$ of $`E A V`$, and bijectively decouple $`(A + \theta B) x = y`$ into an $`(h - 1) \times (f - 1)`$ sub-pencil plus row-$`p`$ back-substitution.
-8. **Companion Pencil Determinant (`companion_pencil_det_eq_aeval`, Ch. 3 Theorem 3.2(1)):** For $`C = \mathrm{companionMatrixF2}(L, c)`$ and $`p(X) = X^{L+1} + \sum_{j=0}^L c_j X^j`$, proves $`p`$ is monic of degree $`L + 1`$, $`\det(C + X I_{L+1}) = p(X)`$ in $`\mathbb{F}_2[X]`$, and $`\det(C + \theta I_{L+1}) = p(\theta)`$ over any commutative $`\mathbb{F}_2`$-algebra $`R`$.
-9. **Algebraic 1-Multiply Horner + Backward-Shift Companion Solver (`companion_horner_one_mul_solve_iff`, Ch. 3 Theorem 3.2(2)):** Proves $`(C + \theta I_{L+1}) x = y`$ holds if and only if $`p(\theta) x_L = \mathrm{krylovHornerFold}(\theta, y)`$ (`wh3_pencil_solver.cpp:4195-4198`) and $`x = \mathrm{krylovBackwardSolve}(\theta, c, y, x_L)`$ (`wh3_pencil_solver.cpp:4208-4217`); whenever $`p(\theta) \cdot p_{\mathrm{inv}} = 1`$, the unique solution uses `1` algebraic product by $`p_{\mathrm{inv}}`$ and $`2 L`$ multiplications by $`\theta`$.
-10. **Minimal Cyclic Krylov Companion Representation (`cyclic_krylov_orbit_minimal_companion`, Ch. 3 §3.4):** For any $`T \in \mathbb{F}_2^{m \times m}`$ and $`v \in \mathbb{F}_2^m \setminus \{0\}`$, constructs the minimal cyclic Krylov basis $`(v, T v, \dots, T^L v)`$ with $`L + 1 \le \deg \mathrm{minpoly}_{\mathbb{F}_2}(T) \le m`$, unique binary recurrence $`c`$, exact companion matrix action, and divisibility $`p_v \mid \mathrm{minpoly}_{\mathbb{F}_2}(T)`$ and $`p_v \mid \mathrm{charpoly}(T)`$.
-11. **Upper Block-Triangular Multi-Chain Shift-Count Identity & Determinant Factorization (`upper_companion_chain_decomposition_bounds_and_det`, Ch. 3 §3.4):** For a supplied $`c`$-chain upper companion matrix $`U`$ of total dimension $`m_c = \sum_{i=0}^{c-1} (d_i + 1)`$, proves $`c \le m_c`$, $`2 \sum_i d_i + 2 c = 2 m_c`$ (total shift count $`2(m_c - c)`$), $`1 \le \deg p_i \le m_c`$, $`\det(U + \theta I) = \prod_{i=0}^{c-1} p_i(\theta)`$, and $`\det(T + \theta I_{m_c}) = \prod_{i=0}^{c-1} p_i(\theta)`$ for any binary core $`T`$ given to be $`\mathrm{GL}_{m_c}(\mathbb{F}_2)`$-similar to $`U`$.
-12. **Multi-Chain Reverse Back-Substitution (`multi_chain_reverse_backsubstitution_equivalence`, Ch. 3 §3.5):** When $`p_i(\theta) p_{\mathrm{inv}, i} = 1`$ for each chain $`0 \le i \lt c`$, proves unique solvability of $`(U + \theta I) x = y`$ and exact equivalence to reverse-chain 1-multiply companion solves with `earlier` final-column XOR updates (`wh3_pencil_solver.cpp:4188-4218`).
+The proofs start from algebraic inputs. They leave the packet sampler, loss coverage, peeling choices, construction of the full chain basis, C++ implementation, memory safety and timings outside their scope. In particular, they give no probability that a particular set of packet IDs will decode.
 
-### Pillar III — Rabin Irreducibility Criterion & Unpadded `S-TAIL` Exact-Field Embeddings
+## How do I check the proofs?
 
-To support arbitrary packet sizes $`S \ge 7`$ bytes with **zero wire padding**, Wirehair V3 processes $`\ell`$ main 8-byte lanes over $`\mathbb{F}_{2^{64}}`$ and an optional exact tail lane (when $`S \bmod 8 \neq 0`$) of width $`t \in \{7, 9, 10, 11, 12, 13, 14\}`$ bytes over $`\mathbb{F}_{2^{8t}}`$ (`WirehairV3Bounds/RabinCert.lean` & `WirehairV3Bounds/UnpaddedTailFields.lean`, `6` theorems, corresponding to [Ch. 2 §2.5](https://github.com/catid/wirehair/blob/master/docs/math/02-peeling-m4ri-and-panels.md), [Ch. 4](https://github.com/catid/wirehair/blob/master/docs/math/04-unpadded-tail-and-parallel.md), and `codec/v3/wh3_internal.hpp:246-256`):
+Run from the directory containing [`lean-toolchain`](lean-toolchain). Use Python 3, Elan and the pinned Lean and Mathlib versions (`v4.35.0-rc2`). Fetching dependencies and the Mathlib cache requires network access on a fresh machine.
 
-13. **Rabin's (1980) Irreducibility Criterion over $`\mathbb{F}_2[X]`$ (`rabin_irreducibility_criterion_f2`):** Formalizes Rabin's classical criterion over $`\mathbb{F}_2[X]`$: any monic $`g \in \mathbb{F}_2[X]`$ of degree $`\delta \ge 1`$ satisfying $`g \mid (X^{2^\delta} + X)`$ and $`\gcd(g, X^{2^{\delta / q}} + X) = 1`$ for every prime divisor $`q \mid \delta`$ is irreducible over $`\mathbb{F}_2`$.
-14. **Kernel-Certified Irreducibility of All Eight Production Moduli (`wh3_all_eight_extension_polys_irreducible`):** Certifies inside Lean's kernel (`0` `native_decide`, using explicit Frobenius quotient and Bézout cofactor witnesses bridged via `BitVec 256` carry-less polynomial arithmetic) that every active Wirehair V3 modulus $`g_{8t}(X)`$ for $`t \in \{7, 8, 9, 10, 11, 12, 13, 14\}`$ (`56, 64, 72, 80, 88, 96, 104, 112` bits) is monic of degree $`8 t`$ and irreducible over $`\mathbb{F}_2`$.
-15. **Supporting Zero-Padding Byte Partition (`unpadded_tail_partition_complete_and_bounded`):** Elementary supporting division lemma proving that every packet size $`S \ge 7`$ decomposes as $`S = 8 \cdot \mathrm{wh3MainLanes}(S) + \mathrm{wh3TailBytes}(S)`$ with $`t = \mathrm{wh3TailBytes}(S) \in \{0\} \cup \{7, 9, 10, 11, 12, 13, 14\}`$ and $`48 \lt 56 \le 8 t \le 112`$ whenever $`t \neq 0`$.
-16. **`S-TAIL` Algebraic Rank Equivalence, Companion Fermat Invertibility & Root Bounds (`s_tail_krylov_schedule_invariance_and_rank_equivalence`, Ch. 4 Theorem 4.1):** For every $`f \le h \le 48`$, rectangular binary pencil $`A, B \in \mathbb{F}_2^{h \times f}`$, and tail width $`t \in \{7, 9, 10, 11, 12, 13, 14\}`$, proves the algebraic invariants supporting `S-TAIL` schedule reuse: tail-lane column injectivity over $`\mathbb{F}_{2^{8t}}`$ is equivalent to main-lane column injectivity over $`\mathbb{F}_{2^{64}}`$; every monic degree-$`\le h`$ companion polynomial is invertible in $`\mathbb{F}_2[X]/(g_{8t})`$ with Fermat inverse $`p(\theta_t)^{2^{8t} - 2}`$; and $`\lvert \mathbb{F}_2[X]/(g_{8t}) \rvert = 2^{8t}`$, with at most $`f \le h`$ singular evaluation points for any square $`f \times f`$ binary pencil satisfying $`\det(A_{\mathrm{sq}} + X B_{\mathrm{sq}}) \neq 0`$.
-17. **Two-Stage Binary Schur-Complement Elimination, Rectangular Uniqueness & Square Recovery (`two_stage_schur_pencil_unique_recovery_iff`, Ch. 2 §2.5):** Across all eight lane widths $`t \in \{7\text{..}14\}`$ ($`f \le h \le 48`$) and explicit peeled-symbol heavy-row RHS $`z_{\mathrm{peel}} \in L_t^h`$ (`wh3_pencil_solver.cpp:4450-4493`), proves exact equivalence between eliminating binary pivots $`D_{\mathrm{piv}} = w + U_p D_{\mathrm{free}}`$ from $`(A_{\mathrm{piv}} + \theta_t B_{\mathrm{piv}}) D_{\mathrm{piv}} + (A_{\mathrm{free}} + \theta_t B_{\mathrm{free}}) D_{\mathrm{free}} = z_{\mathrm{peel}}`$ and solving $`(A_f + \theta_t B_f) D_{\mathrm{free}} = z_{\mathrm{peel}} + (A_{\mathrm{piv}} + \theta_t B_{\mathrm{piv}}) w`$ with $`A_f = A_{\mathrm{free}} + A_{\mathrm{piv}} U_p`$ and $`B_f = B_{\mathrm{free}} + B_{\mathrm{piv}} U_p`$. Whenever `hasFullPolyColRank A_f B_f` holds, the system admits **at most one** solution (guaranteeing unique recovery on every consistent RHS), and when $`f = h`$ (square reduced pencil) a **unique** solution exists unconditionally for every $`(w, z_{\mathrm{peel}})`$.
-18. **Multi-Pillar Constructive Non-Vacuity Witness Bundle (`nonvacuous_wirehair_v3_end_to_end_witness`):** Independently witnesses unpadded decompositions across UDP MTU sizes $`S \in [1407, 1414]`$, an explicit $`48 \times 48`$ full-$`\mathbb{F}_2[X]`$-rank binary pencil collapsing over `GF(2^8)` (`0x11D`) while remaining invertible across all eight Wirehair V3 lane fields (`56..112` bits), a $`2 \times 2`$ singular-$`B'`$ deflation step with **both involutions non-identity** ($`V \neq I_2`$, $`E \neq I_2`$), and unique coupled 2-chain Krylov companion recovery with nonzero `earlier` coupling over $`\mathbb{F}_{2^{64}}`$.
-
-## Production Polynomial Table Certified in Theorem 14
-
-| Lane Bytes $`t`$ | Degree $`\delta = 8t`$ | Low Mask (`wh3_internal.hpp`) | Certified Irreducible Modulus $`g_\delta(X) \in \mathbb{F}_2[X]`$ |
-| :---: | :---: | :---: | :--- |
-| `7` | `56` | `0x95` | $`X^{56} + X^7 + X^4 + X^2 + 1`$ |
-| `8` | `64` | `0x1B` | $`X^{64} + X^4 + X^3 + X + 1`$ |
-| `9` | `72` | `0x5F` | $`X^{72} + X^6 + X^4 + X^3 + X^2 + X + 1`$ |
-| `10` | `80` | `0xAF` | $`X^{80} + X^7 + X^5 + X^3 + X^2 + X + 1`$ |
-| `11` | `88` | `0x3F` | $`X^{88} + X^5 + X^4 + X^3 + X^2 + X + 1`$ |
-| `12` | `96` | `0x6F` | $`X^{96} + X^6 + X^5 + X^3 + X^2 + X + 1`$ |
-| `13` | `104` | `0x1B` | $`X^{104} + X^4 + X^3 + X + 1`$ |
-| `14` | `112` | `0x39` | $`X^{112} + X^5 + X^4 + X^3 + 1`$ |
-
-## Repository Structure
-
-- `Challenge.lean` — Self-contained trusted statement surface importing only `Mathlib.*` (`17` public definitions — `16` `def` declarations and `1` `abbrev` — plus `18` theorem statements and `0` definition holes).
-- `Solution.lean` — Re-exports every advertised declaration in `Challenge.lean` (`comparator.json`) via `WirehairV3Bounds`.
-- `AxiomAudit.lean` — Compile-time metaprogramming audit (`needs = ["Challenge"]`, `warningAsError = true`) verifying `Challenge.lean` size caps (`<= 1,000` lines, `<= 102,400` bytes), import isolation, zero definition `sorry`s, cross-environment `isDefEq` and uniqueness across all `17` definitions (`type` & `value`) and all `18` theorems (`type`), exact synchronization with both `comparator.json` and `formalization.yaml`, transitive axioms strictly within `{propext, Quot.sound, Classical.choice}`, zero `ofReduceBool`/`trustCompiler`/custom `axiom`/`opaque`/`unsafe`, and `18` constructive ground non-vacuity witnesses (`witness_01` .. `witness_18`).
-- `WirehairV3Bounds/Defs.lean` & `WirehairV3Bounds/KrylovDefs.lean` — Shared public definitions.
-- `WirehairV3Bounds/BinaryPencilSeparation.lean` — Proofs of Pillar I (`6` theorems).
-- `WirehairV3Bounds/KrylovCompanion.lean` — Proofs of Pillar II (`6` theorems).
-- `WirehairV3Bounds/RabinCert.lean` — Proof of Rabin's irreducibility criterion and kernel-checked certificates (`0` `native_decide`) for `0x11D` and all `8` Wirehair V3 production moduli.
-- `WirehairV3Bounds/UnpaddedTailFields.lean` — Proofs of Pillar III unpadded `S-TAIL` partition, rank equivalence, Schur-complement elimination with peeled RHS, and multi-pillar non-vacuity witness bundle (`4` theorems).
-- `comparator.json` — Declaration manifest (`18` theorems) verified across Lean's default kernel, `nanoda`, and `con-ron` by `lake comparator`.
-- `formalization.yaml` — Palomar `v0.4` formalization metadata, literature provenance, and 18-theorem alignment table.
-- `docbuild/` — Nested `doc-gen4` API documentation build configuration.
-
-## Local Verification
-
-```bash
-ulimit -n 65536
-export PATH="$HOME/.elan/bin:$PATH"
+```sh
 python3 -B scripts/check-lean-sources.py
 lake exe cache get
 lake build Challenge WirehairV3Bounds Solution AxiomAudit
 lake env leanchecker Solution
 lake env leanchecker AxiomAudit
+```
+
+[`Challenge.lean`](Challenge.lean) deliberately leaves the 18 proofs as `by sorry` so the statements can be read independently. [`Solution.lean`](Solution.lean) imports the complete proofs through `WirehairV3Bounds`. The proof library contains no `sorry`.
+
+Look for `AxiomAudit PASS` on a fresh build. [`AxiomAudit.lean`](AxiomAudit.lean) compares 17 definitions by type and body and 18 theorems by type in separate environments. It checks the ordered theorem lists in [`comparator.json`](comparator.json) and [`formalization.yaml`](formalization.yaml).
+
+The audit also checks 18 concrete witnesses and restricts the transitive axioms of proofs and witnesses to `propext`, `Quot.sound` and `Classical.choice`. The witnesses exhibit inputs satisfying the hypotheses.
+
+<details>
+<summary>How do I run the independent comparator?</summary>
+
+On Linux with Bash, Bubblewrap (`bwrap`) and permission to create its sandbox, run
+
+```sh
 ./scripts/verify-comparator.sh
 ```
 
-Every regular `.lean` source file uses Lean's `module` system, contains well under `10,000` physical lines, and avoids `sorry` (outside `Challenge.lean`), custom axioms, and `native_decide` (`Lean.ofReduceBool` / `Lean.trustCompiler`).
+The [script](scripts/verify-comparator.sh) checks the pinned toolchain, prepares a temporary configuration for its bundled `nanoda_bin` and `con-ron`, fetches the Mathlib cache and runs `lake comparator`. This is a separate check from building `AxiomAudit` or running `leanchecker`.
+
+</details>
+
+## When does the field preserve rank?
+
+The determinant of a square pencil of width `f` has degree at most `f` if it is nonzero. Evaluation at a root of an irreducible polynomial of degree greater than `f` preserves that nonzero determinant. In a tall pencil, apply the argument to a full-width minor.
+
+The proof includes a counterexample for `GF(2⁸)`. A pencil can have determinant `X⁸ + X⁴ + X³ + X² + 1`. Evaluation modulo that very polynomial (`0x11D`) gives zero.
+
+Evaluation in Wirehair's ordinary `GF(2⁶⁴)` field preserves the determinant's nonzero value. The byte field appears here only for comparison.
+
+<details>
+<summary>Statements 1–6 in BinaryPencilSeparation.lean</summary>
+
+[Proofs](WirehairV3Bounds/BinaryPencilSeparation.lean) · [Definitions](WirehairV3Bounds/Defs.lean). All declaration names below are in `WirehairV3Bounds`.
+
+| Declaration | What it proves |
+| --- | --- |
+| `binary_pencil_schwartz_zippel_root_bound` | A nonzero determinant has at most its degree many roots in a finite extension. |
+| `binary_pencil_bad_irreducible_moduli_bound` | Singular evaluation at the residue of `X` means divisibility. At most `⌊f/m⌋` distinct irreducible monic degree-`m` factors fit in a nonzero determinant. |
+| `rectangular_binary_pencil_full_col_rank_iff_of_deg_gt` | Above degree `f`, full column rank is equivalent to a nonzero polynomial minor of width `f`. |
+| `binary_pencil_small_field_collapse_and_tight_moduli` | Construct a pencil whose determinant is the product of a chosen set of degree-`m` irreducibles fitting the dimension. |
+| `gf256_0x11D_vs_gf2_64_0x1B_concrete_separation` | At heights 32 and 48, prove the rank criterion and exhibit the byte-field counterexample. |
+| `frobenius_orbit_binary_pencil_invariance_and_nonsingularity` | Squaring the evaluation point squares the determinant. More than `f` conjugates rule out a root of a nonzero determinant. |
+
+</details>
+
+## Why does one product solve a chain?
+
+A dependency among columns of `B` either exposes a common null vector or permits a binary pivot. After removing those pivots, a change of basis organizes the remaining equations into chains. In a chain, each equation relates neighboring values to the last value.
+
+Fold the right side with shifts and XOR, then multiply once by a precomputed inverse to get the last value. Solve backward, then apply its contribution to earlier chains. [The pencil chapter](https://github.com/catid/wirehair/blob/master/docs/math/03-binary-pencil-and-krylov.md) works the arithmetic.
+
+<details>
+<summary>Statements 7–12 in KrylovCompanion.lean</summary>
+
+[Proofs](WirehairV3Bounds/KrylovCompanion.lean) · [Single-chain definitions](WirehairV3Bounds/Defs.lean) · [Coupling between chains](WirehairV3Bounds/KrylovDefs.lean). In the single-chain statements `L + 1` counts the variables, so the fold and backward pass take `2L` multiplications by `θ`.
+
+| Declaration | What it proves |
+| --- | --- |
+| `singular_B_binary_deflation_step` | One step gives a null vector or reversible row and column changes and a smaller solve with back-substitution. |
+| `companion_pencil_det_eq_aeval` | The companion determinant equals the monic recurrence polynomial evaluated at the chosen element. |
+| `companion_horner_one_mul_solve_iff` | The equations are equivalent to the Horner fold and backward recurrence. An inverse gives the unique solution. |
+| `cyclic_krylov_orbit_minimal_companion` | A nonzero starting vector gives a minimal cyclic basis. Its polynomial divides both the minimal and characteristic polynomials. |
+| `upper_companion_chain_decomposition_bounds_and_det` | Given the chain representation, factor the determinant and count `2(m_c − c)` shifts for `c` chains of total length `m_c`. |
+| `multi_chain_reverse_backsubstitution_equivalence` | Given the inverses, reverse substitution with final-column updates solves the coupled system uniquely. |
+
+</details>
+
+## Which word sizes are covered?
+
+[`wh3LanePoly`](WirehairV3Bounds/Defs.lean) specifies the polynomials. For a word of `t` bytes, add `X^(8t)` to the polynomial encoded by the low mask.
+
+For instance, `0x1B` selects `X⁴ + X³ + X + 1`. The degree distinguishes the eight-byte and thirteen-byte cases.
+
+| Bytes | Degree | Low mask | Bytes | Degree | Low mask |
+| ---: | ---: | --- | ---: | ---: | --- |
+| 7 | 56 | `0x95` | 11 | 88 | `0x3F` |
+| 8 | 64 | `0x1B` | 12 | 96 | `0x6F` |
+| 9 | 72 | `0x5F` | 13 | 104 | `0x1B` |
+| 10 | 80 | `0xAF` | 14 | 112 | `0x39` |
+
+Rabin's criterion certifies all eight. The [packet partition](https://github.com/catid/wirehair/blob/master/docs/math/04-unpadded-tail-and-parallel.md) uses zero or more ordinary eight-byte words plus at most one word of another width.
+
+<details>
+<summary>Statements 13–18 in RabinCert.lean and UnpaddedTailFields.lean</summary>
+
+[Irreducibility proofs](WirehairV3Bounds/RabinCert.lean) · [Word sizes and recovery](WirehairV3Bounds/UnpaddedTailFields.lean)
+
+| Declaration | What it proves |
+| --- | --- |
+| `rabin_irreducibility_criterion_f2` | The Frobenius and coprimality tests suffice for irreducibility of a monic polynomial of positive degree over the binary field. |
+| `wh3_all_eight_extension_polys_irreducible` | Each listed polynomial is monic, has the stated degree and is irreducible. |
+| `unpadded_tail_partition_complete_and_bounded` | Every length of at least seven bytes splits exactly into ordinary words and an allowed remainder. |
+| `s_tail_krylov_schedule_invariance_and_rank_equivalence` | Tail and ordinary fields agree on full column rank. Companion polynomials have inverses in every tail field. |
+| `two_stage_schur_pencil_unique_recovery_iff` | Eliminating binary pivots preserves the equations, including the peeled contribution. Full rank gives uniqueness for consistent data and existence for every right side in the square case. |
+| `nonvacuous_wirehair_v3_end_to_end_witness` | Exhibit partitions for 1,407–1,414 bytes, a 48-row separating pencil, a nontrivial two-variable pivot and two coupled chains. |
+
+</details>
+
+## Where is the standalone package?
+
+This directory is licensed under [Apache-2.0](LICENSE). The surrounding [Wirehair repository](https://github.com/catid/wirehair) uses BSD-3-Clause for the library. The `palomar/wirehair-v3-bounds` branch places the proof package at the repository root for the [Palomar Registry](https://submit.palomar-registry.org/).
+
+See [Contributing](CONTRIBUTING.md) for source limits, metadata checks and API documentation builds.

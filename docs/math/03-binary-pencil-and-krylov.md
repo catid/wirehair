@@ -1,191 +1,253 @@
-# Chapter 3: Binary Matrix Pencil & Krylov Companion Chains
+# 3. How do the weighted equations close the system?
 
-> **Navigation:** [Quick Overview](../../math.md) | [Chapter Index](../../math_details.md) | [Prev: Ch. 2](02-peeling-m4ri-and-panels.md) | [Next: Ch. 4](04-unpadded-tail-and-parallel.md)
+[Overview](../../math.md) · [Notation](../../math_details.md) · [Previous · Peeling](02-peeling-m4ri-and-panels.md) · [Next · Packet lengths and decoding](04-unpadded-tail-and-parallel.md)
 
-After binary peeling, M4RI reduction, and reverse heavy-tag propagation ([Ch. 2](02-peeling-m4ri-and-panels.md)), the remaining algebraic system on every 64-byte payload strip is an $`h \times f`$ **binary matrix pencil** over $`\mathbb{F}_{2^{64}}`$:
-
-```math
-(A_f \oplus \theta B_f)\, D_{\mathrm{free}} = \mathrm{rhs}_h, \qquad A_f, B_f \in \mathbb{F}_2^{h \times f}, \quad 0 \le f \le h \le 48.
-```
-
-A dense pre-inverted $`48 \times 48`$ matrix-vector multiply over $`\mathbb{F}_{2^{64}}`$ costs $`48^2 = 2{,}304`$ scalar field multiplies per 64-bit lane (`18,432` per 64-byte strip) after an $`O(h^3) \approx 48^3 = 110{,}592`$-multiply dense inversion setup. Because $`A_f`$ and $`B_f`$ are **strictly binary** matrices ($`\mathbb{F}_2`$) coupled only by the single generator $`\theta`$, Wirehair V3 compiles the pencil once over $`\mathbb{F}_2`$ via **recursive singular-$`B'`$ reduction** and **cyclic Krylov companion decomposition**, cutting core non-binary strip work to $`c`$ vector-scalar products (random-matrix mean $`\mathbb{E}[c] = 2.00`$, deterministic $`0 \le c \le m_c \le 48`$).
-
----
-
-## 3.1 The Extension Field $`\mathbb{F}_{2^{64}}`$ (`0x1B`)
-
-Each 64-byte strip holds $`8`$ independent 64-bit lanes $`u \in \mathbb{F}_{2^{64}}`$. On the wire, bytes are **LSB-first** (byte $`0`$ carries polynomial coefficients $`X^0 \dots X^7`$, byte $`7`$ carries $`X^{56} \dots X^{63}`$), representing $`\sum_{k=0}^{63} u_k \theta^k`$ modulo the Rabin-verified irreducible (and primitive) pentanomial:
-
-```math
-g_{64}(X) = X^{64} + X^4 + X^3 + X + 1 \in \mathbb{F}_2[X] \qquad (\text{low mask } \texttt{0x1B}).
-```
-
-Multiplication by $`\theta = X \bmod g_{64}(X)`$ (`xtime`) shifts left by 1 bit and conditionally XORs `0x1B`:
-
-```math
-\theta \cdot u = (u \ll 1) \oplus \bigl(-(u \gg 63) \mathbin{\&} \texttt{0x1B}\bigr).
-```
-
-On `AVX-512` backends, all $`8`$ lanes in a 64-byte ZMM register execute `xtime` in parallel (using packed 64-bit addition `VPADDQ` for doubling plus arithmetic right-shift mask and `VPTERNLOGQ`), with zero lookup tables.
-
----
-
-## 3.2 Step 1: Recursive Singular-$`B'`$ Reduction over $`\mathbb{F}_2`$
-
-The binary matrix $`B_f \in \mathbb{F}_2^{h \times f}`$ is frequently rank-deficient (roughly $`71.1\%`$ of random square binary matrices have $`\ker(B_f) \neq \{0\}`$). Wirehair V3 deflates every null direction of $`B_f`$ purely over $`\mathbb{F}_2`$ before any extension-field arithmetic runs.
-
-### Theorem 3.1 (Recursive Singular-$`B'`$ Deflation over $`\mathbb{F}_2`$)
-
-Let $`A_{\mathrm{act}}, B_{\mathrm{act}} \in \mathbb{F}_2^{h_{\mathrm{act}} \times f_{\mathrm{act}}}`$ denote the active sub-pencil on remaining rows $`R`$ and columns $`C`$ ($`h_{\mathrm{act}} \ge f_{\mathrm{act}} \ge 1`$). Suppose $`v \in \ker(B_{\mathrm{act}}) \setminus \{0\}`$ ($`B_{\mathrm{act}} v = 0`$ over $`\mathbb{F}_2`$) and set $`a = A_{\mathrm{act}} v \in \mathbb{F}_2^{h_{\mathrm{act}}}`$.
-
-1. **Active-pencil singularity witness:** If $`a = 0`$, then $`(A_{\mathrm{act}} \oplus \theta B_{\mathrm{act}}) v = 0`$ for $`v \in \mathbb{F}_2^{f_{\mathrm{act}}} \setminus \{0\}`$, so the active sub-pencil has a nontrivial binary nullvector; lifting $`v`$ back through any prior decoupled pivot rows (whose off-pivot coefficients include $`\theta u^{(B)}_j`$) produces a nonzero nullvector in $`\mathbb{F}_{2^\delta}^f`$ (binary at step $`0`$, and generally extension-field-valued after $`\ge 1`$ deflation steps), proving the full pencil is singular over every binary extension field $`\mathbb{F}_{2^\delta}`$.
-2. **Exact binary deflation:** Otherwise let $`p_{\mathrm{row}} = \mathrm{msb}(a)`$ and $`q_{\mathrm{col}} = \mathrm{msb}(v)`$. Let $`V \in \mathrm{GL}_{f_{\mathrm{act}}}(\mathbb{F}_2)`$ replace column $`q_{\mathrm{col}}`$ of $`I`$ by $`v`$ (so $`V^2 = I`$), and let $`E \in \mathrm{GL}_{h_{\mathrm{act}}}(\mathbb{F}_2)`$ add row $`p_{\mathrm{row}}`$ to every row $`r \in \mathrm{supp}(a) \setminus \{p_{\mathrm{row}}\}`$. Then:
-   - Column $`q_{\mathrm{col}}`$ of $`E B_{\mathrm{act}} V`$ is identically **$`0`$**, and
-   - Column $`q_{\mathrm{col}}`$ of $`E A_{\mathrm{act}} V`$ is the unit vector $`e_{p_{\mathrm{row}}}`$.
-   Hence the transformed full pencil is strictly equivalent to the original pencil, and its remaining $`(h_{\mathrm{act}} - 1) \times (f_{\mathrm{act}} - 1)`$ deflated sub-pencil stands in exact bijection with the full solution via the decoupled row-$`p_{\mathrm{row}}`$ back-substitution equation:
-
-```math
-w_{q_{\mathrm{col}}} = \tilde{r}_{p_{\mathrm{row}}} \oplus \bigoplus_{j \in C \setminus \{q_{\mathrm{col}}\}} (u^{(A)}_j \oplus \theta u^{(B)}_j)\, w_j,
-```
-
-where $`u^{(A)}`$ and $`u^{(B)}`$ are the off-pivot entries of row $`p_{\mathrm{row}}`$ in $`E A_{\mathrm{act}} V`$ and $`E B_{\mathrm{act}} V`$.
-
-*Proof.* Since $`v_{q_{\mathrm{col}}} = 1`$, $`V`$ is an involution over $`\mathbb{F}_2`$ ($`V^2 = I`$, $`\det V = 1`$). Under $`x = V w`$, column $`q_{\mathrm{col}}`$ of $`B_{\mathrm{act}} V`$ is $`B_{\mathrm{act}} v = 0`$ and column $`q_{\mathrm{col}}`$ of $`A_{\mathrm{act}} V`$ is $`A_{\mathrm{act}} v = a`$. Left-multiplying by $`E \in \mathrm{GL}_{h_{\mathrm{act}}}(\mathbb{F}_2)`$ leaves column $`q_{\mathrm{col}}`$ of $`E B_{\mathrm{act}} V`$ equal to $`0`$ while clearing every nonzero entry of $`a`$ outside row $`p_{\mathrm{row}}`$. Because $`E`$ and $`V`$ are invertible over $`\mathbb{F}_2`$, the full transformed system has identical solution set; isolating $`w_{q_{\mathrm{col}}}`$ in row $`p_{\mathrm{row}}`$ removes column $`q_{\mathrm{col}}`$ from all remaining rows and establishes a bijection with the deflated sub-pencil. $`\blacksquare`$
-
-Repeating Theorem 3.1 removes $`\nu = f - m_c`$ column-row pairs until $`B_{\mathrm{core}} \in \mathbb{F}_2^{h_c \times m_c}`$ ($`h_c = h - \nu \ge m_c`$) achieves **full column rank $`m_c`$**. Each deflation step records four 64-bit masks (`rec_elim_rows`, `rec_col_map = v`, `rec_upper_A`, `rec_upper_B`) and one 8-bit pivot-row index (`rec_piv_row`) in separate schedule arrays, costing at most **1 `xtime`** during back-substitution (0 if `rec_upper_B == 0`).
-
----
-
-## 3.3 Step 2: Reduction to the Binary Transition Matrix $`T`$
-
-Because $`B_{\mathrm{core}} \in \mathbb{F}_2^{h_c \times m_c}`$ has full column rank $`m_c \le h_c`$, binary Gauss–Jordan elimination on $`[B_{\mathrm{core}} \mid I_{h_c}]`$ computes a binary **left inverse** $`L_{\mathrm{inv}} \in \mathbb{F}_2^{m_c \times h_c}`$ satisfying $`L_{\mathrm{inv}} B_{\mathrm{core}} = I_{m_c}`$. Multiplying the core pencil on the left by $`L_{\mathrm{inv}}`$ gives the square $`m_c \times m_c`$ subsystem:
-
-```math
-(T \oplus \theta I_{m_c})\, z = y, \qquad T := L_{\mathrm{inv}} A_{\mathrm{core}} \in \mathbb{F}_2^{m_c \times m_c}, \quad y := L_{\mathrm{inv}} r_{\mathrm{cur}}.
-```
-
-Notice that $`T`$ is **purely binary** ($`m_c \le 48`$, fitting in $`48`$ `uint64_t` masks). Whenever the rectangular $`h \times f`$ pencil $`A_f \oplus X B_f`$ has full column rank over $`\mathbb{F}_2[X]`$ (equivalently, at least one nonzero $`f \times f`$ maximal minor), this square core uniquely determines the candidate solution $`z`$, and whenever $`f \lt h`$ or $`m_c + \nu \lt h`$ all $`h`$ original heavy rows are verified as detailed in Section 3.6 (skipped when $`f = h`$ and $`m_c + \nu = h`$, where the square $`h \times h`$ pencil is a proven bijection).
-
----
-
-## 3.4 Step 3: Cyclic Krylov Companion Decomposition over $`\mathbb{F}_2`$
-
-Rather than inverting $`T \oplus \theta I_{m_c}`$ directly over $`\mathbb{F}_{2^{64}}`$, Wirehair V3 builds a binary similarity basis $`W = [w_0, \dots, w_{m_c - 1}] \in \mathrm{GL}_{m_c}(\mathbb{F}_2)`$ that reduces $`T`$ to upper block-triangular **Krylov companion form**.
-
-### Construction (Upper-Echelon Krylov Sifting)
-
-Maintain basis count $`k = 0`$ and an incremental upper-echelon table `piv_vec[b]` keyed by highest pivot bit $`b \in [0, m_c)`$, paired with coordinate mask `piv_comb[b]` expressing `piv_vec[b]` in $`w_0, \dots, w_{k-1}`$:
-
-1. While $`k \lt m_c`$, pick the smallest standard basis vector $`e_{\mathrm{seed}}`$ whose pivot bit is unoccupied, record `start = k`, and set $`v \leftarrow e_{\mathrm{seed}}`$.
-2. **Sift $`v`$ against existing pivots:** Reduce $`v`$ against `piv_vec[b]` while accumulating the linear combination mask `cm`:
-   - If the remainder $`v_{\mathrm{rem}} \neq 0`$, then $`v`$ is linearly independent of $`\mathrm{span}(w_0, \dots, w_{k-1})`$. Store $`w_k := v`$, set `(piv_vec[msb(v_rem)] = v_rem, piv_comb[msb(v_rem)] = cm ^ (1ULL << k))`, increment $`k`$, and advance $`v \leftarrow T v`$.
-   - If $`v_{\mathrm{rem}} = 0`$, the chain closes at length $`L = k - \mathrm{start} \ge 1`$ with dependence
-
-```math
-T w_{\mathrm{start} + L - 1} = \bigoplus_{j=0}^{L-1} c_{\mathrm{start} + j}\, w_{\mathrm{start} + j} \;\oplus\; \bigoplus_{j=0}^{\mathrm{start}-1} c_j\, w_j,
-```
-
-where the binary coefficients $`c_0, \dots, c_{k-1}`$ are the bits of `cm`. Record chain $`i`$ as `(start, len = L, dep_mask = cm)` and resume Step 1 until $`k = m_c`$.
-
-### Block Structure & Echelon $`W^{-1}`$ Recovery
-
-In basis $`W`$, $`W^{-1} T W`$ is **upper block-triangular** with $`c`$ diagonal companion blocks $`C_0, \dots, C_{c-1}`$ of sizes $`L_0, \dots, L_{c-1}`$ ($`\sum_{i=0}^{c-1} L_i = m_c`$):
-
-```math
-W^{-1} T W = \begin{pmatrix} C_0 & M_{0,1} & \cdots & M_{0, c-1} \\ 0 & C_1 & \cdots & M_{1, c-1} \\ \vdots & \vdots & \ddots & \vdots \\ 0 & 0 & \cdots & C_{c-1} \end{pmatrix}, \qquad C_i = \begin{pmatrix} 0 & 0 & \cdots & 0 & c_{i, 0} \\ 1 & 0 & \cdots & 0 & c_{i, 1} \\ 0 & 1 & \cdots & 0 & c_{i, 2} \\ \vdots & \vdots & \ddots & \vdots & \vdots \\ 0 & 0 & \cdots & 1 & c_{i, L_i - 1} \end{pmatrix},
-```
-
-and every off-diagonal coupling block $`M_{r, i}`$ is nonzero **only in its final column** (`dep_mask & ((1ULL << start_i) - 1)`). Sifting each standard basis vector $`e_j`$ through the completed `piv_vec`/`piv_comb` table recovers $`W^{-1} \in \mathbb{F}_2^{m_c \times m_c}`$ directly (1 XOR per occupied lower pivot bit, avoiding a separate Gauss–Jordan pass).
-
-### Theorem 3.2 (Unconditional Companion-Chain Nonsingularity & 1-Product Block Solve)
-
-Let $`C_i \in \mathbb{F}_2^{L_i \times L_i}`$ be the $`i`$-th Krylov companion block with monic characteristic polynomial
-
-```math
-p_i(X) = X^{L_i} \oplus \bigoplus_{j=0}^{L_i - 1} c_{i, j}\, X^j \in \mathbb{F}_2[X].
-```
-
-Over any degree-$`\delta`$ binary extension field $`\mathbb{F}_{2^\delta} = \mathbb{F}_2[\theta]/(g_\delta(\theta))`$ with **$`\delta \gt h`$** ($`\delta = 64 \gt 48 \ge h`$ for the main strip path, and $`\delta \in \{56, 72, \dots, 112\} \gt 48`$ for the unpadded tail path in [Ch. 4](04-unpadded-tail-and-parallel.md)):
-
-1. **Unconditional invertibility:** $`p_i(\theta) \neq 0`$ in $`\mathbb{F}_{2^\delta}`$, so $`(C_i \oplus \theta I_{L_i})`$ and the entire core $`(T \oplus \theta I_{m_c})`$ are invertible with zero field-dependent failures.
-2. **Exact 1-product companion solve:** Dropping subscript $`i`$, for any RHS $`(y_0, \dots, y_{L-1})^\top \in \mathbb{F}_{2^\delta}^L`$, the unique solution $`(x_0, \dots, x_{L-1})^\top`$ to $`(C \oplus \theta I_L) x = y`$ is:
-   - **Horner fold ($`L - 1`$ shifts):**
-
-```math
-t_0 = \bigoplus_{j=0}^{L-1} \theta^j y_j = y_0 \oplus \theta\bigl(y_1 \oplus \theta(\cdots \oplus \theta y_{L-1})\bigr).
-```
-
-   - **Single vector-scalar product:**
-
-```math
-x_{L-1} = t_0 \cdot p(\theta)^{-1}.
-```
-
-   - **Backward shift recurrence ($`L - 1`$ shifts, for $`j = L - 2, L - 3, \dots, 0`$):**
-
-```math
-x_j = \theta\, x_{j+1} \oplus c_{j+1}\, x_{L-1} \oplus y_{j+1}.
-```
-
-*Proof.*
-**(1)** Since $`p_i(X) \in \mathbb{F}_2[X]`$ is monic of degree $`L_i \le m_c \le h \lt \delta`$, $`g_\delta(X)`$ (irreducible of degree $`\delta`$) cannot divide $`p_i(X)`$, so $`p_i(\theta) \neq 0 \in \mathbb{F}_{2^\delta}`$. Because $`W^{-1}(T \oplus \theta I_{m_c}) W`$ is upper block-triangular with diagonal determinants $`\det(C_i \oplus \theta I_{L_i}) = p_i(\theta) \neq 0`$, the core is invertible.
-
-**(2)** Expanding $`(C \oplus \theta I_L) x = y`$ in characteristic $`2`$ gives:
+Try these two equations. The numbers are small polynomial bit patterns, written in hexadecimal. The weight $`\theta`$ doubles a small value by shifting its bits left once.
 
 ```math
 \begin{aligned}
-\theta x_0 \oplus c_0 x_{L-1} &= y_0, \\
-x_0 \oplus \theta x_1 \oplus c_1 x_{L-1} &= y_1, \\
-&\;\;\vdots \\
-x_{L-2} \oplus \theta x_{L-1} \oplus c_{L-1} x_{L-1} &= y_{L-1}.
+ \theta x_0\oplus x_1 &= 4,\\
+ x_0\oplus(\theta\oplus1)x_1 &= 5.
 \end{aligned}
 ```
 
-Multiplying row $`j`$ by $`\theta^j`$ and XORing all $`L`$ rows cancels every interior term $`\theta^{j+1} x_j`$, leaving $`p(\theta) x_{L-1} = t_0`$, whence $`x_{L-1} = t_0 \cdot p(\theta)^{-1}`$. Row $`j + 1`$ then rearranges immediately to $`x_j = \theta x_{j+1} \oplus c_{j+1} x_{L-1} \oplus y_{j+1}`$ for $`j = L - 2, \dots, 0`$. $`\blacksquare`$
-
----
-
-## 3.5 Step 4: Compile-Time Batch Inversion & Per-Strip Execution
-
-Because $`\deg p_i = L_i \le 48 \lt 64`$, $`p_i(\theta) \in \mathbb{F}_{2^{64}}`$ is directly the 64-bit mask `(1ULL << L_i) | chain_self_mask` (zero modular reduction). Computing $`p_0(\theta)^{-1}, \dots, p_{c-1}(\theta)^{-1}`$ once during compilation dispatches cleanly across two cases:
-
-- **$`m_c = 0`$:** No field inversion required (pure singular-$`B'`$ deflation solved the entire pencil).
-- **$`1 \le m_c \le 48`$:** Precomputed `consteval` inverses and `GFNI` maps for constant singleton secondary multipliers $`p_i(\theta) \in \{2, 3\}`$ ($`L_i = 1`$), and — when $`c_{\mathrm{active}} \ge 1`$ non-constant chains ($`L_i \ge 2`$) remain ($`0`$ field inversions when $`c_{\mathrm{active}} = 0`$) — one **extended binary polynomial GCD inversion** (`gf64_inv_egcd_scalar`) in $`\mathbb{F}_{2^{64}}`$ across those $`c_{\mathrm{active}}`$ chains up to $`48`$ plus $`3(c_{\mathrm{active}} - 1)`$ Montgomery batch multiplies ([Montgomery, 1987](#ref-montgomery1987)).
-
-At strip execution time (across 8 parallel 64-bit lanes per 64-byte strip):
-
-1. **Forward RHS deflation replay:** Replay the $`\nu`$ recorded `rec_piv_row` / `rec_elim_rows` binary row operations on the strip's $`h`$-row RHS vector $`\mathrm{rhs}_h`$, producing $`r_{\mathrm{cur}}`$.
-2. **Apply fused binary prefix $`M_{\mathrm{pre}} = W^{-1} L_{\mathrm{inv}}`$:** Pre-multiplied during compile and applied to the active rows of $`r_{\mathrm{cur}}`$ via one compact `8x8` bit-panel pass ([Ch. 2](02-peeling-m4ri-and-panels.md)).
-3. **Reverse-order chain sweep ($`i = c - 1, \dots, 0`$):** Solve block $`(C_i \oplus \theta I_{L_i}) x^{(i)} = y^{(i)}`$ by Theorem 3.2, then propagate off-diagonal coupling by XORing $`x^{(i)}_{L_i - 1}`$ into $`y_k`$ for each set bit $`k \lt \mathrm{start}_i`$ in `dep_mask_i`.
-4. **Recover $`D_{\mathrm{free}}`$:** Map $`z_{\mathrm{core}} = W x`$ via one `8x8` bit-panel pass, then replay the $`\nu`$ singular-$`B'`$ back-substitution steps in reverse order (XORing `rec_upper_A` rows and at most one `xtime` over `rec_upper_B` rows per step).
-
-### Corollary 3.3 (Exact Chain Statistics & Per-Strip Arithmetic Cost)
-
-- **Chain count distribution:** Deterministically $`0 \le c \le m_c \le f \le h \le 48`$ (worst case $`c = m_c`$ when $`T = 0`$). For a uniform random binary transition matrix $`T \in \mathbb{F}_2^{m_c \times m_c}`$ ($`m_c \in \{32, 48\}`$), the cyclic chain count satisfies exact mean **$`\mathbb{E}[c] = 2 - 2^{1 - m_c} \approx 2.0000`$** and **$`\mathbb{P}[c \le 3] = 96.13\%`$**.
-- **Algebraic vs. per-ISA multiply cost:** Each 64-byte strip performs **$`c`$ vector-scalar products** (`8c` lane products over $`\mathbb{F}_{2^{64}}`$). Hardware realization varies by ISA ([Ch. 4, Sec. 4.5](04-unpadded-tail-and-parallel.md)): `AVX-512+GFNI` executes `2` wide `VPCLMULQDQ` instructions for chain `0` and `0`-`VPCLMUL` `VGF2P8AFFINEQB` linear maps for secondary chains (`4` cached, remainder built in registers); `AVX-512`, `AVX2+GFNI`, `AVX2`, and `SSSE3` execute `8` 128-bit `PCLMULQDQ` instructions per strip multiply; runtime-gated `ARMv8+Crypto` `NEON_PMULL` executes `8` 64-bit `PMULL.1Q` (`vmull_p64`) carry-less multiplies with lazy `0x1B` reduction; baseline `ARMv8.0-A` `NEON` executes `57` byte-sliced Karatsuba `VMULL.P8` instructions per strip multiply.
-- **Logical `xtime` shift counts:** Compiled core + deflation replay uses $`2(m_c - c) + b \le 2(h - 1) \le 94`$ logical 1-bit shifts (`b <= nu` steps with `rec_upper_B != 0`; `AVX-512+GFNI` further pairs consecutive shifts into $`\theta^2`$ steps). Including the $`h`$ heavy-RHS shifts and up to $`h`$ residual-verification shifts (Section 3.6), a full strip pass performs at most $`190`$ logical `xtime`s at $`h = 48`$ (plus a read-only prevalidation pass when overdetermined). The Krylov working state is compact (`48 x 64 B = 3 KiB` per strip).
-
----
-
-## 3.6 Full $`h`$-Row Residual Verification
-
-Two distinct consistency checks govern overdetermined or rank-reduced systems:
-
-1. **Binary residual check ($`q_{\mathrm{chk}} \gt 0`$):** Whenever $`q_{\mathrm{chk}} = q - r \gt 0`$ redundant binary equations remain after M4RI RREF (for example, duplicate-support packets even when $`f = h`$), Stage 2 read-only prevalidation ([Ch. 4, Sec. 4.3](04-unpadded-tail-and-parallel.md)) verifies $`Q_{\mathrm{bot}} Y_{\mathrm{res}} = 0`$ across every strip and tail lane independently of the heavy pencil.
-2. **Heavy $`h`$-row pencil residual check ($`f \lt h`$ or $`m_c + \nu \lt h`$):** When $`f = h`$ and $`m_c + \nu = h`$, the square $`h \times h`$ pencil $`A_h \oplus \theta B_h`$ is a proven nonsingular linear bijection over $`\mathbb{F}_{2^{64}}`$, so heavy `orig_A`/`orig_B` panels and heavy residual verification are skipped unconditionally (`2 * 36` active LUT cells instead of `4 * 36`). Otherwise ($`f \lt h`$ or $`m_c + \nu \lt h`$), solving the square $`m_c \times m_c`$ core yields the unique candidate $`D_{\mathrm{free}}`$, which is checked against all $`h`$ original heavy rows:
+Multiply the second equation by $`\theta`$ and XOR it into the first. The $`x_0`$ terms cancel. We get
 
 ```math
-\Delta_r = \mathrm{rhs}_r \;\oplus\; \bigoplus_{j : A_f[r, j] = 1} D_{\mathrm{free}}[j] \;\oplus\; \theta \Bigl(\bigoplus_{j : B_f[r, j] = 1} D_{\mathrm{free}}[j]\Bigr) \qquad (0 \le r \lt h).
+(\theta^2\oplus\theta\oplus1)x_1=4\oplus\theta\cdot 5.
 ```
 
-If any strip or tail lane exhibits $`\Delta_r \neq 0`$, the read-only prevalidation pass ([Ch. 4](04-unpadded-tail-and-parallel.md)) aborts atomically and returns **`WirehairV3_CorruptPayload`** before mutating any output memory. This result remains latched until decoder reinitialization. Note that this is strictly an **algebraic consistency check** on overdetermined equations — consistent corruptions (including square full-rank systems with $`M_{\mathrm{rx}} = K`$ or the all-systematic shortcut) pass algebraically and require a transport CRC for accidental-error detection or an AEAD/MAC for cryptographic integrity.
+The left coefficient is `0x07` and the right side is `0x04 ⊕ 0x0A = 0x0E`. So $`x_1=2`$ and $`x_0=5\oplus4\oplus2=3`$. Check the first equation with `6 ⊕ 2 = 4`.
 
----
+The important part is that **the divisor depends only on the equations**. Compute its inverse once, then reuse it at every position in a packet. A chain of 48 equations can use the same trick.
 
-## Primary References for Chapter 3
+## Why does a matrix contain just one weight?
 
-- <a id="ref-wiedemann1986"></a>D. H. Wiedemann, "Solving Sparse Linear Equations over Finite Fields," *IEEE Transactions on Information Theory*, 32(1):54–62, Jan. 1986.
-- <a id="ref-coppersmith1994"></a>D. Coppersmith, "Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm," *Mathematics of Computation*, 62(205):333–350, Jan. 1994.
-- <a id="ref-montgomery1987"></a>P. L. Montgomery, "Speeding the Pollard and Elliptic Curve Methods of Factorization," *Mathematics of Computation*, 48(177):243–264, Jan. 1987.
-- <a id="ref-gantmacher1959"></a>F. R. Gantmacher, *The Theory of Matrices*, Vol. 2, Ch. XII ("Singular Pencils of Matrices"), Chelsea Publishing, 1959.
-- <a id="ref-lidlniederreiter"></a>R. Lidl and H. Niederreiter, *Finite Fields*, 2nd ed., Cambridge University Press, 1997.
+[Binary elimination](02-peeling-m4ri-and-panels.md) leaves $`f`$ free variables. XOR and binary changes of coordinates keep the heavy coefficients in their original set $`\{0,1,\theta,1\oplus\theta\}`$. The solver therefore receives a **matrix pencil**, a matrix depending linearly on one parameter.
+
+```math
+P(X)=A_f\oplus X B_f,\qquad
+P(\theta)D_{\rm free}=b,\qquad
+A_f,B_f\in\mathbb F_2^{h\times f},\quad 0\le f\le h\le48.
+```
+
+The opening example has $`B_f=I_2`$ and $`A_f`$ with rows $`(0,1)`$ and $`(1,1)`$. The general solver first handles any dependence in the columns of $`B_f`$. It then changes basis to get one or more chains like the example.
+
+### What is a field word?
+
+An ordinary eight-byte word encodes a polynomial, least significant byte first. Bit $`i`$ is the coefficient of $`X^i`$. Work in the field $`\mathbb F_2[X]/(g_{64})`$, with $`\theta`$ the residue class of $`X`$ and
+
+```math
+g_{64}(X)=X^{64}+X^4+X^3+X+1.
+```
+
+Adding is XOR. Multiplying by $`\theta`$ shifts left and replaces any departing top bit by `0x1B`. In unsigned 64-bit arithmetic the implementation of this operation, often called `xtime`, is
+
+```math
+\theta u=(u\ll1)\oplus
+ \bigl(-(u\gg63)\mathbin{\&}\texttt{0x1B}\bigr).
+```
+
+For example, doubling `0x8000000000000000` gives `0x1B`. The only field property we need for the rank argument is that the defining polynomial is irreducible and has degree greater than $`h`$. [Chapter 4](04-unpadded-tail-and-parallel.md) checks the other word sizes.
+
+## What if the weight matrix is singular?
+
+If $`B_f`$ has a zero column, the corresponding variable has only binary coefficients. We can pivot on a 1 in that column. A dependency among several columns lets us manufacture the same situation.
+
+Let $`A,B`$ denote the current active matrices. Find a nonzero binary vector $`v`$ with $`Bv=0`$. Compute $`a=Av`$.
+
+| Result | Consequence |
+| --- | --- |
+| $`a=0`$ | A nonzero vector is killed by both halves. The active system lacks column rank for every choice of $`\theta`$. |
+| $`a\ne0`$ | The combination of columns selected by $`v`$ has only binary coefficients. Use it as a pivot and remove one row and one column. |
+
+The second operation is called **deflation**. Each step removes one unknown exactly. [`compile_pencil_schedule`](../../codec/v3/wh3_pencil_solver.cpp) repeats it until no columns remain or the remaining $`B`$ has full column rank.
+
+### Why does deflation preserve the solutions?
+
+Choose $`j`$ as the highest set bit of $`v`$ and $`i`$ as the highest set bit of $`a`$. Replace column $`j`$ of the identity by $`v`$ to obtain $`V`$.
+
+Its action adds the $`j`$th component to the other coordinates selected by $`v`$. Since $`v_j=1`$, applying it twice restores the input.
+
+Set $`x=Vz`$. Column $`j`$ of $`BV`$ is zero, and column $`j`$ of $`AV`$ equals $`a`$.
+
+Let $`E`$ add row $`i`$ to the other rows selected by $`a`$. Both $`E`$ and $`V`$ are invertible over the binary field. We have
+
+```math
+ E B V e_j=0,\qquad E A V e_j=e_i.
+```
+
+Only row $`i`$ now mentions $`z_j`$, with coefficient 1. After solving the remaining rows and columns, recover
+
+```math
+ z_j=(Eb)_i\oplus
+ \bigoplus_{k\ne j}\bigl((EAV)_{ik}\oplus\theta(EBV)_{ik}\bigr)z_k.
+```
+
+Undo the column change using $`x=Vz`$. This gives a bijection between solutions of the smaller system and solutions of the original one.
+
+For the failure case $`a=0`$, lift the active null vector through all previous steps with zero right side. The lifted vector stays nonzero, though it may have extension-field entries. A binary null vector of the active matrix need not lift to a binary null vector of the initial matrix.
+
+[`Wh3PencilSchedule`](../../codec/v3/wh3_kernels.hpp) stores the pivot row in `rec_piv_row`, the two transformations in `row_map` and `col_map`, and the remaining pivot coefficients in `upper_A` and `upper_B`. XOR the terms selected by `upper_B` first. One shift then handles all of them.
+
+## Why does a square solve suffice for a tall system?
+
+After $`\nu`$ steps, let $`m_c=f-\nu`$ be the remaining width. If $`m_c=0`$, back-substitution alone gives the candidate. Otherwise $`B_c`$ has full column rank and a binary left inverse $`L_c`$ with $`L_c B_c=I_{m_c}`$.
+
+Multiplying the active equations by that left inverse gives
+
+```math
+ (T\oplus\theta I)z=y,\qquad
+ T=L_c A_c,\qquad y=L_c b_c.
+```
+
+The determinant of $`T\oplus X I`$ is monic of degree $`m_c`$. No nonzero binary polynomial of degree at most 48 can vanish at an element whose minimal polynomial has degree 64. So the square system always has one solution **once this point is reached**.
+
+If the original matrix was tall, the left inverse may discard constraints. This argument proves uniqueness of a **candidate**. It takes a residual check to establish existence.
+
+For example, reducing the two rows $`\theta x=b_0`$ and $`x=b_1`$ to the first row alone would miss any disagreement in the second.
+
+<details><summary>Where does the left inverse come from?</summary>
+
+With a square invertible $`B_f`$ and no deflation, the solver has already reduced its columns while looking for dependencies. Clearing the lower bits of that echelon table produces the inverse directly.
+
+Otherwise `compile_pencil_rect_fallback` reduces the remaining matrix using binary row operations. Applying the same operations to the identity gives $`L_c`$ in the rows corresponding to pivots. The schedule also keeps the indices of the surviving variables in `core_col_map`.
+
+</details>
+
+## How does a binary matrix turn into chains?
+
+Start with a standard basis vector $`w_0`$ and keep applying $`T`$.
+
+```math
+ w_0,\quad w_1=T w_0,\quad w_2=T w_1,\quad \ldots
+```
+
+Keep each vector that adds a dimension. As soon as the next vector is an XOR of those already kept, record that dependency and close the chain. If the basis is incomplete, start another chain with the first standard basis vector outside the span.
+
+Concatenating these **Krylov chains** gives an invertible binary matrix $`W`$. In this basis $`W^{-1}TW`$ is upper block triangular. Within a chain, each column except the last just advances to the next basis vector.
+
+For a three-vector chain, the diagonal block has the companion form
+
+```math
+ C=\begin{pmatrix}
+ 0&0&c_0\\
+ 1&0&c_1\\
+ 0&1&c_2
+ \end{pmatrix}.
+```
+
+The last column may also have entries in *earlier* chains. It has none in later chains because those vectors had yet to be chosen when this chain closed.
+
+This is why the solver visits the chains **last to first**. Each finished chain contributes only its last unknown to earlier right sides.
+
+<details><summary>How does the compiler find dependencies and the inverse basis?</summary>
+
+`sift` reduces a candidate by its highest set bit. For each occupied pivot bit $`j`$, `ech_rv[j]` is an echelon vector and `ech_cm[j]` a mask of the original basis vectors whose XOR equals it.
+
+If the remainder is nonzero, append the **original** vector to $`W`$. Record the remainder at its leading bit along with the accumulated mask XOR the bit for the new basis vector. If the remainder is zero, the accumulated mask describes exactly the closing dependency.
+
+When all dimensions have pivots, clearing their lower bits in increasing pivot order transforms the echelon vectors into the identity. The matching masks become the columns of $`W^{-1}`$. The scheduled input map combines $`W^{-1}L_c`$ so that one binary map takes the transformed right side to chain coordinates.
+
+`Wh3KrylovChain::desc` packs the dependency in bits 0–47, the start in 48–53 and the length in 54–59. Dependency bits before the start describe coupling to earlier chains. Bits within the chain give its own $`c_j`$.
+
+</details>
+
+## How can one multiplication solve an entire chain?
+
+Take a chain of length $`L`$ after applying the contributions from all later chains. Call the local unknowns $`x_j`$ and right sides $`y_j`$. Let
+
+```math
+ p(X)=X^L\oplus\bigoplus_{j=0}^{L-1} c_j X^j.
+```
+
+This is the determinant of $`C\oplus X I`$. The equations are
+
+```math
+\begin{aligned}
+ \theta x_0\oplus c_0 x_{L-1}&=y_0,\\
+ x_{j-1}\oplus\theta x_j\oplus c_jx_{L-1}&=y_j
+ \qquad (1\le j\lt L).
+\end{aligned}
+```
+
+Multiply row $`j`$ by $`\theta^j`$ and XOR the rows together. Each interior term $`\theta^{j+1}x_j`$ occurs twice and cancels. That gives the same cancellation as in the two-row example.
+
+```math
+ p(\theta)x_{L-1}=\bigoplus_{j=0}^{L-1}\theta^j y_j.
+```
+
+| Operation | Calculation |
+| --- | --- |
+| Fold | Start at $`t=y_{L-1}`$. For $`j=L-2,\ldots,0`$, set $`t=y_j\oplus\theta t`$. |
+| Scale | $`x_{L-1}=t\,p(\theta)^{-1}`$ |
+| Work backward | For $`j=L-2,\ldots,0`$, set $`x_j=y_{j+1}\oplus\theta x_{j+1}\oplus c_{j+1}x_{L-1}`$. |
+
+The fold uses Horner's rule, leaving scaling as the only general field product per lane in the chain. Both loops are empty for $`L=1`$. Since $`1\le L\le m_c\le h\lt64`$, the monic $`p`$ cannot vanish at $`\theta`$.
+
+After all chains, apply $`W`$, scatter the surviving variables back to their positions and undo deflation in reverse. [`scalar_execute_pencil_64`](../../codec/v3/kernels/wh3_kernels_scalar.cpp) is a direct implementation of this calculation.
+
+<details><summary>How many inversions does setup need?</summary>
+
+For a 64-bit word, $`p(\theta)`$ is the bit for $`X^L`$ plus the chain's coefficient mask. There is no reduction because $`L\lt64`$. A singleton gives `0x02` or `0x03`, whose inverses are constants `0x800000000000000D` and `0xFFFFFFFFFFFFFFF6`.
+
+For $`n`$ other values, the compiler builds prefix products, inverts their total with `gf64_inv_egcd_scalar` and walks backward. For two values $`a,b`$ and $`t=(ab)^{-1}`$, the inverses are $`bt`$ and $`at`$.
+
+The same idea gives all $`n`$ inverses with one polynomial inversion and $`3(n-1)`$ field products when $`n\gt0`$. When $`n=0`$ no inversion is needed.
+
+The resulting `p_theta_inv` values belong to the 64-bit field. The [tail calculation](04-unpadded-tail-and-parallel.md) uses the same polynomials and computes inverses in its own field.
+
+</details>
+
+### How much work does this save?
+
+A dense 48 × 48 inverse applied directly would take 2,304 field products per lane. For $`c`$ chains, the recurrence uses $`c`$ general constant products and $`2(m_c-c)`$ shifts. Back-substitution adds one shift for each deflated pivot with a nonzero `upper_B` mask.
+
+Thus `total_shifts` is $`2(m_c-c)+b`$ with $`b\le\nu`$, at most 94. This count excludes forming the weighted right side, checking residuals, binary projections and sparse XORs. Eight ordinary lanes share a 64-byte strip, so $`c`$ counts **vector by scalar products**, independent of the [instructions chosen](../../simd_details.md).
+
+### Why do people quote about two chains?
+
+The deterministic bound is $`0\le c\le m_c\le48`$. The zero matrix gives one singleton per dimension.
+
+The following calculation instead assumes **a uniformly random binary transition matrix** of dimension $`d`$. The codec's distribution of $`T`$ is not assumed uniform.
+
+In the quotient by completed chains, the next unexamined independent vector has a uniform image. After $`j`$ independent vectors of the current chain, that image lands in their span with probability $`2^{j-d}`$. A first chain of length $`i`$ therefore has probability
+
+```math
+ a_{d,i}=2^{i-d}\prod_{j=1}^{i-1}(1-2^{j-d}).
+```
+
+The closed span is invariant. Images of independent input directions outside it remain unexamined, so the induced map on the remaining quotient is uniform.
+
+Write $`F_d(t)=\mathbb E[t^c]`$ and $`F_0(t)=1`$. Conditioning on the first length gives $`F_d(t)=t\sum_{i=1}^d a_{d,i}F_{d-i}(t)`$.
+
+Split off length one at dimension $`d+1`$. The other probabilities are $`a_{d+1,i+1}=(1-2^{-d})a_{d,i}`$. Hence
+
+```math
+ F_{d+1}(t)=(1+(t-1)2^{-d})F_d(t),\qquad
+ F_d(t)=t\prod_{j=1}^{d-1}(1+(t-1)2^{-j})\quad(d\ge1).
+```
+
+Differentiating at 1 gives $`\mathbb E[c]=2-2^{1-d}`$. Summing coefficients through degree three gives about 96.13% for both $`d=32`$ and $`d=48`$.
+
+Deflation can change the actual dimension. Neither figure bounds the chain count of a particular packet set.
+
+## What if the packets disagree?
+
+For $`f=h`$, a successfully compiled square pencil is bijective. Every right side has a solution, so a heavy residual would reveal nothing. For $`f\lt h`$, test the candidate against **all original heavy rows**.
+
+```math
+ \Delta=b\oplus A_fD_{\rm free}\oplus\theta(B_fD_{\rm free}).
+```
+
+For $`f=0`$, this simply tests whether $`b=0`$. The binary check $`Q_{\rm bot}Y_{\rm res}=0`$ remains independent of the heavy check, including when $`f=h`$.
+
+A nonzero residual during read-only validation gives `WirehairV3_CorruptPayload`. Satisfying the equations cannot establish that the sender intended those bytes. [Chapter 4](04-unpadded-tail-and-parallel.md) covers the all-original shortcut and the timing of writes.
+
+### Further reading
+
+- F. Gantmacher, *The Theory of Matrices*, vol. 2, chapter XII (1959), on matrix pencils. R. Lidl and H. Niederreiter, *Finite Fields*, second edition (1997), on polynomial representations.
+- D. Wiedemann, *Solving Sparse Linear Equations over Finite Fields* (1986), and D. Coppersmith, *Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm* (1994), for related Krylov methods. Wirehair explicitly constructs its small basis.
+- P. Montgomery (1987) introduced the batch inversion technique used in setup. The [Lean project](../../proofs/wirehair_v3_bounds/README.md) identifies the algebraic statements checked mechanically.
+
+[Next · Why do seven bytes suffice?](04-unpadded-tail-and-parallel.md)

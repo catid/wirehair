@@ -1,17 +1,34 @@
-# Wirehair V3 Fuzz Targets (`WIREHAIR_3.0`)
+# What do Wirehair’s codec regression tests cover?
 
-`wirehair_v3_stateful_fuzz` (`V3StatefulFuzz.cpp`) and `wirehair_v3_boundary_fuzz` (`V3BoundaryFuzz.cpp`), seeded from `test/vectors/wirehair_v3_reference_vectors.json` and `codec/fuzz/corpus/v3_stateful/`, exercise all `26/26` `WIREHAIR_3.0` C99 ABI exports and the `<wirehair/wirehair.hpp>` C++20 RAII wrapper across all active host ISAs:
+Two executables check the [C API](../../include/wirehair/wirehair_v3.h) and its [C++ wrapper](../../include/wirehair/wirehair.hpp). One follows a message through the codec. The other checks the limits of individual calls.
 
-- Untrusted 32-byte wire descriptors (`wirehair_v3_descriptor_validate` / `serialize` / `init`),
-- Reusable `WirehairV3EncoderPlan` and Direct-Form `W` (`wirehair_v3_plan_requirements` / `plan_init` / `encoder_requirements_with_plan` / `encoder_init_with_plan`),
-- Encoder snapshots with source poisoning after initialization,
-- Large (`> 1,024`) strided `emit_range` and `emit_repairs` bursts, and
-- Zero-copy `reserve_slot` / `abort_slot` / `commit_slot` / `message_view` / `push_packet` / `try_decode` / `recover` / `recover_block` sequences.
+| CMake target | What it checks |
+| --- | --- |
+| [`wirehair_v3_stateful_fuzz`](V3StatefulFuzz.cpp) | Descriptor round trips, plan reuse, repair batches, duplicate handling, reservations, decoder progress and the recovered message |
+| [`wirehair_v3_boundary_fuzz`](V3BoundaryFuzz.cpp) | Sizes, option combinations, alignment, overlapping buffers, packet ID limits and reuse of an arena |
 
-Ordinary and ASan/UBSan CTest runs execute every fixed corpus entry followed by `2,000` deterministic mutations (`wirehair_v3_stateful_fuzz --mutations 2000 --seed 0x574856334b303031`). Clang coverage-guided builds use `-DWIREHAIR_ENABLE_LIBFUZZER=ON`:
+For example, a wrong-length commit consumes its reservation. A later valid packet needs a fresh reservation. The [integration guide](../../docs/USAGE.md#how-do-i-receive-directly-into-the-decoder) describes the application contract behind these checks.
 
-```bash
-cmake -S . -B build -DBUILD_TESTS=ON
-cmake --build build --target wirehair_v3_stateful_fuzz
-./build/wirehair_v3_stateful_fuzz --mutations 2000 --seed 0x574856334b303031
+## How do I run the registered tests?
+
+From the repository root, use a native build with `BUILD_TESTS=ON`.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+cmake --build build --config Release --parallel \
+  --target wirehair_v3_stateful_fuzz wirehair_v3_boundary_fuzz
+(cd build && ctest -C Release -L fuzz --output-on-failure)
 ```
+
+The [driver](Wh3FuzzDriver.cpp) reads the eight files listed in the [corpus manifest](corpus/v3_stateful/manifest.txt). The [reference vectors](../../test/vectors/wirehair_v3_reference_vectors.json) are a separate record of packet sequences and expected outcomes.
+
+| Registered CTest | Deterministic mutations after the fixed inputs | Seed |
+| --- | ---: | --- |
+| `wirehair_v3_stateful_fuzz_test` | 2,000 | `0x574856334b303031` |
+| `wirehair_v3_boundary_fuzz_test` | 4,000 | `0x57485633424e4431` |
+
+Each registered run has a 55-second driver budget and a 60-second CTest timeout. The [CMake configuration](../../CMakeLists.txt) puts preserved inputs under `Testing/Temporary/wh3-fuzz-artifacts` in the build directory.
+
+## Why might CTest list neither test?
+
+`WIREHAIR_ENABLE_LIBFUZZER=ON` selects Clang's libFuzzer entry point in place of the standalone driver. CMake leaves these two deterministic tests unregistered in that build. See the [CI guide](../../ci/README.md) for the ordinary and sanitizer builds.
