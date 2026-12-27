@@ -185,7 +185,7 @@ This lets workers own disjoint byte ranges once the schedule is fixed. Before ov
 Let $`L_s=\lceil\ell/8\rceil`$. The full intermediate table has $`N`$ cells of 64 bytes per ordinary strip. If a tail exists, it also has $`N`$ elements of 16 bytes each.
 
 ```math
- \operatorname{bytes}(D_{\rm table})=64NL_s+
+ \mathrm{bytes}(D_{\rm table})=64NL_s+
  \begin{cases}
  16N & t\ne0,\\
  0 & t=0.
@@ -197,7 +197,7 @@ This counts the table alone. Unused bytes in the last main cell leave the wire l
 The decoder can instead solve a limited group of strips and reuse that storage. With an external output buffer, the minimum output capacity plus the queried decoder arena, relative to the original message, is
 
 ```math
- \frac{KS+\operatorname{arena\_bytes}}{B_{\rm msg}}.
+ \frac{KS+\mathrm{arena\_bytes}}{B_{\rm msg}}.
 ```
 
 A separate plan, transport buffers and worker stacks add to this figure. [Benchmark ratios](../../BENCHMARKS.md#how-much-do-loss-and-buffer-space-matter) use full-length originals, so their denominator is $`KS`$.

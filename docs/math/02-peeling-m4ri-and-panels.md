@@ -204,7 +204,7 @@ Write $`T=\binom{A}{B}`$ for the two stacked **binary** halves of the heavy matr
 
 ```math
 T[:,c]\gets T[:,c]\oplus T[:,C[k]],
-\qquad c\in\operatorname{supp}(O[k])\setminus\{C[k]\}.
+\qquad c\in\mathrm{supp}(O[k])\setminus\{C[k]\}.
 ```
 
 Every neighbor is inactive or an earlier pivot. Reverse order therefore accumulates every use of a pivot before substituting it. The work is proportional to the number of edges visited, with a fixed pair of masks per column.

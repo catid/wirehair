@@ -31,7 +31,7 @@ D =
  Y \\ 0 \\ 0
 \end{pmatrix},
 \qquad
-Y_i=\bigoplus_{j\in\operatorname{supp}(i)}D_j.
+Y_i=\bigoplus_{j\in\mathrm{supp}(i)}D_j.
 ```
 
 Here $`i`$ labels a packet by ID. The rows of $`G`$ are its support indicators.
@@ -261,7 +261,7 @@ Advance the original counter $`um^2+vm+w`$ by $`\Delta=d_xm^2+d_ym+d_z`$ modulo 
 
 Each coordinate update is reversible by subtraction using the other two coordinates. As $`N\lt m^3`$, **no two columns get the same triple**.
 
-The sum of all rows in each axis of $`J`$ is the all-ones vector. Two row dependencies follow, so $`\operatorname{rank}J\le\min(N,3m-2)`$. Distinct triples ensure neither equality here nor independence after tag projection.
+The sum of all rows in each axis of $`J`$ is the all-ones vector. Two row dependencies follow, so $`\mathrm{rank}\,J\le\min(N,3m-2)`$. Distinct triples ensure neither equality here nor independence after tag projection.
 
 ## How often will the first K packets suffice?
 
