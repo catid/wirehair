@@ -65,14 +65,16 @@ func RecoverPair(message []byte) ([]byte, error) {
 
 On a real link, send the 32 bytes from `wire, err := desc.Serialize()` after checking `err`. Pass the received slice to `wh.ValidateDescriptor`. If you have a `[32]byte` array named `wire`, use `wh.ValidateDescriptor(wire[:])`.
 
-Check frame integrity and pass the exact received length. `PushPacket` returns `false, nil` while waiting for more data. For arbitrary losses, continue with fresh repair IDs beginning at `desc.BlockCount()`.
+Check frame integrity and pass the exact received length. `PushPacket` returns `false, nil` while waiting for more data. Start repairs at `K = desc.BlockCount()` and advance to the next unused ID. If repairs 4 and 5 have already gone out and you need another, send 6. Reusing an ID gives the receiver the same equation.
+
+The decoder has **`K + 16` slots** by default, including reservations. On `wh.ErrPoolFull`, commit or abort outstanding slots and call `dec.TryDecode()`. If it still needs data and the pool is full, create a new decoder with a larger allowance, such as `wh.DecoderOptions{MaxExtraRepairs: 32}`, and replay the verified packets. The maximum allowance is 1,024.
 
 ## Which buffers can I reuse?
 
 | Operation | Ownership |
 | --- | --- |
 | `EmitPacketInto` or `EmitRepairInto` | Supply a destination and send only `dst[:n]`. The final original may be short. |
-| `EmitRange` or `EmitRepairs` | Supply space for `count × stride` bytes. Zero stride packs repairs together. |
+| `EmitRange` or `EmitRepairs` | With `stride == 0`, allocate `int(count) * int(desc.BlockBytes())` bytes for packed repairs. Otherwise require `stride >= int(desc.BlockBytes())` and allocate `int(count) * stride` bytes. For `EmitRepairs`, use `len(ids)` as the count. |
 | `ReserveSlot` | Fill `Payload()`, then call `Commit(id, n)` or `Abort()` exactly once. Finish all writes first. Call `TryDecode()` after staging a batch. |
 | `MessageView` | Treat the slice as read-only. It keeps its Go storage alive across `Close` and garbage collection. |
 | `Recover` or `RecoverInto` | Get an independent copy or reuse your own output slice. |

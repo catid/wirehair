@@ -20,11 +20,13 @@ The receiver solves easy equations first. When that stalls, 32 or 48 weighted ch
 
 Split one message into `K` source packets. A receiver that gets all `K` originals is done. Otherwise, it can finish as soon as the repairs supply enough independent equations.
 
-**A receiver can stop on `WirehairV3_Success`** from `push_packet` or `try_decode`. If the solve returns `WirehairV3_NeedMore`, try a repair with a fresh ID. For a broadcast without feedback, the sender chooses a repair budget.
+**A receiver can stop on `WirehairV3_Success`** from `push_packet` or `try_decode`. Start repairs at ID `K`. On `WirehairV3_NeedMore`, send the next unused repair ID. With four originals, if you've sent 4 and 5, send **6** next. Repeating an ID adds no equation. For a broadcast without feedback, the sender chooses a repair budget.
 
-With the default profile and seed 0, repair `K` covers any one missing original. Repairs `K` and `K + 1` cover any two. In each case the receiver has all the other originals.
+The decoder has **`K + 16` packet slots** by default, including reservations. On `WirehairV3_PoolFull`, commit or abort outstanding reservations and call `try_decode`. If the pool is still full and the solve needs more packets, [initialize a larger decoder](docs/USAGE.md#how-much-storage-is-available) and replay the verified packets.
 
-The [full coverage table](docs/math/01-fountain-model-and-precode.md#which-losses-does-seed-zero-cover) gives stronger results for some sizes. Arbitrary sets of `K` packet IDs can still fall short.
+The [seed table](docs/math/01-fountain-model-and-precode.md#which-losses-does-seed-zero-cover) records the certification for the default `WHV3K002` profile with **seed 0**. If you keep all other originals, repair `K` covers any one loss and consecutive repairs `K` and `K + 1` cover any two. Some sizes have stronger coverage. Arbitrary sets of `K` IDs can still fall short.
+
+The [Lean proofs](proofs/wirehair_v3_bounds/README.md) establish algebraic properties of the solver and fields. The [regression tests](test/Wh3Test.cpp) exercise packet patterns in the implementation. Neither establishes the seed table's coverage.
 
 | Parameter | Limits |
 | --- | --- |
@@ -136,4 +138,4 @@ The [C99 API](include/wirehair/wirehair_v3.h) works in caller-provided memory. T
 
 For related work see the [paper on fountain codes and distributed storage](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)).
 
-[BSD 3-Clause License](LICENSE) · [Patent grant and non-assertion pledge](PATENTS.md)
+[BSD-3-Clause codec license](LICENSE) · [Apache-2.0 proof license](proofs/wirehair_v3_bounds/LICENSE) · [Patent grant and non-assertion pledge](PATENTS.md)

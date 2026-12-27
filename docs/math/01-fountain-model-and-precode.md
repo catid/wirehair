@@ -50,7 +50,7 @@ The implementation also bounds the number of deferred columns during peeling. Ex
 
 ## Which losses does seed zero cover?
 
-Use `WIREHAIR_V3_PROFILE_DEFAULT` with **seed 0**. Lose any $`L`$ originals, keep the other $`K-L`$, and receive repairs **`K` through `K + L − 1`**. The [table in the source](../../codec/v3/wh3k002_seed_table.hpp) records the following coverage at exactly $`K`$ received packets.
+Use `WIREHAIR_V3_PROFILE_DEFAULT` (`WHV3K002`) with **seed 0**. Lose any $`L`$ originals, keep the other $`K-L`$, and receive consecutive repairs **`K` through `K + L − 1`**. The [per-K seed table](../../codec/v3/wh3k002_seed_table.hpp) records exhaustive certification for all 262,143 supported block counts, with the loss limits below and exactly $`K`$ received packets.
 
 | K | Every loss count through | K | Every loss count through |
 | ---: | ---: | ---: | ---: |
@@ -62,6 +62,8 @@ Use `WIREHAIR_V3_PROFILE_DEFAULT` with **seed 0**. Lose any $`L`$ originals, kee
 | 129–256 | 4 | | |
 
 This is a **prefix** condition on IDs. Reordering the rows preserves rank. Skipping a repair ID can change the rank, even if the number of repairs is unchanged.
+
+The certification is specific to this profile, seed and repair prefix. The [Lean proofs](../../proofs/wirehair_v3_bounds/README.md) establish algebraic results about rank, elimination and the fields given a system of equations. They do not verify the seed table or the packet sampler. The [C++ regression tests](../../test/Wh3Test.cpp) exercise selected loss patterns, including the [10,000-trial sweep](#how-often-will-the-first-k-packets-suffice) with varied seeds.
 
 A maximum distance separable (MDS) code would recover from **any** set of $`K`$ distinct IDs. Wirehair makes a narrower guarantee about the repair prefix.
 

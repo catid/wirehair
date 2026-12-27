@@ -19,6 +19,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "purrfec-wirehair-sys"
+version = "3.0.2"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "raptorq"
 version = "2.0.2"
 source = "git+https://github.com/cberner/raptorq.git?rev=3bec7755fe01c9ad232355838d4a9cc56ca8f386#3bec7755fe01c9ad232355838d4a9cc56ca8f386"
@@ -34,13 +41,6 @@ name = "wh3_raptorq_shootout"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "purrfec-wirehair-sys",
  "raptorq",
- "wirehair-sys",
-]
-
-[[package]]
-name = "wirehair-sys"
-version = "3.0.0"
-dependencies = [
- "cc",
 ]

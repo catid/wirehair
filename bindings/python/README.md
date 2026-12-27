@@ -29,7 +29,9 @@ with wh.Encoder(desc, message) as enc, wh.Decoder(received_desc) as dec:
 assert recovered == message
 ```
 
-`push_packet` returns `True` on recovery and `False` while more data is needed. With other loss patterns, continue with fresh repair IDs from `desc.block_count`. Native failures raise `wh.WirehairError` with a `result` and numeric `code`.
+`push_packet` returns `True` on recovery and `False` while more data is needed. Start repairs at `K = desc.block_count` and advance to the next unused ID. If you've sent 4 and 5 and need another repair, send 6. Reusing an ID repeats the same equation.
+
+Native failures raise `wh.WirehairError` with a `result` and numeric `code`. The decoder has **`K + 16` slots** by default, including reservations. If `exc.result == wh.Result.POOL_FULL`, commit or abort outstanding slots and call `dec.try_decode()`. If it still needs packets and the pool is full, create a decoder with a larger `max_extra_repairs` (up to 1,024) and replay the verified packets.
 
 On a real link, carry the message identity, packet ID and exact payload length. Protect the descriptor and packets with your transport's integrity checks. See [framing and recovery limits](https://github.com/catid/wirehair/blob/master/docs/USAGE.md).
 

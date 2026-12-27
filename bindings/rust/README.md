@@ -31,7 +31,11 @@ fn main() -> Result<()> {
 }
 ```
 
-For general losses, keep sending fresh IDs while `push_packet` returns `DecodeStatus::NeedMore`. The last original may be shorter than the rest. Carry the exact payload, packet ID and message identity, and exchange the 32-byte descriptor using `serialize` and `Descriptor::validate`.
+Start repairs at `K = desc.block_count()`. While `push_packet` returns `DecodeStatus::NeedMore`, send the next unused repair ID. If you've sent 4 and 5, the next ID is 6. Repeating an ID adds no equation.
+
+The decoder has **`K + 16` slots** by default, including reservations. On `Error::PoolFull`, finish any reservation by committing or aborting it, then call `dec.try_decode()?`. If it still needs data and the pool is full, create a decoder with a larger allowance, such as `DecoderOptions::default().with_max_extra_repairs(32)`, and replay the verified packets.
+
+The last original may be shorter than the rest. Carry the exact payload, packet ID and message identity, and exchange the 32-byte descriptor using `serialize` and `Descriptor::validate`.
 
 ## Which operations copy data?
 

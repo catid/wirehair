@@ -334,7 +334,13 @@ python3 -B scripts/verify_perf_gates.py --release-mode \
   build/measurements/release.csv
 ```
 
-The [RaptorQ harness](bench/raptorq_shootout/README.md#can-i-run-it-from-this-checkout) is separate. Its Cargo dependency name currently differs from the local package name, which blocks a fresh comparison build.
+The [RaptorQ harness](bench/raptorq_shootout/README.md#can-i-run-it-from-this-checkout) builds separately. In [its manifest](bench/raptorq_shootout/Cargo.toml), the driver needs this alias under `[dependencies]` to import the local package as `wirehair_sys`.
+
+```toml
+wirehair-sys = { package = "purrfec-wirehair-sys", path = "../../bindings/rust/wirehair-sys" }
+```
+
+If [the lockfile](bench/raptorq_shootout/Cargo.lock) still names the package `wirehair-sys`, run `cargo generate-lockfile --manifest-path bench/raptorq_shootout/Cargo.toml` from the repository root. Review the changes and check for `purrfec-wirehair-sys` before running the comparison.
 
 </details>
 

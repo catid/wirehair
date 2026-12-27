@@ -20,11 +20,20 @@ Each codec decodes its own repairs. They share the original message and packet I
 
 ## Can I run it from this checkout?
 
-**Cargo currently stops at dependency resolution.** [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) name `wirehair-sys`. The [local manifest](../../bindings/rust/wirehair-sys/Cargo.toml) names the package `purrfec-wirehair-sys`.
+The [driver](src/main.rs) imports `wirehair_sys`. Its [Cargo.toml](Cargo.toml) uses `wirehair-sys` as an alias for the [local package](../../bindings/rust/wirehair-sys/Cargo.toml). In a checkout with a path-only dependency, replace that line under `[dependencies]` with
 
-The dependency needs that package name under its existing alias and a matching lockfile. The [native Wirehair benchmark](../../BENCHMARKS.md#how-do-i-measure-my-machine) builds independently.
+```toml
+wirehair-sys = { package = "purrfec-wirehair-sys", path = "../../bindings/rust/wirehair-sys" }
+```
 
-Once the dependency is aligned, the Linux wrapper expects Rust with edition 2024 support, C and C++20 compilers, Git, `taskset`, `objdump` and an AVX-512+GFNI machine. From the repository root, choose an available CPU and pass an **absolute output path**. The script changes directories and its default output overwrites the published CSV.
+If [Cargo.lock](Cargo.lock) still lists `wirehair-sys` as the package, refresh it from the repository root. Check that the lockfile now names `purrfec-wirehair-sys` and review the dependency changes before timing.
+
+```sh
+cargo generate-lockfile --manifest-path bench/raptorq_shootout/Cargo.toml
+cargo metadata --locked --format-version 1 --manifest-path bench/raptorq_shootout/Cargo.toml
+```
+
+The [native Wirehair benchmark](../../BENCHMARKS.md#how-do-i-measure-my-machine) builds independently. The Linux comparison wrapper expects Rust with edition 2024 support, C and C++20 compilers, Git, `taskset`, `objdump` and an AVX-512+GFNI machine. From the repository root, choose an available CPU and pass an **absolute output path**. The script changes directories and its default output overwrites the published CSV.
 
 ```sh
 CORE=16 bench/raptorq_shootout/run_shootout.sh /tmp/wirehair-comparison.csv \

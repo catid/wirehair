@@ -216,6 +216,8 @@ All four commits return `NeedMore` for these IDs. The single `try_decode` return
 
 The decoder can stage `K + E` packets, including reservations. `max_extra_repairs = 0` chooses `E = 16`, and explicit values range from 1 through 1,024. The extra count is room **beyond K**, so you can replace hundreds of lost originals even with `E = 16`.
 
+On `PoolFull`, commit verified packets in outstanding reservations, abort unused reservations and call `try_decode`. If you still need another packet and have no free slots, increase `max_extra_repairs`, query the new arena size and initialize a new decoder with the same descriptor. Replay the verified packets with their original IDs.
+
 A repair can occupy a missing original's space. If its original arrives later, the decoder may need to move data. Direct receive and a borrowed output view avoid application copies while allowing these internal moves.
 
 ### Can I give the decoder my output buffer?
@@ -226,13 +228,13 @@ Set `use_external_output = 1` for `decoder_requirements` with pointer and byte c
 
 Keep that buffer writable, separate from the arena and plan, and alive for the whole decoder lifetime.
 
+**A successful solve can still leave `message_view` unavailable.** A pending reservation in a source slot (slot index below `K`) makes `message_view` and in-place recovery into the external output return `WirehairV3_NotReady`. Commit or abort those reservations before borrowing the view. To read the message sooner, call `recover` with a separate, non-overlapping destination. The decoder copies reserved blocks from its backups.
+
 | After a successful decode | Lifetime and size |
 | --- | --- |
 | `message_view` | Borrow exactly `message_bytes` until decoder or output storage is reused or freed |
 | `recover` | Copy the message into independent storage |
 | `recover_block` | Copy one original, using `final_block_bytes` for the last ID |
-
-An open reservation in a source position blocks `message_view` and in-place recovery into external output. A separate destination can still receive a copy using decoder backups. Settling all reservations before reading is the simplest policy.
 
 ## What should I do with each result?
 
@@ -240,10 +242,10 @@ These are `WirehairV3Result` names with the `WirehairV3_` prefix omitted. [`wire
 
 | Result | What to do |
 | --- | --- |
-| `Success` | For push, commit or solve, read the recovered message. For other calls the requested operation succeeded. |
+| `Success` | Push, commit or solve completed decoding. Settle source-slot reservations before borrowing `message_view` or copy with `recover` into separate storage. For other calls the requested operation succeeded. |
 | `NeedMore` | After a commit, try decoding. After a solve, keep staged data and receive another ID. |
 | `NotReady` | Wait for a successful solve or settle reservations blocking a view. |
-| `PoolFull` | Settle outstanding reservations and try decoding. If still full and short of rank, restart with more capacity and replay valid packets. |
+| `PoolFull` | Settle reservations and try decoding. If still full and short of rank, [increase capacity and replay verified packets](#how-much-storage-is-available). |
 | `InvalidSize` | Check descriptor geometry, lengths, stride and counts. A commit with the wrong length consumes its reservation. |
 | `InvalidInput` | Check handles, pointer overlap, packet IDs and option values. |
 | `UnsupportedVersion` or `UnsupportedProfile` | Check the serialized descriptor against the sender's settings. |
@@ -269,7 +271,9 @@ Reuse a `WirehairV3EncoderPlan` for messages with the same **profile, K and seed
 | `encoder_requirements_with_plan` → `encoder_init_with_plan` | `enc.init(desc, message, {}, &plan)` |
 | Set `WirehairV3DecoderOptions.plan` for both sizing and initialization | `dec.init(desc, {}, &plan)` |
 
-Check every result before using the handle. The C plan and its arena must outlive all attached handles. C++ retains the plan's arena automatically.
+Check every result before using the handle. The C plan and its arena must outlive all attached handles.
+
+In C++, `dec.init(desc, {}, &plan)` takes the **owning, initialized `wirehair::Plan`** as its third argument. The wrapper retains a share of its arena. Passing a raw C plan only in `options.plan` returns `WirehairV3_InvalidInput`. If you set that field too, it must match the same owner.
 
 An initialized plan is immutable and shareable within a process. It contains pointers, so keep it at the original address.
 
@@ -345,7 +349,7 @@ target_link_libraries(my_app PRIVATE wirehair::wirehair)
 | Rust, Go, Python | [Rust](../bindings/rust/README.md) · [Go](../bindings/go/README.md) · [Python](../bindings/python/README.md) |
 | Apple | [Swift Package Manager](../Package.swift) product `Wirehair` or [build an XCFramework](../scripts/build_ios_xcframework.sh) with Xcode on macOS |
 | Android | Set `ANDROID_NDK_HOME` and run [`scripts/build_android.sh`](../scripts/build_android.sh). It checks ELF alignment for 16 KiB pages. |
-| Windows | [CI](../.github/workflows/ci.yml) builds x64 with MSVC. Windows ARM64 is unverified. Its [feature probe](../codec/v3/kernels/wh3_kernels_scalar.cpp) refers to `kArmAes`, which the capability enum does not declare. |
+| Windows | [CI](../.github/workflows/ci.yml) tests MSVC on x64. Windows ARM64 remains unverified in CI. [CMake](../codec/v3/CMakeLists.txt) builds baseline NEON for ARM64. The [runtime probe](../codec/v3/kernels/wh3_kernels_scalar.cpp) uses `IsProcessorFeaturePresent` to select compiled PMULL and SHA3 kernels on supported CPUs. |
 | Raspberry Pi | Native CMake build. AArch64 can select NEON. A 32-bit ARM target uses scalar kernels. |
 | WebAssembly | With Clang and a WASI sysroot, run `bash scripts/build_wasm.sh` then `node bindings/wasm/test_node.mjs build_wasm`. |
 

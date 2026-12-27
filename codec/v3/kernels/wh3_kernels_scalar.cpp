@@ -2579,7 +2579,7 @@ uint32_t detect_arm64_caps_uncached() noexcept {
     constexpr DWORD kPfArmV8Crypto = 30u;
     constexpr DWORD kPfArmSha3     = 64u;
     if (IsProcessorFeaturePresent(kPfArmV8Crypto)) {
-        caps |= kArmPmull | kArmAes;
+        caps |= kArmPmull;
         if (IsProcessorFeaturePresent(kPfArmSha3)) caps |= kArmSha3;
     }
 #endif

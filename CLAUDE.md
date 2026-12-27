@@ -16,11 +16,12 @@ This project uses **bd** (beads) for issue tracking. Run `bd prime` for full wor
 ## Quick Reference
 
 ```bash
-bd ready              # Find available work
-bd show <id>          # View issue details
-bd update <id> --claim  # Claim work atomically
-bd close <id>         # Complete work
-bd dolt push          # Push beads data to remote
+bd ready                      # Find available work
+# Set issue_id to the chosen ID before running the following commands.
+bd show "$issue_id"           # View issue details
+bd update "$issue_id" --claim # Claim work atomically
+bd close "$issue_id"          # Complete work
+bd dolt push                  # Push beads data to remote
 ```
 
 ## Non-Interactive Shell Commands
@@ -129,6 +130,8 @@ of its authoritative arXiv page.
 ## Documentation, Benchmarks & GitHub MathJax Rules
 
 ### When to Update Docs
+The codec uses the [BSD-3-Clause license](LICENSE). The Lean proof project uses the [Apache-2.0 license](proofs/wirehair_v3_bounds/LICENSE).
+
 Update `README.md`, benchmark tables/charts (`docs/charts/*.png`), `math.md`, `math_details.md`, and `docs/math/*.md` **together** before landing any milestone or algorithm/wire-profile wave:
 - **Benchmark refreshes:** Re-run quiet pinned benchmarks, regenerate all charts, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` / `BENCHMARKS.md` verbatim from verified CSVs.
 - **Algorithm / proof changes:** Keep `math.md` short (~5-minute human read, `< 18 KiB`) and split full derivations into chapters under `docs/math/` (`< 22 KiB` per chapter, indexed from `math_details.md`) so GitHub's browser MathJax never hits large-page timeouts.
@@ -161,9 +164,10 @@ python3 -B scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_de
 - **Primary Floors:** `1T` & `MT` encode/decode `>=` frozen historical `1T` `AVX-512+GFNI` incumbent floors across all `K <= 60,000` (`L10/L50/L99`) and `>= 0.85x..0.90x` `Serval BLOCK_PC` reference floors (`verify_perf_gates.py`); exact `26` `WIREHAIR_3.0` ABI exports; `hot_alloc == 0`; `1T` zero-copy RAM `<= 1.09x` (`<= 1.10x` @ `262K`); worker stacks `<= 12,288 B`.
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
-1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.
+1. **Machine-Checked Spec Anchor.** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents). Run `python3 -B scripts/verify_perf_gates.py --check-source .` from the repository root (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.
 2. **Fail-Closed Pre-Push Gates (`exit != 0` Blocks Push) + Post-Push SHA Check:**
-   - **Performance Gate (`scripts/verify_perf_gates.py`):** Must exit `0` on idle pinned-core CSVs across the **full** `(K, payload, loss/erasure, 1T & MT, cold & warm)` matrix before any `main`/`master` push (if missing for a touched engine, add it first — never skip). Requires `>= 1.00x` `max(incumbents)` on new-engine primary cells, `<= 5%` noise band strictly vs the pinned `main`/`master` CSV (never cumulative commit-to-commit drift), and no tail/loss cliff (`L99 >= 0.70x L10`).
+   - **Performance Gate (`scripts/verify_perf_gates.py`).** Require exit `0` on idle pinned-core CSVs across the **full** `(K, payload, loss/erasure, 1T & MT, cold & warm)` matrix before any `main`/`master` push. Add missing coverage for a touched engine first. Require `>= 1.00x` `max(incumbents)` on new-engine primary cells and a `<= 5%` noise band strictly against the pinned `main`/`master` CSV, with no cumulative commit-to-commit drift.
+   - **Loss-rate checks.** Compare L99 with the matching L10 throughput. For `K >= 1024`, both `try_dec` and `full_dec` must retain at least 70%. For `K < 1024`, the check covers only `try_dec` and requires 70% for `S < 64 KiB` or **55%** for `S >= 64 KiB`. The `AVX512_GFNI` single-thread cell at `K = 4096` and `S = 1408` bytes also requires `warm_enc` to retain 75%.
    - **Math & Live GitHub HTML Gate:** Require `verify_github_math.py` `exit 0` (`local_errs=0, gfm_errs=0, mathjax_tex_errs=0`) **before** push, then fetch `https://github.com/catid/wirehair/blob/<pushed-sha>/README.md` (and touched math pages) immediately post-push to confirm `0` `<pre lang="math">` blocks and `0` unrendered math tokens (hotfix/revert immediately if non-zero).
 3. **No Zero-Payload Pivots or Extreme-Scale Bleed:** Never replace a working engine or freeze a wire format from `0`-payload symbolic simulations. Win a real-payload shootout at core operating points first, and never let extreme-scale regimes (e.g., `K > 60K` / `1M+`) degrade core-regime algorithms, strip widths (`>= 64 B` on AVX-512), or support caches (`100%` `L99` cached).
 4. **Separation of Powers & Self-Activating Pillar 0 Review:**
@@ -179,10 +183,11 @@ This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full 
 ### Quick Reference
 
 ```bash
-bd ready              # Find available work
-bd show <id>          # View issue details
-bd update <id> --claim  # Claim work
-bd close <id>         # Complete work
+bd ready                      # Find available work
+# Set issue_id to the chosen ID before running the following commands.
+bd show "$issue_id"           # View issue details
+bd update "$issue_id" --claim # Claim work
+bd close "$issue_id"          # Complete work
 ```
 
 ### Rules
