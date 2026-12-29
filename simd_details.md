@@ -1,5 +1,24 @@
 # How does Wirehair apply one equation to a whole packet?
 
+[SIMD architecture](#simd-architecture-and-kernel-design) · [Worked trace](#worked-trace-five-intermediate-blocks-across-22-strips) · [Layout](#where-do-the-bytes-live) · [Bit panels](#how-can-a-byte-hold-eight-equations) · [Field arithmetic](#where-does-field-multiplication-enter) · [Cache](#what-stays-in-cache) · [Threads](#who-runs-the-workers) · [Dispatch](#which-kernel-runs)
+
+## SIMD architecture and kernel design
+
+Wirehair V3 decouples `O(N)` graph/matrix compilation from payload execution, then applies the compiled straight-line schedule across **`64 B` strip-major payload tiles** (`8 × 64-bit` `GF(2⁶⁴)` words per strip, plus one optional `16 B` `Wh3U128` slot per block for unpadded `7 B` or `9..14 B` tail words) across 10 per-TU-isolated backends (`AVX512_GFNI`, `AVX512`, `AVX2_GFNI`, `AVX2`, `SSSE3`, `NEON_SHA3`, `NEON_PMULL`, `NEON`, `WASM_SIMD128`, `Scalar`) with zero hot-path heap allocations and zero vector-register stack spills ([wh3_kernels.hpp](codec/v3/wh3_kernels.hpp), [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp)):
+
+| Kernel Subsystem | Vector Mechanism Across ISAs | Memory & Cache-Hierarchy Optimization | Source Anchor |
+| --- | --- | --- | --- |
+| **Strip-major `64 B` intermediate table & multi-strip emitter** | Stores `D` as `d_table_64[strip][C[j]]` (`64 B` contiguous per logical block in pivot order `C[j]`). Batch emission fuses `2–4` adjacent strips (`128–256 B`) per support lookup using `VPTERNLOGD` (`AVX-512`) or `EOR3` (`NEON_SHA3`) 3-input XOR trees | Keeps `D = 64 × N` strip rows resident in L2/L3 across `512–2,048`-packet tiles; `emit_wave_shared_l3_worker` synchronizes multi-threaded pools on shared `4`-strip (`≤ 18.5 MiB`) L3 waves; uses aligned non-temporal streaming stores when output `≥ 4 MiB` | [wh3_multi_stripes.hpp](codec/v3/kernels/wh3_multi_stripes.hpp), [wh3_emit_prefetch.hpp](codec/v3/kernels/wh3_emit_prefetch.hpp), [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp) |
+| **Bit-transposed `8 × 8` `GF(2)` payload panels** | Partitions dense M4RI/Schur binary matrices into `8 × 8` bit panels. Bit-transposes `8` input rows × `64 B` into `512` packed bytes (`1` bit from each row per byte), applies the `8 × 8` linear map in `1` `VGF2P8AFFINEQB(..., 0)` (`64 B/inst` on `AVX512_GFNI`, `32 B/inst` on `AVX2_GFNI`) or `2` 16-entry nibble shuffles (`VPSHUFB` / `TBL` / `i8x16.swizzle`), and accumulates remained panels in transposed domain before untransposing once | Eliminates irregular per-row sparse pointer chasing during binary Schur elimination and back-substitution | [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp), [wh3_kernels_avx512_gfni.cpp](codec/v3/kernels/wh3_kernels_avx512_gfni.cpp) |
+| **Vectorized `GF(2⁶⁴)` (`0x1B`) Krylov Horner & carry-less reduction** | `θ`-step (`acc = y ⊕ θ·acc`) shifts `8` `uint64_t` lanes left by `1` and conditionally XORs `0x1B` via sign-bit masks. Terminal chain inverse `× p(θ)⁻¹` uses `2` `512b` `VPCLMULQDQ` (`even`/`odd` `64×64→128b` products) folded via `X⁶⁴ = (1+X)(1+X³)` (`q = H ⊕ (H≪1)`, `L ⊕ q ⊕ (q≪3)` + `4`-bit top-nibble shuffle correction) on chain `0` and cached `64 × 64` `GFNI` bit-matrix maps on chains `≥ 1` (`PMULL`/`PMULL2` on ARMv8 Crypto; `vmull_p8` byte-sliced Karatsuba on baseline ARMv8.0-A NEON; nibble-swizzle `32b` Karatsuba on WASM128) | Fuses peeled-pivot accumulation directly into `3` heavy-check CRT buckets and fuses `a ⊕ θ·b` into panel transpose without intermediate RAM round-trips | [wh3_kernels_avx512_gfni.cpp](codec/v3/kernels/wh3_kernels_avx512_gfni.cpp), [wh3_kernels_neon.cpp](codec/v3/kernels/wh3_kernels_neon.cpp), [wh3_kernels_wasm_simd128.cpp](codec/v3/kernels/wh3_kernels_wasm_simd128.cpp) |
+| **In-place backward-unpeel & L3 multi-strip slab scheduling** | `strip_resident = 1` encoder solves `2–8` strips per worker in L3 without allocating the full `N × S` table. On large messages (`K ≥ 4,096`, `S > 2,048`, `K·S ≥ 8 MiB`), decoder `compute_l3_slab_params` gathers `2–16` strips into a `≤ 3.5%`-overhead L3 slab and runs an in-place **reverse XOR walk** (`b_i = y_i ⊕ y_prev`) to recover pre-peel inputs without re-reading scattered packet pages | Eliminates second pass over scattered page-faulting RX packet pointers and bounds working-set growth on `262K`-block messages | [wh3_strip64_unpeel.hpp](codec/v3/kernels/wh3_strip64_unpeel.hpp), [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp) |
+
+*The sections below trace these kernels on a concrete `4,096 × 1,408 B` message; skip them if the summary above is already clear.*
+
+---
+
+## Worked trace: five intermediate blocks across 22 strips
+
 Take 4,096 source packets of 1,408 bytes each, the default profile and seed 0. Fill the message with `message[i] = i % 251`, starting at zero. What are the first four bytes of repair 4,096?
 
 The [row generator](codec/v3/wh3_prf.cpp) picks five intermediate blocks. Here are the actual bytes in the default encoder.
@@ -18,8 +37,6 @@ XOR down the first column to get `ef ⊕ df ⊕ 94 ⊕ e4 ⊕ ce = 8e`. The same
 A SIMD instruction applies one operation to many values at once. AVX-512 can hold 64 bytes from a block in one register.
 
 Load the five pieces, XOR them together and write 64 repair bytes. Repeat for **22 strips** and the packet is ready.
-
-[Layout](#where-do-the-bytes-live) · [Bit panels](#how-can-a-byte-hold-eight-equations) · [Field arithmetic](#where-does-field-multiplication-enter) · [Cache](#what-stays-in-cache) · [Threads](#who-runs-the-workers) · [Dispatch](#which-kernel-runs)
 
 For the origin of the five blocks, see the [scalar walkthrough](codec_details.md). The [math overview](math.md) follows the solve before any hardware choices.
 
