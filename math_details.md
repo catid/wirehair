@@ -70,4 +70,13 @@ The [Lean package](proofs/wirehair_v3_bounds/README.md) proves 18 statements abo
 
 The proofs cover algebra under explicit hypotheses. The [row sampler](codec/v3/wh3_prf.cpp), [solver implementation](codec/v3/wh3_pencil_solver.cpp), [seed table](codec/v3/wh3k002_seed_table.hpp) and [reference vectors](test/vectors/wirehair_v3_reference_vectors.json) let you check how those hypotheses apply in the library.
 
+## References and credits
+
+The four chapters above build on the following literature:
+
+- **Fountain codes ([Chapter 1](docs/math/01-fountain-model-and-precode.md#further-reading)):** M. Luby, *LT Codes*, FOCS (2002); A. Shokrollahi, *Raptor Codes*, IEEE Transactions on Information Theory (2006). ([RFC 6330](https://www.rfc-editor.org/rfc/rfc6330) specifies a separate fountain code.)
+- **Sampling and hashing ([Chapter 1](docs/math/01-fountain-model-and-precode.md#further-reading)):** J. Bentley and R. Floyd, *A Sample of Brilliance*, Communications of the ACM (1987); J.-P. Aumasson and D. J. Bernstein, *SipHash: A Fast Short-Input PRF*, INDOCRYPT (2012); D. Lemire, *Fast Random Integer Generation in an Interval*, ACM TOMACS (2019).
+- **Binary elimination ([Chapter 2](docs/math/02-peeling-m4ri-and-panels.md#further-reading)):** V. L. Arlazarov, E. A. Dinic, M. A. Kronrod and I. A. Faradžev, *On Economical Construction of the Transitive Closure of a Directed Graph*, Soviet Mathematics Doklady (1970); M. Albrecht, G. Bard and W. Hart, *Algorithm 898: Efficient Multiplication of Dense Matrices over GF(2)*, ACM TOMS (2010).
+- **Matrix pencils, Krylov chains and finite fields ([Chapter 3](docs/math/03-binary-pencil-and-krylov.md#further-reading) · [Chapter 4](docs/math/04-unpadded-tail-and-parallel.md#further-reading)):** F. Gantmacher, *The Theory of Matrices*, vol. 2, ch. XII (1959); M. Rabin, *Probabilistic Algorithms in Finite Fields*, SIAM Journal on Computing (1980); D. Wiedemann, *Solving Sparse Linear Equations over Finite Fields* (1986); P. Montgomery, *Speeding the Pollard and Elliptic Curve Methods of Factorization* (batch inversion, 1987); D. Coppersmith, *Solving Homogeneous Linear Equations over GF(2) via Block Wiedemann Algorithm* (1994); R. Lidl and H. Niederreiter, *Finite Fields*, 2nd ed. (1997).
+
 [Scalar walkthrough](codec_details.md) · [SIMD and memory layout](simd_details.md) · [C and C++ integration](docs/USAGE.md) · [Measured costs](BENCHMARKS.md)
