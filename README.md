@@ -1,5 +1,7 @@
 # <img src="docs/logo.svg" alt="Wirehair logo" width="64" height="64" align="absmiddle"> Wirehair
 
+*Part of the [PurrFEC](https://purrfec.com) collection of public-domain coding theory releases.*
+
 **Wirehair is a rateless fountain code for sending a message over a lossy link.** Send the original packets once, then make repair packets on demand. Each receiver uses the packets it got to reconstruct the ones it missed.
 
 Imagine broadcasting a software update. One device misses packets 1 and 2 while another misses 0 and 3. The same two repairs can help both, without either device sending you a list of missing packets.
