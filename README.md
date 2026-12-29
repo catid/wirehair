@@ -136,6 +136,6 @@ The [C99 API](include/wirehair/wirehair_v3.h) works in caller-provided memory. T
 
 [Christopher A. Taylor](mailto:mrcatid@gmail.com) created and maintains Wirehair. The [math chapters](math_details.md) credit the work on fountain codes, binary elimination, sampling and finite fields behind the implementation. AI tools, including Google Gemini and OpenAI models, assisted with algorithm exploration, proof search and benchmarking.
 
-For related work see the [paper on fountain codes and distributed storage](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)).
+For related work see the [paper on fountain codes and distributed storage](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)) and the [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389).
 
 [BSD-3-Clause codec license](LICENSE) · [Apache-2.0 proof license](proofs/wirehair_v3_bounds/LICENSE) · [Patent grant and non-assertion pledge](PATENTS.md)
