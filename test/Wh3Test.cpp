@@ -3423,6 +3423,28 @@ size_t stack_page_size() {
     return static_cast<size_t>(page);
 }
 
+size_t align_stack_bytes(size_t bytes) {
+    const size_t page = stack_page_size();
+#if defined(_SC_THREAD_STACK_MIN)
+    const long min_sc = sysconf(_SC_THREAD_STACK_MIN);
+    if (min_sc > 0) {
+        const size_t min_bytes = static_cast<size_t>(min_sc) + 65536u;
+        if (bytes < min_bytes) {
+            bytes = min_bytes;
+        }
+    }
+#endif
+#ifdef PTHREAD_STACK_MIN
+    {
+        const size_t min_macro = static_cast<size_t>(PTHREAD_STACK_MIN) + 65536u;
+        if (bytes < min_macro) {
+            bytes = min_macro;
+        }
+    }
+#endif
+    return ((bytes + page - 1u) / page) * page;
+}
+
 struct CustomStackProbeCtx {
     uintptr_t entry_sp = 0;
     void    (*body)(void*) = nullptr;
@@ -3437,11 +3459,7 @@ void* custom_stack_thread_entry(void* varg) {
 }
 
 size_t measure_on_custom_pthread_stack(void (*body)(void*), void* body_arg, size_t stack_bytes = 256u * 1024u) {
-#ifdef PTHREAD_STACK_MIN
-    if (stack_bytes < static_cast<size_t>(PTHREAD_STACK_MIN) + 65536u) {
-        stack_bytes = static_cast<size_t>(PTHREAD_STACK_MIN) + 65536u;
-    }
-#endif
+    stack_bytes = align_stack_bytes(stack_bytes);
     void* stack_mem = nullptr;
     WH3_REQUIRE(posix_memalign(&stack_mem, stack_page_size(), stack_bytes) == 0 && stack_mem != nullptr);
     constexpr uint8_t kCanary = 0xA5u;
@@ -3497,9 +3515,9 @@ void exercise_codec_on_preallocated_arenas(
 }
 
 struct Audited63TWorkerPool {
-    static constexpr uint32_t kWorkers    = 63u;
-    static constexpr size_t   kStackBytes = 128u * 1024u;
-    static constexpr uint8_t  kCanary     = 0xA5u;
+    static constexpr uint32_t kWorkers        = 63u;
+    static constexpr size_t   kBaseStackBytes = 128u * 1024u;
+    static constexpr uint8_t  kCanary         = 0xA5u;
 
     struct WorkerSlot {
         Audited63TWorkerPool* owner     = nullptr;
@@ -3509,6 +3527,7 @@ struct Audited63TWorkerPool {
         std::atomic<uintptr_t> entry_sp{0u};
     };
 
+    const size_t          stack_bytes = align_stack_bytes(kBaseStackBytes);
     WorkerSlot            slots[kWorkers - 1u]{};
     std::atomic<uint64_t> epoch{0u};
     std::atomic<bool>     stop{false};
@@ -3547,11 +3566,11 @@ struct Audited63TWorkerPool {
         for (uint32_t w = 0u; w < kWorkers - 1u; ++w) {
             slots[w].owner = this;
             slots[w].wid   = w + 1u;
-            WH3_REQUIRE(posix_memalign(&slots[w].stack_mem, stack_page_size(), kStackBytes) == 0);
-            std::memset(slots[w].stack_mem, kCanary, kStackBytes);
+            WH3_REQUIRE(posix_memalign(&slots[w].stack_mem, stack_page_size(), stack_bytes) == 0);
+            std::memset(slots[w].stack_mem, kCanary, stack_bytes);
             pthread_attr_t attr;
             WH3_REQUIRE(pthread_attr_init(&attr) == 0);
-            WH3_REQUIRE(pthread_attr_setstack(&attr, slots[w].stack_mem, kStackBytes) == 0);
+            WH3_REQUIRE(pthread_attr_setstack(&attr, slots[w].stack_mem, stack_bytes) == 0);
             WH3_REQUIRE(pthread_create(&slots[w].th, &attr, worker_main, &slots[w]) == 0);
             pthread_attr_destroy(&attr);
         }
@@ -3571,7 +3590,7 @@ struct Audited63TWorkerPool {
             WH3_REQUIRE(pthread_join(slots[w].th, nullptr) == 0);
             const uintptr_t base = reinterpret_cast<uintptr_t>(slots[w].stack_mem);
             const uintptr_t esp  = slots[w].entry_sp.load(std::memory_order_acquire);
-            WH3_REQUIRE(esp > base && esp <= base + kStackBytes);
+            WH3_REQUIRE(esp > base && esp <= base + stack_bytes);
             const size_t limit = static_cast<size_t>(esp - base);
             const auto* bytes  = static_cast<const uint8_t*>(slots[w].stack_mem);
             size_t lowest_dirty = limit;
