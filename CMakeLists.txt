@@ -582,6 +582,13 @@ if(BUILD_TESTS)
     endif()
     set_tests_properties(test_wh3 PROPERTIES LABELS "v3;e2e;isa;megascale;sanitizer" TIMEOUT 240)
 
+    add_executable(test_wh3_cyclic_burst test/Wh3CyclicBurstTest.cpp)
+    set_target_properties(test_wh3_cyclic_burst PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    wirehair_apply_driver_options(test_wh3_cyclic_burst)
+    target_link_libraries(test_wh3_cyclic_burst PRIVATE ${WIREHAIR_INTERNAL_LIBRARY})
+    add_test(NAME test_wh3_cyclic_burst COMMAND test_wh3_cyclic_burst)
+
     add_executable(test_wh3_surplus_prevalidate test/Wh3SurplusPrevalidateTest.cpp)
     set_target_properties(test_wh3_surplus_prevalidate PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
