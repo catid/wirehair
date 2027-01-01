@@ -1251,7 +1251,7 @@ class TestWirehairV3(unittest.TestCase):
             dec.close()
 
     def test_writable_buffer_unpinned_on_error_for_resize_retry(self) -> None:
-        """Astra-R2: Failing *_into calls must release PEP-3118 export before unwinding into exc.__traceback__."""
+        """Failing *_into calls must release PEP-3118 export before unwinding into exc.__traceback__."""
         msg = make_payload(16 * 64, 77)
         desc = wh3.Descriptor(len(msg), 64, seed=77)
         with wh3.Encoder(desc, msg) as enc, wh3.Decoder(desc) as dec:

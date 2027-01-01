@@ -674,7 +674,7 @@ async function main() {
         );
     }
 
-    // Astra-R2: On 32-bit wasm32, wirehair_v3_external_output_bytes returns 0 when K*S overflows 32-bit size_t (4 GiB)
+    // On 32-bit wasm32, wirehair_v3_external_output_bytes returns 0 when K*S overflows 32-bit size_t (4 GiB)
     assert.equal(whSimd.exports.wirehair_v3_external_output_bytes(0x100000000n, 65536), 0n);
     assert.equal(whScalar.exports.wirehair_v3_external_output_bytes(0x100000000n, 65536), 0n);
 
