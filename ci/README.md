@@ -11,6 +11,12 @@ python3 -B -m unittest ci/test_run_ci.py ci/test_run_portability.py
 
 `data-integrity` runs the [ISA auditor](../scripts/audit_isa.py) and [performance checker](../scripts/verify_perf_gates.py) self-tests, then checks the codec source. It doesn't measure throughput. The second command tests the Python drivers themselves.
 
+## What do the burst and stack tests cover?
+
+CTest runs [`test_wh3_cyclic_burst`](../test/Wh3CyclicBurstTest.cpp) with 200 originals and 312 repairs of 64 bytes each, using seed 1. For each circular starting position it drops 302 consecutive packets and commits the 210 survivors. All 512 starts must recover the original message with at most 65 inactive columns.
+
+On Linux and macOS the [unsanitized pthread stack probe](../test/Wh3Test.cpp) checks the available minimums from `sysconf(_SC_THREAD_STACK_MIN)` and `PTHREAD_STACK_MIN`. It raises the requested size to at least each applicable minimum plus 64 KiB and rounds up to a system page. This sets the test thread's stack size. Applications provide their own executor stacks.
+
 ## How do I verify an installed library?
 
 This Linux example uses GCC, Ninja and a shared Release build. The driver builds the library, runs CTest, installs into a private prefix and builds a consumer of that installation.

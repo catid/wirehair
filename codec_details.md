@@ -4,28 +4,16 @@
 
 ## Architecture and core innovations
 
-Wirehair V3 is a systematic `O(N)` rateless block-fountain erasure codec for `K ∈ [2, 262,144]` source blocks of nominal size `S` bytes, achieving near-MDS recovery (`≈ 0.02` expected excess packets beyond `K`, and **exact zero-overhead `1`- and `2`-loss prefix recovery across all supported `K`** under seed `0`) without `GF(2⁸)` Gaussian-elimination bottlenecks or zero-padded wire tails. Both encoder and decoder solve the same structured `N × N` (`N = K + s + h`) precode-plus-fountain linear system over `GF(2⁶⁴) = F₂[X] / (X⁶⁴ + X⁴ + X³ + X + 1)` (`0x1B`) for intermediate symbols `D[0 … N−1]` ([wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp), [wh3_prf.cpp](codec/v3/wh3_prf.cpp)):
+Wirehair accepts 2 to 262,144 source packets. The encoder chooses intermediate blocks so that the first `K` packet IDs reproduce those sources. A repair ID selects six intermediate blocks for `K ≤ 1,024` or five for larger messages.
 
-```text
-[      G      ]         [ Y ]     R ≥ K received/systematic sparse rows (degree 6 for K ≤ 1,024; degree 5 for K > 1,024)
-[      H      ] × D  =  [ 0 ]     s sparse GF(2) LDPC precode rows
-[  A ⊕ θ · B  ]         [ 0 ]     h ∈ {32, 48} dense binary-pencil heavy rows factored as (R_A ⊕ θ·R_B)(J·D), θ = X (0x02)
-```
+| Step | How it works |
+| --- | --- |
+| [Build the equations](docs/math/01-fountain-model-and-precode.md) | For `R` received rows, `s` sparse checks and `h` weighted checks, the system has `R + s + h` rows and `K + s + h` columns. |
+| [Peel and eliminate](docs/math/02-peeling-m4ri-and-panels.md) | Solve rows with one unknown. Defer columns when peeling stalls, then eliminate the smaller binary system in panels. |
+| [Solve the weighted checks](docs/math/03-binary-pencil-and-krylov.md) | Each coefficient comes from a binary pencil `A ⊕ θB`. At most 48 free variables remain in a solvable system. The field degree is at least 56, so a nonzero minor of degree at most 48 stays nonzero at `θ`. |
+| [Apply the schedule](docs/math/04-unpadded-tail-and-parallel.md) | Reuse the operations across payload words. A final word can use a different field to avoid wire padding. |
 
-| Solver Stage | Mathematical & Data-Structure Mechanism | Complexity (`N = K + s + h`, `f ≤ h ≤ 48` free vars, `W_64 = ⌈S/8⌉` words) | Source Anchor |
-| --- | --- | --- | --- |
-| **1. Deterministic row & CRT-bucket heavy generation** | Packet ID `id ∈ [0, 2³²−1]` seeds a constant-degree sparse support in `G` (`id < K` systematic). Each intermediate column `j` hashes into `1` XOR bucket in each of `3` CRT banks (`≤ 87 × 3 = 261` buckets `J·D`), mixed into `h` `{0, 1, θ, 1⊕θ}` rows via two `h`-bit masks per bucket | `O(N)` bucket accumulation (`3` XORs/block instead of `O(h · N)` dense scans); `980 B` per-`K` tuned seed table guarantees `0`-overhead small-loss prefixes | [wh3_prf.cpp](codec/v3/wh3_prf.cpp), [wh3k002_seed_table.hpp](codec/v3/wh3k002_seed_table.hpp) |
-| **2. Hub deferral, DSU inactivation & peeling** | Pre-defers high-degree **hub** columns, tracks degree-`2` chains in a disjoint-set union (DSU) forest so each stall inactivation cracks a maximal cycle/chain component, and triangularizes `N − u` pivots via `64`-head degree buckets | `O(N)` graph triangulation; isolates `N − u` sparse XOR substitutions and leaves `q = u − h + (R − K)` compact binary rows on `u` deferred columns | [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp) |
-| **3. M4RI binary elimination & `8 × 8` panel compilation** | Reduces the `q × u` `GF(2)` Schur block (`r` binary pivots, leaving `f = u − r ≤ h` free variables) and compiles dense binary transformations into bit-transposed `8 × 8` linear byte maps (`GFNI` `uint64_t` affine words or split-nibble shuffle tables) | `O(u² / log u)` bit-matrix ops independent of `S`; `64×` fewer payload memory ops than row-by-row XOR replay | [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp) |
-| **4. Binary-pencil deflation & Krylov companion solve** | Substitutes binary pivots into `A ⊕ θ·B` to obtain an `(h) × f` binary matrix pencil `P(θ) = A_f ⊕ θ·B_f`. Deflates any nullspace vector `B_f v = 0` via pure `GF(2)` pivots until `B_f` has a binary left inverse, reducing the square system to `T ⊕ θ·I`, decomposed into cyclic **Krylov companion chains** | **`1` general `GF(2⁶⁴)` multiply** (by the precomputed scalar inverse `p_i(θ)⁻¹`) + `O(f)` shifts/`0x1B` XORs **per chain per `8 B` payload word** (`f ≤ 48`) | [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp) |
-| **5. Unpadded high-degree tail field & zero-copy staging** | When `S mod 8 ≠ 0`, partitions each block into `8 B` `GF(2⁶⁴)` words plus **at most one** unpadded tail word of `7 B` (`GF(2⁵⁶)`) or `9..14 B` (`GF(2⁷²)..GF(2¹¹²)`). All `8` irreducible moduli have degree `d ≥ 56 > 48 ≥ deg det P(X)` | **Identical binary schedule & rank** across body and tail words (`det P(X) ≠ 0 ⇒ det P(θ_d) ≠ 0` by degree bound), `0` wire padding bytes, zero-copy `reserve`/`commit` into `K` output + `extra` slots | [wh3_pencil_solver.cpp](codec/v3/wh3_pencil_solver.cpp), [wh3_c_api.cpp](codec/v3/wh3_c_api.cpp) |
-
-- **Why binary pencils + Krylov chains beat `GF(2⁸)` RaptorQ-style dense GE.** Traditional rateless precodes use dense `GF(2⁸)` rows, forcing `O(u³)` byte-field Gaussian elimination and `O(u² · S)` `GF(2⁸)` payload multiply-accumulates across the entire dense core. Wirehair V3 restricts heavy rows to degree-`1` binary pencils `A ⊕ θ·B` (`A, B ∈ {0,1}`) over `GF(2⁶⁴)`. Every binary elimination step stays strictly over `GF(2)` (`8 × 8` bit-panel maps), and the final `f ≤ 48` algebraic core `T ⊕ θ·I` reduces via companion-matrix Horner folding (`acc ← y ⊕ θ·acc`) to **one** carry-less multiplication per Krylov chain per `64`-bit word, while pushing the Schwartz–Zippel singular-minor floor from `≈ 2⁻⁸` (`GF(2⁸)`) down to `≤ 48 · 2⁻⁵⁶`.
-- **Plan-attached fastpaths & surplus-row consistency.** Reusable immutable `WirehairV3Plan` objects ([wh3_c_api.cpp](codec/v3/wh3_c_api.cpp)) precompute `K`-dependent graph schedules, optional direct `K ≤ 32` source-to-intermediate maps, and dense coefficients for up to the first `4` repair IDs at **any** `K`—allowing `≤ 4` missing originals covered by early repairs to invert at most a `4 × 4` matrix and project missing blocks directly without building `D`. When `R > K` packets are staged for the general solver, the `R − K` surplus binary and pencil rows act as exact algebraic consistency checks before borrowing output slots in place.
-
-*The sections below walk through the same mechanics step by step on a four-packet hand calculation; skip them if the summary above is already clear.*
-
----
+Recovery depends on the rank of the received equations. If they leave a free variable, send another repair. For repeated messages with matching parameters, a [`WirehairV3EncoderPlan`](docs/USAGE.md#when-can-i-reuse-a-plan) can cache the encoder schedule and coefficients for a small direct solve.
 
 ## 1. Recover two packets by hand
 

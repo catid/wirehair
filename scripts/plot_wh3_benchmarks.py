@@ -8,7 +8,7 @@ Full End-to-End Decode metrics (no reused-plan warm numbers or solve-only bars):
   2. wh3_mt_scaling.png   - Multi-Thread Scaling (1T vs 8T vs 63T, Cold Encode MTU & Full Decode Bulk)
   3. wh3_loss_and_ram.png - Loss-Rate Stability (Full Decode L10/L50/L99) & Zero-Copy RAM Overhead (%)
   4. wh3_isa_speedup.png  - Multi-ISA Speedup (Cold Encode & Full Decode, Scalar through AVX-512+GFNI)
-  5. wh3_large_k_l3.png   - Large-K In-L3 Backward-Unpeel & Monotonic Multi-Strip Slab (4–64 KiB Chunks)
+  5. wh3_large_k_l3.png   - Large-block throughput by worker placement (4–64 KiB Chunks)
 
 Strict integrity gates:
   - Rejects any unverified row (`verified != 1`), non-zero `hot_alloc`, non-positive
@@ -207,9 +207,18 @@ def load_raptorq_csv(path: str) -> dict[tuple[str, int, int, int], dict[str, Any
     return idx
 
 
+LARGE_K_CELLS = [(k, size) for size in (4096, 16384, 65536)
+                 for k in (16384, 65536, 262144) if k * size <= 2**32]
+PLACEMENTS = [
+    ("1T", 1, "One worker", NAVY),
+    ("8T_intra_ccd", 8, "Eight workers on one chiplet", TEAL),
+    ("8T_xccd", 8, "Eight workers across chiplets", AMBER),
+]
+
+
 def load_large_k_csv(path: str) -> dict[tuple[str, str, int, int, int], dict[str, Any]]:
     if not os.path.isfile(path):
-        raise FileNotFoundError(f"Large-K L3 CSV not found: {path}")
+        raise FileNotFoundError(f"Large-block CSV not found: {path}")
     idx: dict[tuple[str, str, int, int, int], dict[str, Any]] = {}
     with open(path, newline="", encoding="utf-8") as fp:
         reader = csv.DictReader(fp)
@@ -357,25 +366,21 @@ def validate_inputs(
         ks_rq = sorted({k for (c, k, s, l) in rq_idx if c == "wirehair_v3" and s == 1408 and l == loss_pct})
         if len(ks_rq) < 5:
             raise ValueError(f"RaptorQ chart: expected >= 5 K points at S=1408 L{loss_pct}, got {ks_rq}")
-        for k in (256, 1024, 4096, 56403):
+        for k in (256, 1024, 4096, 16384, 56403):
             for c in ("wirehair_v3", "raptorq_rust", "nanorq_c"):
                 rec = rq_idx.get((c, k, 1408, loss_pct))
                 if rec is None or rec["status"] != "OK":
                     raise ValueError(f"RaptorQ chart: missing OK row for ({c}, K={k}, S=1408, L{loss_pct})")
     if lk_idx is not None:
-        req_1t = [
-            (16384, 4096), (65536, 4096), (262144, 4096),
-            (16384, 16384), (65536, 16384), (262144, 16384),
-            (16384, 65536), (65536, 65536),
-        ]
-        for k, s in req_1t:
-            for v in ("v3_pre_l3", "v3_l3_unpeel"):
-                if (v, "1T", k, s, loss_pct) not in lk_idx:
-                    raise ValueError(f"Chart 5: missing 1T row ({v}, K={k}, S={s}, L{loss_pct})")
-        for s in (4096, 16384):
-            for v in ("v3_pre_l3", "v3_l3_unpeel"):
-                if (v, "8T_intra_ccd", 16384, s, loss_pct) not in lk_idx:
-                    raise ValueError(f"Chart 5: missing 8T_intra_ccd row ({v}, K=16384, S={s}, L{loss_pct})")
+        isas = set()
+        for k, size in LARGE_K_CELLS:
+            for policy, threads, _, _ in PLACEMENTS:
+                key = ("v3_l3_unpeel", policy, k, size, loss_pct)
+                if key not in lk_idx or lk_idx[key]["threads"] != threads:
+                    raise ValueError(f"Chart 5 requires {threads} workers for {key}")
+                isas.add(lk_idx[key]["isa"])
+        if len(isas) != 1:
+            raise ValueError(f"Chart 5 requires one ISA, got {sorted(isas)}")
     return present_isas
 
 
@@ -476,7 +481,7 @@ def plot_chart_vs_raptorq(
             fontsize=8.0, color=MUTED, style="italic", va="center",
         )
 
-    # Panel C: Live Decoder RAM Multiple (lower is better)
+    # Panel C: Estimated Decoder RAM Multiple (lower is better)
     style_axis(ax_r)
     ram_ks = [256, 1024, 4096, 56403]
     xr = np.arange(len(ram_ks))
@@ -495,7 +500,7 @@ def plot_chart_vs_raptorq(
     ax_r.set_xticks(xr)
     ax_r.set_xticklabels([fmt_k_short(k) for k in ram_ks], fontsize=9.0)
     ax_r.set_xlabel("Source Packets per Block (K)")
-    ax_r.set_ylabel("Live Decoder RAM (× Message Size)")
+    ax_r.set_ylabel("Estimated Decoder RAM (× Message Size)")
     ax_r.set_title("Decoder RAM Footprint (Lower Is Better)", pad=10, color=SLATE)
     ax_r.legend(loc="upper right", fontsize=8.2, ncol=2)
 
@@ -527,7 +532,7 @@ def plot_chart_vs_raptorq(
     fig.text(
         0.5, -0.04,
         f"Left & Center: Higher is better (strictly one-shot cold encode & full end-to-end decode, {loss_pct}% systematic loss, S = 1,408 B, 1T)\n"
-        "Right: Lower is better (live decoder RAM / message size)  ·  AMD Ryzen Threadripper 9980X, all 3 codecs verified AVX-512+GFNI  ·  Wirehair scales to K = 262,144",
+        "Right: Lower is better (estimated decoder RAM / message size)  ·  AMD Ryzen Threadripper 9980X, AVX-512+GFNI host  ·  Wirehair scales to K = 262,144",
         ha="center", fontsize=8.8, color=MUTED,
     )
     fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
@@ -846,136 +851,26 @@ def plot_chart5_large_k_l3(
     loss_pct: int,
     out_path: str,
 ) -> None:
-    """Chart 5: Large-K In-L3 Backward-Unpeel & Monotonic Multi-Strip Slab Speedup."""
-    cells_1t = [
-        (16384, 4096, "16K\n4 KiB"),
-        (65536, 4096, "65.5K\n4 KiB"),
-        (262144, 4096, "262K\n4 KiB"),
-        (16384, 16384, "16K\n16 KiB"),
-        (65536, 16384, "65.5K\n16 KiB"),
-        (262144, 16384, "262K\n16 KiB"),
-        (16384, 65536, "16K\n64 KiB"),
-        (65536, 65536, "65.5K\n64 KiB"),
-    ]
-    pre_1t = [lk_idx[("v3_pre_l3", "1T", k, s, loss_pct)]["full_dec_gbs"] for k, s, _ in cells_1t]
-    cur_1t = [lk_idx[("v3_l3_unpeel", "1T", k, s, loss_pct)]["full_dec_gbs"] for k, s, _ in cells_1t]
-    sp_1t_full = [c / p for p, c in zip(pre_1t, cur_1t)]
-    sp_1t_solve = [
-        lk_idx[("v3_l3_unpeel", "1T", k, s, loss_pct)]["try_dec_gbs"]
-        / lk_idx[("v3_pre_l3", "1T", k, s, loss_pct)]["try_dec_gbs"]
-        for k, s, _ in cells_1t
-    ]
-
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.4, 5.5), constrained_layout=True)
-
-    # Left panel: 1T Full End-to-End Decode across 16K-262K (4 KiB - 64 KiB chunks)
-    style_axis(ax_l)
-    x_l = np.array([0.0, 1.0, 2.0, 3.35, 4.35, 5.35, 6.7, 7.7])
-    w_l = 0.36
-    b_pre = ax_l.bar(x_l - w_l / 2.0 - 0.015, pre_1t, width=w_l, color="#94A3B8",
-                     label="Prior strip solver (DRAM re-gather)")
-    b_cur = ax_l.bar(x_l + w_l / 2.0 + 0.015, cur_1t, width=w_l, color=NAVY,
-                     label="In-L3 unpeel + monotonic slab")
-
-    for sep_x in (2.675, 6.025):
-        ax_l.axvline(sep_x, color="#CBD5E1", linestyle=":", linewidth=1.1, zorder=1)
-
-    ymax_l = safe_max([pre_1t, cur_1t]) * 1.40
-    ax_l.set_ylim(0, ymax_l)
-    ax_l.set_xticks(x_l)
-    ax_l.set_xticklabels([lbl for _, _, lbl in cells_1t], fontsize=8.7)
-    ax_l.set_xlabel("Block Count (K) and Chunk Size (S)")
-    ax_l.set_ylabel("1T Full End-to-End Decode (GB/s)")
-    ax_l.set_title(f"1T Large-K Full End-to-End Decode ({loss_pct}% Loss)", pad=10, color=SLATE)
-    ax_l.legend(loc="upper right", fontsize=8.7)
-
-    for bar in b_pre:
-        h = bar.get_height()
-        ax_l.annotate(
-            f"{h:.2f}", (bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(-1, 3), textcoords="offset points",
-            ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=MUTED,
-        )
-    for bar, sp in zip(b_cur, sp_1t_full):
-        h = bar.get_height()
-        ax_l.annotate(
-            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(2, 3), textcoords="offset points",
-            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=NAVY,
-        )
-
-    # Right panel: Single-CCD 8T Full Decode (K=16,384) & 1T L3-Tiled Batch Repair Emit (K=65,536)
-    style_axis(ax_r)
-    cells_r = [
-        ("8T_intra_ccd", 16384, 4096, "full_dec_gbs", "8T Full Dec\n16K · 4 KiB"),
-        ("8T_intra_ccd", 16384, 16384, "full_dec_gbs", "8T Full Dec\n16K · 16 KiB"),
-        ("1T", 65536, 4096, "emit_batch_gbs", "1T Batch Emit\n65.5K · 4 KiB"),
-        ("1T", 65536, 16384, "emit_batch_gbs", "1T Batch Emit\n65.5K · 16 KiB"),
-        ("1T", 65536, 65536, "emit_batch_gbs", "1T Batch Emit\n65.5K · 64 KiB"),
-    ]
-    pre_r = [lk_idx[("v3_pre_l3", pol, k, s, loss_pct)][col] for pol, k, s, col, _ in cells_r]
-    cur_r = [lk_idx[("v3_l3_unpeel", pol, k, s, loss_pct)][col] for pol, k, s, col, _ in cells_r]
-    sp_r = [c / p for p, c in zip(pre_r, cur_r)]
-
-    x_r = np.array([0.0, 1.05, 2.45, 3.50, 4.55])
-    w_r = 0.37
-    br_pre = ax_r.bar(x_r - w_r / 2.0 - 0.015, pre_r, width=w_r, color="#94A3B8",
-                      label="Prior engine")
-    br_cur_dec = ax_r.bar(x_r[:2] + w_r / 2.0 + 0.015, cur_r[:2], width=w_r, color=NAVY,
-                          label="8T single-CCD full decode")
-    br_cur_emt = ax_r.bar(x_r[2:] + w_r / 2.0 + 0.015, cur_r[2:], width=w_r, color=TEAL,
-                          label="1T L3-tiled batch repair emit")
-
-    ax_r.axvline(1.75, color="#CBD5E1", linestyle=":", linewidth=1.2, zorder=1)
-    ymax_r = safe_max([pre_r, cur_r]) * 1.34
-    ax_r.set_ylim(0, ymax_r)
-    ax_r.set_xticks(x_r)
-    ax_r.set_xticklabels([lbl for *_, lbl in cells_r], fontsize=8.6)
-    ax_r.set_xlabel("Workload Regime (K · Chunk Size)")
-    ax_r.set_ylabel("Throughput (GB/s)")
-    ax_r.set_title("Single-CCD 8T Decode & 1T Batch Repair Emission", pad=10, color=SLATE)
-    ax_r.legend(loc="upper left", fontsize=8.5)
-
-    for bar in br_pre:
-        h = bar.get_height()
-        ax_r.annotate(
-            f"{h:.2f}", (bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(-1, 3), textcoords="offset points",
-            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=MUTED,
-        )
-    for bar, sp in zip(br_cur_dec, sp_r[:2]):
-        h = bar.get_height()
-        ax_r.annotate(
-            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(2, 3), textcoords="offset points",
-            ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=NAVY,
-        )
-    for bar, sp in zip(br_cur_emt, sp_r[2:]):
-        h = bar.get_height()
-        ax_r.annotate(
-            f"{h:.2f}\n({sp:.2f}×)", (bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(2, 3), textcoords="offset points",
-            ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#0F766E",
-        )
-
-    solve_8t_16k = lk_idx[("v3_l3_unpeel", "8T_intra_ccd", 16384, 16384, loss_pct)]["try_dec_gbs"]
-    solve_8t_sp = (
-        solve_8t_16k / lk_idx[("v3_pre_l3", "8T_intra_ccd", 16384, 16384, loss_pct)]["try_dec_gbs"]
-    )
-    isa_disp = ISA_DISPLAY.get(
-        lk_idx[("v3_l3_unpeel", "1T", 16384, 16384, loss_pct)]["isa"], "AVX-512+GFNI"
-    )
-    fig.suptitle(
-        f"Large-K In-L3 Backward-Unpeel & Monotonic Slab: Up to {max(sp_1t_full):.2f}× Faster 1T Full Decode "
-        f"({max(sp_1t_solve):.2f}× Solve)",
-        fontsize=12.6, fontweight="bold", color="#0F172A",
-    )
-    fig.text(
-        0.5, -0.032,
-        f"Higher is better  ·  AMD Ryzen Threadripper 9980X ({isa_disp}, {loss_pct}% loss, 1.01×–1.07× 1T live decoder RAM, zero hot-path allocations; "
-        f"8T single-CCD try_decode reaches {solve_8t_16k:.2f} GB/s / {solve_8t_sp:.2f}× at K = 16,384, S = 16 KiB)",
-        ha="center", fontsize=8.6, color=MUTED,
-    )
+    """Compare worker placement for the same packet sizes and loss rate."""
+    fig, axes = plt.subplots(2, 1, figsize=(12.5, 7.4), sharex=True)
+    x = np.arange(len(LARGE_K_CELLS))
+    for ax, metric, title in zip(axes, ("cold_enc_emit_gbs", "full_dec_gbs"),
+                                 ("Cold encode and emit", "Full decode")):
+        style_axis(ax)
+        for i, (policy, _, label, color) in enumerate(PLACEMENTS):
+            values = [lk_idx[("v3_l3_unpeel", policy, k, size, loss_pct)][metric]
+                      for k, size in LARGE_K_CELLS]
+            bars = ax.bar(x + (i - 1) * 0.26, values, width=0.25, label=label, color=color)
+            ax.bar_label(bars, fmt="%.2f", padding=3, fontsize=8, color=SLATE)
+        ax.set_title(title, color=SLATE)
+        ax.set_ylabel("Goodput (GB/s)")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+    axes[1].set_xticks(x, [f"{k:,}\n{size // 1024} KiB" for k, size in LARGE_K_CELLS])
+    axes[1].set_xlabel("Source packets per block and packet size")
+    fig.suptitle(f"Wirehair large blocks by worker placement ({loss_pct}% loss)", fontweight="bold")
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center",
+               bbox_to_anchor=(0.5, 0.947), ncol=3)
+    fig.subplots_adjust(top=0.83, hspace=0.28)
     fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
     plt.close(fig)
 
@@ -985,7 +880,7 @@ def main() -> int:
     ap.add_argument("--csv", required=True, help="Primary 9980X benchmark CSV from Wh3Bench --csv")
     ap.add_argument("--isa-csv", default=None, help="Optional multi-ISA CSV (if separate from --csv)")
     ap.add_argument("--raptorq-csv", default=None, help="Optional RaptorQ shootout CSV for wh3_vs_raptorq.png")
-    ap.add_argument("--large-k-csv", default=None, help="Optional large-K L3 paired CSV for wh3_large_k_l3.png")
+    ap.add_argument("--large-k-csv", default=None, help="Optional large-block placement CSV for wh3_large_k_l3.png")
     ap.add_argument("--out-dir", default="docs/charts", help="Output PNG directory")
     ap.add_argument("--primary-isa", default="AVX512_GFNI", help="Primary ISA for Charts 1-3")
     ap.add_argument("--loss", type=int, default=50, help="Primary loss percentage")

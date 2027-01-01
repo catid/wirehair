@@ -326,6 +326,8 @@ These examples establish specific patterns. The [prefix coverage table](math/01-
 
 ## How do I use more cores?
 
+Size each executor thread for nested calls and the executor itself. The [release budgets](../include/wirehair/wirehair_v3.h) apply to individual frames, under 12 KiB for a worker and under 2 KiB for the caller’s decoder strip dispatch. Use `wirehair_v3_decoder_requirements` to size the separate decoder arena for the selected worker count.
+
 The C API accepts a synchronous executor in `options.exec`. A null callback and `max_workers` of 0 or 1 select serial execution. With a callback, pass 1 through 63, where 1 also selects serial execution.
 
 Run `task_fn(task_ctx, i)` exactly once for each index `0 ≤ i < task_count` and join all tasks before `parallel_for` returns. Keep `exec_ctx` alive for the handle's lifetime and avoid reentering an active handle. A shared executor must tolerate concurrent submissions from clients sharing a plan or default encoder.
@@ -335,6 +337,8 @@ Use the same worker count and ISA settings when sizing and initializing. `Auto` 
 Query `wirehair_v3_active_isa_name` for available overrides. An unavailable or unknown choice returns a null name. See [SIMD and thread scheduling](../simd_details.md).
 
 ## How do I build for my platform?
+
+The installation supplies `wirehair.pc` for `pkg-config`. Profile-guided optimization defaults to `WH_PGO_MODE=OFF`.
 
 The [top-level CMake build](../CMakeLists.txt) defaults to static. Use `-DBUILD_SHARED_LIBS=ON` for shared or `-DWIREHAIR_BUILD_BOTH=ON` for both. With an installed package, link your target using
 
@@ -353,6 +357,8 @@ target_link_libraries(my_app PRIVATE wirehair::wirehair)
 | Raspberry Pi | Native CMake build. AArch64 can select NEON. A 32-bit ARM target uses scalar kernels. |
 | WebAssembly | With Clang and a WASI sysroot, run `bash scripts/build_wasm.sh` then `node bindings/wasm/test_node.mjs build_wasm`. |
 
-The [JavaScript loader](../bindings/wasm/wirehair.mjs) supports separate SIMD128 and scalar modules. Its [TypeScript declarations](../bindings/wasm/wirehair.d.ts) distinguish scratch views from copies. Copy data you need to keep before reusing scratch space or growing WebAssembly memory.
+The [build script](../scripts/build_wasm.sh) writes `wirehair_scalar.wasm` and `wirehair_simd128.wasm`. The optional `WIREHAIR_WASM_RELAXED_SIMD=ON` setting enables relaxed swizzles inside the SIMD128 module. Leave it off for runtimes that support only standard SIMD128. The script emits two files in either configuration.
+
+The [JavaScript loader](../bindings/wasm/wirehair.mjs) supports separate SIMD128 and scalar modules. Its [TypeScript declarations](../bindings/wasm/wirehair.d.ts) and [NodeNext declarations](../bindings/wasm/wirehair.d.mts) distinguish scratch views from copies. Copy data you need to keep before reusing scratch space or growing WebAssembly memory.
 
 [Scalar walkthrough](../codec_details.md) · [Performance measurements](../BENCHMARKS.md) · [Tests and portability](../ci/README.md)

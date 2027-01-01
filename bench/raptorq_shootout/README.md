@@ -9,8 +9,8 @@ In the [single-core comparison](../../results/wh3_vs_raptorq_9980x.csv), Wirehai
 | CSV name | Implementation | Single-block comparison limit |
 | --- | --- | --- |
 | `wirehair_v3` | [Local C++ codec via Rust FFI](../../bindings/rust/wirehair-sys/) | 262,144 sources, up to 64 MiB per packet |
-| `raptorq_rust` | [cberner/raptorq v2.0.2+](https://github.com/cberner/raptorq/tree/3bec7755fe01c9ad232355838d4a9cc56ca8f386) at [locked revision](Cargo.lock) `3bec7755` | 56,403 sources, up to 65,535 bytes per symbol |
-| `nanorq_c` | [ursoid-tech/nanorq](https://github.com/ursoid-tech/nanorq/tree/873ce1827ab3c8941a37a2bb98a0f1ad19f129ed) at `873ce182` through a [C shim](csrc/nanorq_shim.c) | 56,403 sources. The core accepts a wider stride. |
+| `raptorq_rust` | [cberner/raptorq](https://github.com/cberner/raptorq) pinned in [Cargo.lock](Cargo.lock) | 56,403 sources, up to 65,535 bytes per symbol |
+| `nanorq_c` | [ursoid-tech/nanorq](https://github.com/ursoid-tech/nanorq) selected by [build.rs](build.rs) through a [C shim](csrc/nanorq_shim.c) | 56,403 sources. The core accepts a wider stride. |
 
 The two RaptorQ implementations target [RFC 6330](https://www.rfc-editor.org/rfc/rfc6330). Its 16-bit symbol size makes **65,472 bytes** the largest multiple of 64 for a three-way comparison. At 65,536 bytes the harness exercises nanorq's lower-level API outside that wire limit.
 
@@ -20,16 +20,9 @@ Each codec decodes its own repairs. They share the original message and packet I
 
 ## Can I run it from this checkout?
 
-The [driver](src/main.rs) imports `wirehair_sys`. Its [Cargo.toml](Cargo.toml) uses `wirehair-sys` as an alias for the [local package](../../bindings/rust/wirehair-sys/Cargo.toml). In a checkout with a path-only dependency, replace that line under `[dependencies]` with
-
-```toml
-wirehair-sys = { package = "purrfec-wirehair-sys", path = "../../bindings/rust/wirehair-sys" }
-```
-
-If [Cargo.lock](Cargo.lock) still lists `wirehair-sys` as the package, refresh it from the repository root. Check that the lockfile now names `purrfec-wirehair-sys` and review the dependency changes before timing.
+The [driver](src/main.rs) imports `wirehair_sys`. Its [Cargo.toml](Cargo.toml) uses `wirehair-sys` as an alias for the [local package](../../bindings/rust/wirehair-sys/Cargo.toml). Check the pinned dependencies from the repository root.
 
 ```sh
-cargo generate-lockfile --manifest-path bench/raptorq_shootout/Cargo.toml
 cargo metadata --locked --format-version 1 --manifest-path bench/raptorq_shootout/Cargo.toml
 ```
 

@@ -81,8 +81,8 @@ All 60 timed Wirehair rows in the main comparison report zero extra packets. A s
 | Implementation | Trials | Recovered by K | Recovered by K + 1 |
 | --- | ---: | ---: | ---: |
 | Wirehair | 1,080 | 1,080 | 1,080 |
-| [nanorq](https://github.com/ursoid-tech/nanorq/tree/873ce1827ab3c8941a37a2bb98a0f1ad19f129ed) | 1,065 | 1,062 | 1,065 |
-| [cberner/raptorq v2.0.2+](https://github.com/cberner/raptorq/tree/3bec7755fe01c9ad232355838d4a9cc56ca8f386) | 1,065 | 1,062 | 1,065 |
+| [ursoid-tech/nanorq](bench/raptorq_shootout/build.rs) | 1,065 | 1,062 | 1,065 |
+| [cberner/raptorq](bench/raptorq_shootout/Cargo.lock) | 1,065 | 1,062 | 1,065 |
 
 Wirehair has 15 additional trials at `K = 262,144`. Each RaptorQ implementation needed an extra packet once at 256 sources and 99% loss, and twice at 4,096 sources and 10% loss.
 
@@ -198,6 +198,8 @@ The [large-block experiment](results/wh3_large_k_l3_9980x.csv) compares differen
 | 16 KiB | 262,144 | 1.27 / 1.48 | 3.20 / 2.80 | 5.65 / 4.73 |
 | 64 KiB | 16,384 | 2.94 / 3.25 | 6.15 / 6.63 | 11.51 / 8.20 |
 | 64 KiB | 65,536 | 2.23 / 2.05 | 4.92 / 4.51 | 7.36 / 5.99 |
+
+![Cold encode and full decode for one worker and two placements of eight workers](docs/charts/wh3_large_k_l3.png)
 
 At 16,384 sources and 16 KiB per packet, spreading out helped encoding, while staying on one chiplet helped decoding. The [SIMD guide](simd_details.md) explains which buffers workers share and how a group of strips reuses cached data.
 
@@ -334,17 +336,11 @@ python3 -B scripts/verify_perf_gates.py --release-mode \
   build/measurements/release.csv
 ```
 
-The [RaptorQ harness](bench/raptorq_shootout/README.md#can-i-run-it-from-this-checkout) builds separately. In [its manifest](bench/raptorq_shootout/Cargo.toml), the driver needs this alias under `[dependencies]` to import the local package as `wirehair_sys`.
-
-```toml
-wirehair-sys = { package = "purrfec-wirehair-sys", path = "../../bindings/rust/wirehair-sys" }
-```
-
-If [the lockfile](bench/raptorq_shootout/Cargo.lock) still names the package `wirehair-sys`, run `cargo generate-lockfile --manifest-path bench/raptorq_shootout/Cargo.toml` from the repository root. Review the changes and check for `purrfec-wirehair-sys` before running the comparison.
+The [RaptorQ harness](bench/raptorq_shootout/README.md#can-i-run-it-from-this-checkout) builds separately. Its [manifest](bench/raptorq_shootout/Cargo.toml) imports the local `purrfec-wirehair-sys` package as `wirehair-sys`. Use the [locked dependencies](bench/raptorq_shootout/Cargo.lock) to reproduce the comparison.
 
 </details>
 
-<details><summary>Regenerate the four charts from the published inputs</summary>
+<details><summary>Regenerate the five charts from the published inputs</summary>
 
 With NumPy and Matplotlib installed, write a separate set under `build/`. The chart script labels the plots for the Threadripper 9980X.
 
@@ -353,6 +349,7 @@ python3 -B -W error::UserWarning scripts/plot_wh3_benchmarks.py \
   --csv results/wh3_final_release_9980x.csv \
   --isa-csv results/wh3_final_isa_9980x.csv \
   --raptorq-csv results/wh3_vs_raptorq_9980x.csv \
+  --large-k-csv results/wh3_large_k_l3_9980x.csv \
   --out-dir build/measurements/charts --require-isa
 ```
 
