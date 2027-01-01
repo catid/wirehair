@@ -9,7 +9,6 @@
 - **Share repairs.** If a repair carries `A ⊕ B`, a receiver with `A` can recover `B` and a receiver with `B` can recover `A`. Wirehair applies this idea to intermediate blocks.
 - **Stop on success.** With `K` originals, start repairs at ID `K`. Stop when `push_packet` or `try_decode` returns `WirehairV3_Success`. If the solve needs more data, send the next unused repair ID.
 - **Reuse a plan.** Amortize setup across messages with the same profile, source count and seed, up to 262,144 sources.
-- **Control memory.** Supply the native arenas up front. Emitting and decoding packets use no heap allocations.
 - **Use it commercially.** The BSD-3-Clause codec comes with the author’s [royalty-free patent grant](PATENTS.md).
 
 ![Single-core Wirehair and RaptorQ throughput and decoder memory measurements](docs/charts/wh3_vs_raptorq.png)
@@ -89,7 +88,7 @@ c++ -std=c++20 -Iinclude example.cpp build/libwirehair.a -pthread -o example
 ./example
 ```
 
-You should see `Recovered 32 bytes`. The view borrows the decoder's storage. Copy it before destroying or reinitializing the decoder if you need to keep the data.
+You should see `Recovered 32 bytes`. The view borrows the decoder's storage; copy it before destroying or reinitializing the decoder if you need to keep the data. In C, supply 64-byte-aligned arenas up front (the C++ wrappers allocate once at `init`), so emitting and decoding packets make no heap allocations.
 
 ## Integrate and learn more
 
