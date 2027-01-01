@@ -130,3 +130,7 @@ Arbitrary IDs can give dependent rows. The solver also has a finite budget for d
 A square full-rank system can return a unique answer even for damaged data, so validate each packet before adding it.
 
 [Build a receiver](docs/USAGE.md) · [See how SIMD runs the equations](simd_details.md) · [Explore the proofs and estimates](math_details.md)
+
+## Papers and supporting material
+
+For related work see the [paper on fountain codes and distributed storage](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)) and the [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).

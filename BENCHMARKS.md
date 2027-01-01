@@ -111,7 +111,7 @@ Treat it as a separate run. Even the reported arena sizes differ, so the change 
 
 ## What does a reusable plan save?
 
-For 1,024 sources the native sender went from **5.23 to 8.76 GB/s** by reusing the symbolic solve. That helps if the next message has the same profile, source count and seed. A [reusable plan](docs/USAGE.md#when-can-i-reuse-a-plan) still requires preparing each message and emitting its repairs.
+At 1,024 sources, the native sender measured **5.23 GB/s** without a plan and **8.76 GB/s** with a reusable plan. That helps if the next message has the same profile, source count and seed. A [reusable plan](docs/USAGE.md#when-can-i-reuse-a-plan) still requires preparing each message and emitting its repairs.
 
 These [native release rows](results/wh3_final_release_9980x.csv) use one worker, AVX-512+GFNI, 1,408-byte packets and 50% loss. The batch column measures a separate operation on a prepared encoder.
 
@@ -211,7 +211,7 @@ At 4,096 sources of 1,408 bytes, raising the simulated loss from 10% to 99% took
 
 ![Full decode by loss rate and decoder arena overhead above the output buffer](docs/charts/wh3_loss_and_ram.png)
 
-For external output and 32 extra repairs, the native benchmark reports `1 + arena_bytes / (K × S)` as its live decoder RAM ratio. A ratio of `1.089×` means about 8.9% on top of one message. The benchmark's input copies, thread stacks and other process memory are outside this figure.
+For external output and 32 extra repairs, the native benchmark reports `1 + arena_bytes / (K × S)` as its live decoder RAM ratio. A ratio of `1.089×` means about 8.9% on top of one message. For one worker and payloads of at least 1,408 bytes, the [performance gate](scripts/verify_perf_gates.py) caps this overhead at 9% for 4,096 through 60,000 sources and 10% above 60,000. The benchmark's input copies, thread stacks and other process memory are outside this figure.
 
 <details><summary>See single-worker full decode by loss rate, in GB/s</summary>
 

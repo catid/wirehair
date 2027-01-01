@@ -101,20 +101,6 @@ def fmt_k(k: int) -> str:
     return f"{k:,}"
 
 
-def fmt_k_short(k: int) -> str:
-    if k == 56403:
-        return "56.4K"
-    if k == 262144:
-        return "262K"
-    if k == 65536:
-        return "65.5K"
-    if k >= 1024 and k % 1024 == 0:
-        return f"{k // 1024}K"
-    if k >= 1000 and k % 1000 == 0:
-        return f"{k // 1000}K"
-    return f"{k:,}"
-
-
 def load_wh3_csv(path: str) -> list[dict[str, Any]]:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Benchmark CSV not found: {path}")
@@ -392,7 +378,7 @@ def plot_chart_vs_raptorq(
     """Headline Chart: Wirehair vs RFC 6330 RaptorQ (cberner/raptorq & nanorq, AVX-512+GFNI)."""
     ks = sorted({k for (c, k, s, l) in rq_idx if c == "wirehair_v3" and s == 1408 and l == loss_pct})
     x = np.arange(len(ks))
-    xlabels = [fmt_k_short(k) for k in ks]
+    xlabels = [fmt_k(k) for k in ks]
 
     def series(codec: str, col: str) -> list[float]:
         out: list[float] = []
@@ -439,7 +425,7 @@ def plot_chart_vs_raptorq(
     ax_e.set_title("1T Cold Encode (GB/s)", pad=10, color=SLATE)
     ax_e.legend(loc="upper right", fontsize=8.6)
 
-    for i, off in {0: (-3, 10), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
+    for i, off in {0: (-3, 15), 2: (0, 9), 3: (4, 9), 5: (0, 9), len(ks) - 1: (0, 9)}.items():
         if i < len(ks):
             ax_e.annotate(
                 f"{wh3_e[i]:.2f}", (x[i], wh3_e[i]), xytext=off,
@@ -498,7 +484,7 @@ def plot_chart_vs_raptorq(
     ymax_r = safe_max([r_wh3, r_nrq, r_rq]) * 1.28
     ax_r.set_ylim(0, ymax_r)
     ax_r.set_xticks(xr)
-    ax_r.set_xticklabels([fmt_k_short(k) for k in ram_ks], fontsize=9.0)
+    ax_r.set_xticklabels([fmt_k(k) for k in ram_ks], fontsize=9.0)
     ax_r.set_xlabel("Source Packets per Block (K)")
     ax_r.set_ylabel("Estimated Decoder RAM (× Message Size)")
     ax_r.set_title("Decoder RAM Footprint (Lower Is Better)", pad=10, color=SLATE)
@@ -526,7 +512,7 @@ def plot_chart_vs_raptorq(
     ]
     fig.suptitle(
         f"Wirehair vs. RFC 6330 RaptorQ: {min(sp_rq_d):.1f}×–{max(sp_rq_d):.1f}× Faster Decode Than cberner/raptorq, "
-        f"{min(sp_nrq_d):.1f}×–{max(sp_nrq_d):.1f}× Than nanorq (K = 1K–56.4K)",
+        f"{min(sp_nrq_d):.1f}×–{max(sp_nrq_d):.1f}× Than nanorq (K = 1,024–56,403)",
         fontsize=12.6, fontweight="bold", color="#0F172A",
     )
     fig.text(
@@ -672,9 +658,9 @@ def plot_chart3_loss_and_ram(
     l50 = [idx[(primary_isa, k, 1408, 1, 50)]["full_dec_gbs"] for k in ks_all]
     l99 = [idx[(primary_isa, k, 1408, 1, 99)]["full_dec_gbs"] for k in ks_all]
 
-    ax_l.plot(x_l, l10, color=NAVY, lw=2.6, marker="o", ms=6.8, mec="white", mew=1.0, label="10% systematic loss", zorder=5)
-    ax_l.plot(x_l, l50, color=TEAL, lw=2.4, ls="--", marker="s", ms=6.2, mec="white", mew=0.9, label="50% systematic loss", zorder=4)
-    ax_l.plot(x_l, l99, color=AMBER, lw=2.4, ls="-.", marker="^", ms=6.6, mec="white", mew=0.9, label="99% systematic loss", zorder=3)
+    ax_l.plot(x_l, l10, color=NAVY, lw=2.6, marker="o", ms=6.8, mec="white", mew=1.0, label="10% target loss", zorder=5)
+    ax_l.plot(x_l, l50, color=TEAL, lw=2.4, ls="--", marker="s", ms=6.2, mec="white", mew=0.9, label="50% target loss", zorder=4)
+    ax_l.plot(x_l, l99, color=AMBER, lw=2.4, ls="-.", marker="^", ms=6.6, mec="white", mew=0.9, label="99% target loss", zorder=3)
 
     ymax_l = safe_max([l10, l50, l99]) * 1.24
     ax_l.set_ylim(0, ymax_l)
@@ -682,7 +668,7 @@ def plot_chart3_loss_and_ram(
     ax_l.set_xticklabels([fmt_k(k) for k in ks_all], fontsize=9.0)
     ax_l.set_xlabel("Source Packets per Block (K)")
     ax_l.set_ylabel("Full End-to-End Decode Throughput (GB/s)")
-    ax_l.set_title("1T Full Decode Across 10%, 50%, and 99% Loss", pad=10, color=SLATE)
+    ax_l.set_title("1T Full Decode at 1,408 Bytes per Packet", pad=10, color=SLATE)
     ax_l.legend(loc="upper right", fontsize=9.0)
 
     loss_offsets = {4096: (0, -28), 60000: (-6, -28), 262144: (-20, -24)}
@@ -724,12 +710,16 @@ def plot_chart3_loss_and_ram(
         if bulk_vals else []
     )
 
-    k4_idx = next((i for i, k in enumerate(ks_ram) if k >= 4096), 0)
-    ax_r.plot(
-        [k4_idx - 0.45, len(ks_ram) - 0.45], [10.0, 10.0],
-        color=CRIMSON, linestyle="--", linewidth=1.4,
-        label="10% overhead ceiling (K ≥ 4,096)", zorder=4,
-    )
+    # Match the decoder arena limits in verify_perf_gates.py.
+    capped = [(i, 9.0 if k <= 60000 else 10.0)
+              for i, k in enumerate(ks_ram) if k >= 4096]
+    if capped:
+        ax_r.stairs(
+            [limit for _, limit in capped],
+            np.arange(capped[0][0], len(ks_ram) + 1) - 0.5, baseline=None,
+            color=CRIMSON, linestyle="--", linewidth=1.4,
+            label="Arena limit (9% through 60,000, then 10%)", zorder=4,
+        )
 
     ymax_r = max(16.5, safe_max([ov_mtu, bulk_vals if bulk_vals else [0.0]]) * 1.28)
     ax_r.set_ylim(0.0, ymax_r)
@@ -737,7 +727,7 @@ def plot_chart3_loss_and_ram(
     ax_r.set_xticklabels([fmt_k(k) for k in ks_ram], fontsize=9.1)
     ax_r.set_xlabel("Source Packets per Block (K)")
     ax_r.set_ylabel("Decoder Arena Overhead Above Message Size (%)")
-    ax_r.set_title("Zero-Copy Decoder Memory Overhead (1T, 32 Extra Slots)", pad=10, color=SLATE)
+    ax_r.set_title("Decoder Arena Overhead (1T, 32 Extra Slots)", pad=10, color=SLATE)
     ax_r.legend(loc="upper right", fontsize=8.9)
 
     for bar, val in zip(bars_mtu, ov_mtu):

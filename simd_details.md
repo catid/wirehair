@@ -314,11 +314,11 @@ The table shows the main operations on a **64-byte strip**. Vector widths descri
 
 On **AArch64**, Linux and Android use hardware capability bits when available. Apple platforms use `sysctlbyname`.
 
-The baseline NEON code can multiply byte polynomials without the optional 64-bit PMULL instructions. The PMULL specialization requires that extension, and only the SHA3 specialization uses `EOR3`. It requires both features.
+The ARMv8.0-A NEON baseline can multiply byte polynomials without the optional 64-bit PMULL instructions. The PMULL specialization requires that extension, and only the SHA3 specialization uses `EOR3`. It requires both features.
 
 For **WebAssembly**, choose a module the runtime can load. A module built with SIMD instructions needs a SIMD-capable runtime even if you intend to request scalar execution.
 
-The [build script](scripts/build_wasm.sh) produces scalar and SIMD variants. Relaxed SIMD is a separate build option.
+The [build script](scripts/build_wasm.sh) produces scalar and SIMD variants. Set `WIREHAIR_WASM_RELAXED_SIMD=ON` to use `i8x16.relaxed_swizzle` in the SIMD128 module. It defaults to `OFF`. See the [platform guide](docs/USAGE.md#how-do-i-build-for-my-platform).
 
 **Portable fallback.** Automatic selection uses scalar code when no eligible vector path is available. Big-endian hosts use the scalar implementation with explicit little-endian word access.
 
