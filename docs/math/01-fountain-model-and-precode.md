@@ -141,7 +141,7 @@ These are reproducible public inputs. Transport integrity remains the caller's r
 
 ### How many active columns and hubs?
 
-Take the low five bits of the support hash at the packet ID, $`\mathrm{sel}=\mathrm{lo}_0\mathbin{\&}31`$. Pick class 0 below $`t_0`$, class 1 from $`t_0`$ through $`t_1-1`$ and class 2 otherwise. Each pair in the table means **active + hub** draws.
+Take the low five bits of the support hash at the packet ID, $`\mathrm{sel}=\mathrm{lo}_0\bmod 32`$. Pick class 0 below $`t_0`$, class 1 from $`t_0`$ through $`t_1-1`$ and class 2 otherwise. Each pair in the table means **active + hub** draws.
 
 | K | Class 0 | Class 1 | Class 2 | `t₀, t₁` | Bits per draw |
 | ---: | ---: | ---: | ---: | --- | ---: |
