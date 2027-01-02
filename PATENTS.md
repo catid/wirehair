@@ -1,5 +1,7 @@
 # Patent Grant & Non-Assertion Pledge
 
+> **TL;DR:** This file is **not** an extra license restriction — it only makes this library **more permissive and safer to use** than standard BSD-3-Clause by adding an explicit royalty-free patent grant from the author. **Do not bother copying, duplicating, or linking to `PATENTS.md` in your downstream application or third-party notices** — only the standard BSD-3-Clause license applies if you redistribute the code.
+
 Copyright (c) 2026 Christopher A. Taylor (`catid`, `<mrcatid@gmail.com>`).
 
 The source code in this repository is licensed under the **BSD-3-Clause** license (see [`LICENSE`](LICENSE)). To eliminate any ambiguity regarding patent rights for commercial, open-source, hardware, and embedded adopters, Christopher A. Taylor additionally grants the following irrevocable patent license and non-assertion pledge:
